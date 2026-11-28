@@ -80,7 +80,7 @@ class SchemaMigrationTest(unittest.TestCase):
                     "id", "url", "status", "progress", "created_at",
                     "filename", "resolution", "filesize", "speed", "eta",
                     "title", "finished_at", "formats", "requested_format",
-                    "output_dir", "requested_filename",
+                    "output_dir", "requested_filename", "download_work_dir",
                     "downloaded_bytes", "total_bytes", "favorite", "favorite_revision",
                     "view_count",
                     "source_type", "owner_user_id", "owner_username",

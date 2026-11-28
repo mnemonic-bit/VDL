@@ -9,6 +9,7 @@ from unittest import mock
 
 import vdl
 from tests.support.app_case import AppCase
+from tests.support.legacy_rename import legacy_admit
 
 
 class PlaylistMutationProtocolTest(AppCase):
@@ -756,14 +757,10 @@ class PlaylistMutationProtocolTest(AppCase):
         self.video('rename-source')
         target = self.mutate(self.attempt()).json['id']
         attempt = self.attempt()
-        def crash(phase, operation):
-            if phase == 'prepared':
-                raise RuntimeError('injected restart')
-        with mock.patch.object(vdl, '_rename_checkpoint', side_effect=crash), self.assertRaises(RuntimeError):
-            self.client.post('/api/rename/rename-source', json={
-                'filename': 'New', 'expected_revision': '1',
-                'client_mutation_id': attempt['client_mutation_id'],
-            })
+        legacy_admit('rename-source', {
+            'filename': 'New', 'expected_revision': '1',
+            'client_mutation_id': attempt['client_mutation_id'],
+        })
         with vdl.db() as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM rename_operations').fetchone()[0], 1)
         for kind in ('add', 'delete'):

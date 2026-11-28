@@ -233,18 +233,25 @@ class DuplicateMediaTest(AppCase):
         one = mock.Mock(hex='a' * 32)
         two = mock.Mock(hex='b' * 32)
         occupied = os.path.join(self.download_dir, 'clip--' + 'a' * 12 + '.mp4')
+        temporary = os.path.join(self.download_dir, '.fixture.ingest.part')
         with open(occupied, 'wb') as output:
             output.write(b'original')
+        with open(temporary, 'wb') as output:
+            output.write(b'imported')
         with mock.patch.object(vdl.uuid, 'uuid4', side_effect=[one, two]):
-            path = vdl._reserve_mounted_path(self.download_dir, 'clip.mp4')
+            path = vdl._publish_mounted_file(temporary, self.download_dir, 'clip.mp4')
         self.assertEqual(os.path.basename(path), 'clip--' + 'b' * 12 + '.mp4')
         with open(occupied, 'rb') as source:
             self.assertEqual(source.read(), b'original')
-        self.assertTrue(os.path.isfile(path))
+        with open(path, 'rb') as imported:
+            self.assertEqual(imported.read(), b'imported')
 
     def test_long_mounted_basename_keeps_extension(self):
         long_name = 'é' * 110 + '.mp4'
-        path = vdl._reserve_mounted_path(self.download_dir, long_name)
+        temporary = os.path.join(self.download_dir, '.fixture.ingest.part')
+        with open(temporary, 'wb'):
+            pass
+        path = vdl._publish_mounted_file(temporary, self.download_dir, long_name)
         basename = os.path.basename(path)
         self.assertLessEqual(len(os.fsencode(basename)),
                              os.pathconf(self.download_dir, 'PC_NAME_MAX'))

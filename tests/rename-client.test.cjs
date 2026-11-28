@@ -40,10 +40,12 @@ function harness() {
 
 test('rename projects its requested label immediately while retaining authoritative file identity', async () => {
     const h = harness();
+    h.state.acceptDownload({ id: 'entry', requested_filename: 'Originally submitted' });
     const intent = h.submit('renamed.webm');
     assert.equal(intent.accepted, true);
     const model = h.state.selectDownload('entry');
-    assert.equal(model.requested_filename, 'renamed.webm');
+    assert.equal(model.pending_rename_filename, 'renamed.webm');
+    assert.equal(model.requested_filename, 'Originally submitted');
     assert.equal(model.filename, '/media/original.mp4');
     assert.equal(model.display_filename, null);
     assert.equal(model.rename_intents[0].status, 'sending');
@@ -73,7 +75,7 @@ test('a canonical acknowledgement confirms the actual extension/path without rec
     h.requests[0].resolve(h.reply(h.requests[0]));
     await tick();
     assert.equal(h.state.selectDownload('entry').filename, '/media/renamed.mp4');
-    assert.equal(h.state.selectDownload('entry').requested_filename, null);
+    assert.equal(h.state.selectDownload('entry').pending_rename_filename, null);
     assert.equal(h.mutations.status(first.intentId), null);
     assert.equal(h.requests.length, 1);
     assert.equal(frames.length, 1);
@@ -107,7 +109,7 @@ test('a definite rejection retains requested text independently from the confirm
     rejection.body.error = 'A file with that name already exists';
     h.requests[0].resolve(rejection);
     await tick();
-    assert.equal(h.state.selectDownload('entry').requested_filename, null);
+    assert.equal(h.state.selectDownload('entry').pending_rename_filename, null);
     assert.equal(h.state.selectDownload('entry').rename_intents[0].value, 'taken');
     assert.match(h.mutations.status(first.intentId).message, /already exists/);
     assert.equal(h.mutations.resolve(first.intentId), true);
@@ -174,7 +176,7 @@ test('renaming does not block the independent favorite domain', async () => {
     h.submit('renamed');
     assert.equal(h.mutations.submit({ kind: 'favorite.set', targetId: 'entry', value: true }).accepted, true);
     assert.equal(h.state.selectDownload('entry').favorite, true);
-    assert.equal(h.state.selectDownload('entry').requested_filename, 'renamed');
+    assert.equal(h.state.selectDownload('entry').pending_rename_filename, 'renamed');
     await tick();
     assert.equal(h.requests.length, 2);
     h.mutations.reset();
@@ -274,7 +276,7 @@ test('an exact target denial from receipt recovery fences the rename while a mis
             assert.equal(h.state.selectDownload('entry'), null);
             assert.equal(h.mutations.status(intent.intentId), null);
         } else {
-            assert.equal(h.state.selectDownload('entry').requested_filename, 'private name');
+            assert.equal(h.state.selectDownload('entry').pending_rename_filename, 'private name');
             assert.equal(h.mutations.status(intent.intentId).status, 'unconfirmed');
         }
         h.mutations.reset();
@@ -292,7 +294,7 @@ test('a correlated rename rejection with no current file is definite and cannot 
     await tick();
     assert.equal(h.mutations.status(intent.intentId).status, 'rejected');
     assert.equal(h.state.selectDownload('entry').filename, null);
-    assert.equal(h.state.selectDownload('entry').requested_filename, null);
+    assert.equal(h.state.selectDownload('entry').pending_rename_filename, null);
     assert.equal(h.state.selectDownload('entry').rename_intents[0].value, 'new name');
     assert.equal(h.requests.length, 1);
     h.mutations.resolve(intent.intentId);

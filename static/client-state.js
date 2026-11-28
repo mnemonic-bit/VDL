@@ -271,7 +271,7 @@
             const removalIntents = [];
             const bulkIntents = [];
             const pairingIntents = [];
-            let requestedFilename = null;
+            let pendingRenameFilename = null;
             const chips = new Map();
             for (const tag of download.tag_items || (download.tags || []).map(name => VDL.tagIdentity.normalize(name))) {
                 chips.set(tag.key, { ...tag, status: 'confirmed', intentId: null, operation: null, effective: true });
@@ -293,7 +293,7 @@
                 }
                 if (intent.kind === 'rename.set') {
                     renameIntents.push(copy(intent));
-                    if (!['rejected', 'conflicted'].includes(intent.status)) requestedFilename = intent.value;
+                    if (!['rejected', 'conflicted'].includes(intent.status)) pendingRenameFilename = intent.value;
                     continue;
                 }
                 if (intent.kind === 'connection.revoke') { connectionIntents.push(copy(intent)); continue; }
@@ -322,7 +322,7 @@
                 rows.sort((a, b) => a.name.localeCompare(b.name));
             }
             const effective = rows.filter(tag => tag.effective).map(tag => ({ key: tag.key, name: tag.name }));
-            return freeze(copy({ ...download, connection_intents: connectionIntents, pairing_intents: pairingIntents, bulk_intents: bulkIntents, removal_intents: removalIntents, upload_intents: uploadIntents, submission_intents: submissionIntents, command_intents: commandIntents, playlist_intents: playlistIntents, requested_filename: requestedFilename, rename_intents: renameIntents, preference_intents: preferenceIntents, favorite, favorite_intents: favoriteIntents, visibility_intents: visibilityIntents, tags: effective.map(tag => tag.name), tag_items: effective, tag_chips: rows }));
+            return freeze(copy({ ...download, connection_intents: connectionIntents, pairing_intents: pairingIntents, bulk_intents: bulkIntents, removal_intents: removalIntents, upload_intents: uploadIntents, submission_intents: submissionIntents, command_intents: commandIntents, playlist_intents: playlistIntents, pending_rename_filename: pendingRenameFilename, rename_intents: renameIntents, preference_intents: preferenceIntents, favorite, favorite_intents: favoriteIntents, visibility_intents: visibilityIntents, tags: effective.map(tag => tag.name), tag_items: effective, tag_chips: rows }));
         }
         function fence(id, terminal = false) {
             id = String(id);

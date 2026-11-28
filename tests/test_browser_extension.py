@@ -360,6 +360,32 @@ class BrowserExtensionTest(AppCase):
         self.assertIn('rotated\tnew-value', RotatingCookieYoutubeDL.snapshots[1])
         self.assertTrue(RotatingCookieYoutubeDL.buffers[0].closed)
 
+    def test_default_and_custom_submissions_publish_separate_names(self):
+        token = self.pair()
+        client = vdl.app.test_client()
+        headers = self.authorized_headers(token)
+        with (
+            mock.patch.object(vdl.yt_dlp, 'YoutubeDL', FakeYoutubeDL),
+            mock.patch.object(vdl, 'ffprobe_resolution', return_value='360p'),
+            self.start_immediately(),
+        ):
+            for fields, stem in (({}, 'fixture'), ({'filename': 'Café walk.webm'}, 'Café walk')):
+                payload = self.download_payload(**fields)
+                response = client.post('/api/extension/downloads', headers=headers, json=payload)
+                self.assertEqual(response.status_code, 201)
+                download_id = response.json['id']
+                row = vdl.db_get_download(download_id)
+                self.assertEqual(row['status'], 'finished')
+                self.assertEqual(Path(row['filename']).name, f'{stem}_{download_id}.mp4')
+                self.assertEqual(row['display_filename'], f'{stem}.mp4')
+                self.assertEqual(row['requested_filename'], stem if fields else None)
+                changed = client.post('/api/extension/downloads', headers=headers,
+                                      json={**payload, 'filename': 'changed.mp4'})
+                self.assertEqual(changed.status_code, 409)
+                invalid = client.post('/api/extension/downloads', headers=headers,
+                                      json=self.download_payload(filename='../outside.mp4'))
+                self.assertEqual(invalid.status_code, 400)
+
     def test_xpi_is_public_integrity_checked_and_fixed_path_only(self):
         anonymous = vdl.app.test_client()
         response = anonymous.get('/browser-extension/vdl-companion-firefox.xpi')

@@ -122,6 +122,7 @@ class MergedDownloadPathTest(AppCase):
         row = vdl.db_get_download(download_id)
         self.assertEqual(row["status"], "finished")
         self.assertEqual(row["filename"], expected_path)
+        self.assertEqual(row["display_filename"], "fixture.mp4")
         self.assertEqual(row["filesize"], os.path.getsize(expected_path))
         self.assertEqual(row["resolution"], "360p")
 
@@ -134,11 +135,12 @@ class MergedDownloadPathTest(AppCase):
             json={"filename": "renamed-merge"},
         )
         self.assertEqual(rename_response.status_code, 200)
-        renamed_path = os.path.join(self.download_dir, "renamed-merge.mp4")
-        self.assertEqual(vdl.db_get_download(download_id)["filename"], renamed_path)
+        renamed = vdl.db_get_download(download_id)
+        self.assertEqual(renamed["display_filename"], "renamed-merge.mp4")
+        self.assertEqual(renamed["filename"], expected_path)
 
         self.assertEqual(self.client.post(f"/api/remove/{download_id}").status_code, 200)
-        self.assertFalse(os.path.exists(renamed_path))
+        self.assertFalse(os.path.exists(expected_path))
 
 
 if __name__ == "__main__":

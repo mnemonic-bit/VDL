@@ -2036,10 +2036,14 @@ function updateTagMutationSummary() {
 }
 
 function projectTagEntry(info) {
-    const projected = tagState.selectDownload(String(info.id));
+    const id = String(info.id);
+    const projected = tagState.selectDownload(id);
     if (!projected) return info;
+    const compatibilityRename = compatibilityRenames.get(id);
     return { ...info, ...(projected.upload && (!info.upload || BigInt(info.upload.revision) < BigInt(projected.upload.revision)) ? { status: projected.upload.download_status, downloaded_bytes: projected.upload.downloaded_bytes, total_bytes: projected.upload.total_bytes, upload: projected.upload, upload_revision: projected.upload_revision } : {}), ...(info.current_attempt_id !== projected.current_attempt_id && typeof projected.command_revision === 'string' ? { status: projected.status, progress: projected.progress, speed: projected.speed, eta: projected.eta, downloaded_bytes: projected.downloaded_bytes, total_bytes: projected.total_bytes, finished_at: projected.finished_at } : {}), command_revision: projected.command_revision, current_attempt_id: projected.current_attempt_id, job_id: projected.job_id, filename: projected.filename, display_filename: projected.display_filename,
-        removal_revision: projected.removal_revision, removal_intents: projected.removal_intents, rename_revision: projected.rename_revision, requested_filename: ['sending', 'unconfirmed'].includes(compatibilityRenames.get(String(info.id))?.status) ? compatibilityRenames.get(String(info.id)).value : projected.requested_filename, rename_intents: projected.rename_intents, tags: projected.tags, tag_items: projected.tag_items,
+        removal_revision: projected.removal_revision, removal_intents: projected.removal_intents, rename_revision: projected.rename_revision,
+        pending_rename_filename: ['sending', 'unconfirmed'].includes(compatibilityRename?.status) ? compatibilityRename.value : projected.pending_rename_filename,
+        rename_intents: projected.rename_intents, tags: projected.tags, tag_items: projected.tag_items,
         tags_revision: projected.tags_revision, tag_chips: projected.tag_chips,
         visibility: projected.visibility, visibility_revision: projected.visibility_revision, visibility_intents: projected.visibility_intents,
         can_manage_visibility: projected.can_manage_visibility, can_delete: projected.can_delete, permissions: projected.permissions,
@@ -2307,7 +2311,7 @@ function matchesSearchFilter(info, terms = searchTerms) {
     if (!durationFilter.valid || (durationFilter.conditions.length
             && !matchesDurationConditions(info.duration_seconds, durationFilter.conditions))) return false;
     const title = tagSearchKey(info.title);
-    const filename = tagSearchKey(displayFilename(info));
+    const filename = tagSearchKey(confirmedDisplayFilename(info));
     const tags = new Set((Array.isArray(info.tags) ? info.tags : []).map(tagSearchKey));
     const userTerms = [];
     const qualityTerms = [];
@@ -2865,6 +2869,12 @@ function renameSurfaceStatus(info) {
     return `<span class="rename-surface-status" data-rename-presentation="${escapeAttr(String(info.id))}"${text ? '' : ' hidden'}>${escapeHtml(text)}</span>`;
 }
 
+function renamePresentationModel(id, revision) {
+    const model = tagState.selectDownload(String(id));
+    if (revision && (!model?.rename_revision || BigInt(model.rename_revision) < BigInt(revision))) return null;
+    return model ? projectTagEntry(model) : null;
+}
+
 function refreshRenamePresentations() {
     for (const node of document.querySelectorAll('[data-rename-presentation]')) {
         const text = renamePresentationText(node.dataset.renamePresentation);
@@ -2872,8 +2882,8 @@ function refreshRenamePresentations() {
         node.textContent = text;
     }
     for (const node of document.querySelectorAll('[data-rename-filename]')) {
-        const model = tagState.selectDownload(node.dataset.renameFilename);
-        if (model) node.textContent = displayFilename(projectTagEntry(model));
+        const model = renamePresentationModel(node.dataset.renameFilename, node.dataset.renameRevision);
+        if (model) node.textContent = displayFilename(model);
     }
     if (typeof endlessPlayback !== 'undefined' && endlessPlayback.currentDownloadId) {
         const title = document.getElementById('playerTitle');
@@ -2888,7 +2898,7 @@ function currentPlayerDisplayTitle() {
     const id = endlessPlayback.currentDownloadId;
     const model = id ? tagState.selectDownload(id) : null;
     const title = item?.filenameTitle && model?.filename
-        ? displayFilename({ ...model, requested_filename: null })
+        ? confirmedDisplayFilename(model)
         : item?.title || 'Video playback';
     const pending = id ? renamePresentationText(id) : '';
     return `${title}${pending ? ` · ${pending}` : ''}`;
@@ -4502,9 +4512,13 @@ function formatBytes(n) {
     return v.toFixed(v >= 100 ? 0 : 1) + ' ' + units[i];
 }
 
-function displayFilename(info) {
-    const name = info.requested_filename || info.display_filename || info.filename || '';
+function confirmedDisplayFilename(info) {
+    const name = info.display_filename || info.filename || info.requested_filename || '';
     return String(name).split('/').pop().split('\\').pop();
+}
+
+function displayFilename(info) {
+    return info.pending_rename_filename || confirmedDisplayFilename(info);
 }
 
 function formatSpeed(bps) {
@@ -4776,7 +4790,8 @@ function renderPlaylistEditor() {
     const query = tagSearchKey(document.getElementById('playlistVideoSearch').value);
     const available = playableLibraryEntries().filter(info => (
         !selectedIds.has(String(info.id))
-        && (!query || tagSearchKey(libraryTitle(info)).includes(query))
+        && (!query || tagSearchKey(libraryTitle(info)).includes(query)
+            || tagSearchKey(confirmedDisplayFilename(info)).includes(query))
     ));
     document.getElementById('playlistAvailable').innerHTML = available.length
         ? available.map(info => `<button type="button" class="playlist-picker-row" onclick="playlistEditorAdd('${escapeAttr(info.id)}')">${assetImage(info.id)}<span>${escapeHtml(libraryTitle(info))}${renameSurfaceStatus(info)}</span><svg aria-hidden="true"><use href="#i-plus"/></svg></button>`).join('')
@@ -5851,23 +5866,31 @@ function attemptRowHtml(info) {
     const timing = `Started ${formatDateTime(info.started_at)} · ${info.ended_at
         ? `Completed ${formatDateTime(info.ended_at)}`
         : `Elapsed ${formatDuration(info.started_at, Date.now() / 1000)}`}`;
-    let result = info.error_summary || ({ cancelled: 'Stopped by user', interrupted: 'Work was interrupted' }[info.status]) || '';
+    let result = escapeHtml(info.error_summary || ({ cancelled: 'Stopped by user', interrupted: 'Work was interrupted' }[info.status]) || '');
+    const revision = info.library_id && info.rename_revision;
+    const model = revision ? renamePresentationModel(info.library_id, revision) : null;
+    const filename = model ? displayFilename(model) : confirmedDisplayFilename(info);
+    const filenameAttributes = revision ? ` data-rename-filename="${escapeAttr(info.library_id)}" data-rename-revision="${escapeAttr(revision)}"` : '';
     if (info.status === 'finished') {
-        result = [info.filename, formatBytes(info.filesize), info.resolution,
+        const label = revision
+            ? `<span${filenameAttributes}>${escapeHtml(filename)}</span>${renameSurfaceStatus({ id: info.library_id })}`
+            : escapeHtml(filename);
+        const summary = [formatBytes(info.filesize), info.resolution,
             info.library_id ? '' : info.media_state === 'removed' ? 'Media removed' : 'File unavailable',
         ].filter(Boolean).join(' · ');
+        result = [label, escapeHtml(summary)].filter(Boolean).join(' · ');
     } else if (active) {
-        result = [info.progress, formatSpeed(info.speed), info.eta == null ? '' : `ETA ${formatEta(info.eta)}`].filter(Boolean).join(' · ');
+        result = escapeHtml([info.progress, formatSpeed(info.speed), info.eta == null ? '' : `ETA ${formatEta(info.eta)}`].filter(Boolean).join(' · '));
     }
     const image = info.library_id
         ? assetImage(info.library_id, 'class="attempt-thumbnail" loading="lazy"')
         : '<span class="attempt-placeholder" aria-hidden="true"><svg><use href="#i-download"/></svg></span>';
     const action = (name, label) => `<button type="button" data-attempt-action="${name}" data-attempt-id="${escapeAttr(info.id)}">${label}</button>`;
     return `${image}<div class="attempt-copy">
-        <div class="attempt-title"><strong>${escapeHtml(info.title || info.filename || 'Untitled attempt')}</strong><span class="attempt-status">${escapeHtml(statusLabels[info.status] || info.status)}</span></div>
+        <div class="attempt-title"><strong${info.title ? '' : filenameAttributes}>${escapeHtml(info.title || filename || 'Untitled attempt')}</strong><span class="attempt-status">${escapeHtml(statusLabels[info.status] || info.status)}</span></div>
         <div class="attempt-source">${escapeHtml([sourceLabels[info.source_type] || info.source_type, host].filter(Boolean).join(' · '))}${info.legacy ? ' · Legacy record' : ''}</div>
         <div class="attempt-timing">${escapeHtml(timing)}</div>
-        <div class="attempt-result">${escapeHtml(result)}</div>
+        <div class="attempt-result">${result}</div>
         <div class="attempt-actions">${info.library_id ? action('library', 'View in Library') : ''}${info.can_resume ? action('resume', 'Resume') : ''}${info.can_retry ? action('retry', 'Retry') : ''}${info.source_reference ? action('copy', 'Copy source URL') : ''}</div>
         ${info.download_id ? downloadCommandStatusSlot(info.download_id, info.id) : ''}
         <details><summary>Details</summary><div class="attempt-details">${escapeHtml([info.source_reference, info.error_details].filter(Boolean).join('\n') || 'No additional details.')}</div></details>
@@ -8876,7 +8899,7 @@ function startEndlessPlaybackFromView() {
         item => item.status === 'finished' && item.filename,
     );
     if (!first) return;
-    const label = first.filename.split('/').pop().split('\\').pop();
+    const label = displayFilename(first);
     const extension = first.filename.split('.').pop().toLowerCase();
     startEndlessPlayback(first.id, label, extension, 'sequential');
 }

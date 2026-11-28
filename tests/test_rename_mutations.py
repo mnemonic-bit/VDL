@@ -9,6 +9,7 @@ from unittest import mock
 
 import vdl
 from tests.support.app_case import AppCase
+from tests.support.legacy_rename import legacy_admit
 
 
 class RenameMutationTest(AppCase):
@@ -35,7 +36,12 @@ class RenameMutationTest(AppCase):
             row = conn.execute('SELECT * FROM rename_operations').fetchone()
         return dict(row) if row else None
 
-    def crash(self, payload, phase):
+    def crash(self, payload, phase, *, legacy=True):
+        if legacy:
+            legacy_admit('renameproto', payload)
+            if phase == 'prepared':
+                return
+
         def checkpoint(actual, operation):
             if phase == actual:
                 raise RuntimeError('injected restart')
@@ -50,12 +56,14 @@ class RenameMutationTest(AppCase):
         payload = self.attempt()
         result = self.mutate(payload)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json['filename'], os.path.join(self.download_dir, 'New.mp4'))
-        self.assertIsNone(result.json['display_filename'])
+        self.assertEqual(result.json['filename'], 'New.mp4')
+        self.assertEqual(result.json['display_filename'], 'New.mp4')
         self.assertEqual(result.json['mutation']['outcome'], 'committed')
+        self.assertEqual(self.state().json['filename'], 'New.mp4')
         for state in (self.state().json, vdl.db_get_download('renameproto'), vdl.db_list_downloads()[0]):
             self.assertEqual(state['rename_revision'], str(int(before['rename_revision']) + 1))
-            self.assertEqual(state['filename'], result.json['filename'])
+            self.assertEqual(state['display_filename'], result.json['filename'])
+        self.assertEqual(vdl.db_get_download('renameproto')['filename'], self.source)
         vdl.db_update_download('renameproto', progress='99%', speed=1)
         vdl.db_set_download_favorite('renameproto', True)
         vdl.db_add_download_tag('renameproto', 'Music')
@@ -67,21 +75,88 @@ class RenameMutationTest(AppCase):
     def test_restart_at_every_durable_and_filesystem_boundary(self):
         for phase in ('prepared', 'anchor_created', 'anchored', 'destination_created', 'linked', 'source_retired', 'source_removed', 'moved', 'committed', 'cleaned'):
             with self.subTest(phase=phase):
-                before = self.state().json
+                before = vdl.db_get_download('renameproto')
                 payload = self.attempt(filename='Boundary-' + phase)
                 self.crash(payload, phase)
-                vdl.init_db()
+                vdl._recover_rename_operations()
                 first = self.receipt(payload)
                 self.assertEqual(first.status_code, 200)
                 self.assertEqual(first.json['mutation']['outcome'], 'committed')
                 self.assertEqual(first.json['rename_revision'], str(int(before['rename_revision']) + 1))
-                self.assertEqual(Path(first.json['filename']).read_bytes(), b'intended-video')
+                path = vdl.db_get_download('renameproto')['filename']
+                self.assertEqual(Path(path).read_bytes(), b'intended-video')
+                self.assertEqual(first.json['filename'], os.path.basename(path))
                 self.assertFalse(os.path.exists(before['filename']))
-                vdl.init_db()
+                vdl._recover_rename_operations()
                 self.assertEqual(self.mutate(payload).json, first.json)
                 self.assertEqual(self.state().json['rename_revision'], first.json['rename_revision'])
                 self.assertIsNone(self.operation())
                 self.assertFalse(any(name.startswith('.vdl-rename-') for name in os.listdir(self.download_dir)))
+
+    def test_startup_migrates_only_supported_legacy_names_and_preserves_attempts(self):
+        fixtures = {
+            'default': ('Evening walk_default.mp4', 'Evening walk.mp4'),
+            'upload': ('Café (2).mp4', 'Café.mp4'),
+            'named': ('Mounted--123.mp4', 'Existing.mp4'),
+            'prior': ('Rename_prior.mp4', 'Rename_prior.mp4'),
+            'ambiguous': ('Unknown_ambiguous.mp4', 'Unknown_ambiguous.mp4'),
+            'custom': ('Chosen_custom.mp4', 'Chosen_custom.mp4'),
+            'other': ('Plain.mp4', 'Plain.mp4'),
+        }
+        for entry_id, (stored, _) in fixtures.items():
+            self.finished_file(entry_id, stored)
+        vdl.db_update_download('custom', requested_filename='Chosen_custom')
+        vdl.db_update_download('named', display_filename='Existing.mp4')
+        with vdl._db_lock, vdl.db() as conn:
+            conn.execute("UPDATE downloads SET source_type = 'upload', requested_filename = 'Café.mp4' WHERE id = 'upload'")
+            conn.execute("UPDATE download_attempts SET legacy = 1 WHERE work_id = 'ambiguous'")
+            conn.execute("UPDATE download_attempts SET filename = 'Original_prior.mp4' WHERE work_id = 'prior'")
+            attempts = conn.execute('SELECT id, filename FROM download_attempts ORDER BY id').fetchall()
+        before = {entry_id: vdl.db_get_download(entry_id) for entry_id in fixtures}
+        vdl.init_db()
+        for entry_id, (_, expected) in fixtures.items():
+            with self.subTest(entry_id=entry_id):
+                row = vdl.db_get_download(entry_id)
+                self.assertEqual(row['filename'], before[entry_id]['filename'])
+                self.assertEqual(row['display_filename'], expected)
+                self.assertEqual(int(row['rename_revision']), int(before[entry_id]['rename_revision']) + (entry_id != 'named'))
+        self.assertEqual(self.mutate({'filename': 'Park walk'}, target='default').status_code, 200)
+        after = {entry_id: vdl.db_get_download(entry_id) for entry_id in fixtures}
+        self.assertEqual(after['default']['display_filename'], 'Park walk.mp4')
+        vdl.init_db()
+        for entry_id, previous in after.items():
+            row = vdl.db_get_download(entry_id)
+            for field in ('filename', 'display_filename', 'rename_revision', 'removal_revision'):
+                self.assertEqual(row[field], previous[field])
+        with vdl.db() as conn:
+            self.assertEqual(conn.execute('SELECT id, filename FROM download_attempts ORDER BY id').fetchall(), attempts)
+
+    def test_migration_defers_unresolved_journal_and_seeds_rows_after_recovery(self):
+        self.insert('alias')
+        vdl.db_update_download('alias', status='finished', filename=self.source, output_dir=self.download_dir)
+        payload = self.attempt('Renamed_renameproto')
+        legacy_admit('renameproto', payload)
+        operation = self.operation()
+        Path(operation['destination']).write_bytes(b'collision')
+        before = self.state().json
+        vdl.init_db()
+        for key in ('renameproto', 'alias'):
+            self.assertIsNone(vdl.db_get_download(key)['display_filename'])
+        self.assertEqual(self.state().json['rename_revision'], before['rename_revision'])
+        self.assertEqual(self.receipt(payload).status_code, 503)
+        Path(operation['destination']).unlink()
+        result = self.receipt(payload)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json['filename'], 'Renamed_renameproto.mp4')
+        self.assertIsNone(result.json['display_filename'])
+        self.assertEqual(self.mutate(payload).json, result.json)
+        self.assertIsNone(self.operation())
+        for key in ('renameproto', 'alias'):
+            row = vdl.db_get_download(key)
+            self.assertEqual(row['filename'], operation['destination'])
+            self.assertEqual(row['display_filename'], 'Renamed_renameproto.mp4')
+        self.assertEqual(Path(operation['destination']).read_bytes(), b'intended-video')
+        self.assertGreater(int(self.state().json['rename_revision']), int(result.json['rename_revision']))
 
     def test_destination_replacement_is_never_overwritten_and_old_source_restored(self):
         payload = self.attempt()
@@ -139,11 +214,12 @@ class RenameMutationTest(AppCase):
         vdl.init_db()
         result = self.receipt(payload)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(Path(result.json['filename']).read_bytes(), b'intended-video')
+        self.assertEqual(Path(vdl.db_get_download('renameproto')['filename']).read_bytes(), b'intended-video')
         self.assertEqual(Path(self.source).read_bytes(), b'unrelated')
 
     def test_collision_created_at_effect_boundary_never_overwrites(self):
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         def checkpoint(phase, operation):
             if phase == 'anchored':
                 with open(operation['destination'], 'xb') as output:
@@ -176,6 +252,7 @@ class RenameMutationTest(AppCase):
 
     def test_live_destination_replacement_before_publication_cannot_claim_success(self):
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         def replace(phase, operation):
             if phase == 'moved':
                 os.unlink(operation['destination'])
@@ -189,82 +266,28 @@ class RenameMutationTest(AppCase):
         self.assertIsNotNone(self.operation())
         self.assertEqual(self.receipt(payload).status_code, 503)
 
-    def test_clock_and_shared_quota_rechecked_after_preflight_hash(self):
-        original = vdl._rename_identity
-        submitted = False
-        def fill_quota(path):
-            nonlocal submitted
-            if not submitted:
-                submitted = True
-                self.assertEqual(self.client.post('/api/favorite/renameproto', json={
-                    'favorite': True, 'expected_revision': '0',
-                    'client_mutation_id': self.attempt()['client_mutation_id']}).status_code, 200)
-            return original(path)
-        payload = self.attempt()
-        with mock.patch.object(vdl, 'MUTATION_ACTOR_RECEIPT_LIMIT', 1), mock.patch.object(vdl, '_rename_identity', side_effect=fill_quota):
-            self.assertEqual(self.mutate(payload).status_code, 429)
+    def test_display_rename_leaves_media_and_its_fingerprint_alone(self):
+        with mock.patch.object(vdl, '_rename_identity', side_effect=AssertionError('media hash')), \
+                mock.patch.object(vdl, '_rename_noreplace', side_effect=AssertionError('file move')):
+            result = self.mutate(self.attempt())
+        self.assertEqual(result.status_code, 200)
         self.assertIsNone(self.operation())
-        now = time.time()
-        clock = [now]
-        def advance_clock(path):
-            clock[0] += 2
-            return original(path)
-        payload = self.attempt(created=now - vdl.MUTATION_REPLAY_SECONDS + 1)
-        with mock.patch.object(vdl.time, 'time', side_effect=lambda: clock[0]), mock.patch.object(vdl, '_rename_identity', side_effect=advance_clock):
-            result = self.mutate(payload)
-        self.assertEqual(result.status_code, 400)
-        self.assertEqual(result.json['mutation']['outcome'], 'rejected')
-        self.assertIsNone(self.operation())
-
-    def test_shared_mutation_identifier_rechecked_after_preflight_hash(self):
-        payload = self.attempt()
-        original = vdl._rename_identity
-        submitted = False
-        def claim_identifier(path):
-            nonlocal submitted
-            if not submitted:
-                submitted = True
-                response = self.client.post('/api/favorite/renameproto', json={
-                    'favorite': True, 'expected_revision': '0',
-                    'client_mutation_id': payload['client_mutation_id']})
-                self.assertEqual(response.status_code, 200)
-            return original(path)
-        with mock.patch.object(vdl, '_rename_identity', side_effect=claim_identifier):
-            response = self.mutate(payload)
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json['code'], 'mutation_id_conflict')
         self.assertEqual(Path(self.source).read_bytes(), b'intended-video')
-        self.assertIsNone(self.operation())
 
-    def test_preflight_rejection_respects_identifier_claimed_during_hash(self):
-        payload = self.attempt('x' * 256)
-        original = vdl._rename_identity
-        submitted = False
-        def claim_identifier(path):
-            nonlocal submitted
-            if not submitted:
-                submitted = True
-                self.assertEqual(self.client.post('/api/favorite/renameproto', json={
-                    'favorite': True, 'expected_revision': '0',
-                    'client_mutation_id': payload['client_mutation_id']}).status_code, 200)
-            return original(path)
-        with mock.patch.object(vdl, '_rename_identity', side_effect=claim_identifier):
-            response = self.mutate(payload)
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json['code'], 'mutation_id_conflict')
-        self.assertEqual(self.receipt(payload).json['mutation']['domain'], 'favorite')
-        self.assertIsNone(self.operation())
-
-    def test_active_alias_cannot_be_physically_renamed(self):
+    def test_display_rename_preserves_an_active_alias(self):
         self.insert('activealias')
         vdl.db_update_download('activealias', status='downloading', filename=self.source, output_dir=self.download_dir)
         result = self.mutate(self.attempt())
-        self.assertEqual(result.status_code, 409)
-        self.assertEqual(result.json['mutation']['outcome'], 'rejected')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json['mutation']['outcome'], 'committed')
+        alias = vdl.db_get_download('activealias')
+        self.assertEqual(alias['filename'], self.source)
+        self.assertIsNone(alias['display_filename'])
         self.assertEqual(Path(self.source).read_bytes(), b'intended-video')
 
     def test_source_replaced_between_identity_check_and_retirement_is_never_deleted(self):
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         original = vdl._rename_noreplace
         swapped = False
         def swap_before_retirement(source, destination):
@@ -284,11 +307,12 @@ class RenameMutationTest(AppCase):
         self.assertEqual(response.data, b'intended-video')
         response.close()
 
-    def test_definite_validation_and_collision_receipts_preserve_extension(self):
+    def test_definite_validation_receipts_preserve_extension(self):
         conflict = os.path.join(self.download_dir, 'Taken.mp4')
         with open(conflict, 'wb') as output:
             output.write(b'taken')
-        for name, status in [('Taken.webm', 409), ('../escape', 400), ('a/b', 400), ('a\\b', 400), ('\x00', 400), ('.', 400), ('..', 400), ('', 400), (None, 400), (7, 400), ('x' * 256, 400)]:
+        self.assertEqual(self.mutate(self.attempt('Taken.webm')).json['display_filename'], 'Taken.mp4')
+        for name, status in [('../escape', 400), ('a/b', 400), ('a\\b', 400), ('\x00', 400), ('.', 400), ('..', 400), ('', 400), (None, 400), (7, 400), ('x' * 256, 400)]:
             with self.subTest(name=name):
                 payload = self.attempt(name)
                 response = self.mutate(payload)
@@ -310,10 +334,11 @@ class RenameMutationTest(AppCase):
         self.assertEqual(legacy.json['filename'], 'Legacy.mp4')
         self.assertEqual(self.state().json['rename_revision'], str(int(before) + 1))
         vdl.db_update_download('renameproto', display_filename='Mounted.webm')
-        physical = self.state().json['filename']
+        physical = vdl.db_get_download('renameproto')['filename']
         response = self.mutate(self.attempt('Visible.webm'))
         self.assertEqual(response.json['display_filename'], 'Visible.mp4')
-        self.assertEqual(response.json['filename'], physical)
+        self.assertEqual(response.json['filename'], 'Visible.mp4')
+        self.assertEqual(vdl.db_get_download('renameproto')['filename'], physical)
         self.assertTrue(os.path.exists(physical))
         vdl.init_db()
         self.assertEqual(self.state().json['rename_revision'], response.json['rename_revision'])
@@ -342,6 +367,7 @@ class RenameMutationTest(AppCase):
 
     def test_filesystem_work_releases_sqlite_lock_and_removal_serializes(self):
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         entered, release, removal_started = threading.Event(), threading.Event(), threading.Event()
         clients = [self.authenticated_client(), self.authenticated_client()]
         def checkpoint(phase, operation):
@@ -393,7 +419,9 @@ class RenameMutationTest(AppCase):
         vdl.db_update_download('hardlink', status='finished', filename=hardlink, output_dir=self.download_dir)
         result = self.mutate(self.attempt())
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(vdl.db_get_download('samepath')['filename'], result.json['filename'])
+        self.assertEqual(vdl.db_get_download('samepath')['filename'], self.source)
+        self.assertIsNone(vdl.db_get_download('samepath')['display_filename'])
+        self.assertEqual(vdl.db_get_download('renameproto')['filename'], self.source)
         self.assertEqual(Path(hardlink).read_bytes(), b'intended-video')
         self.assertEqual(self.client.post('/api/remove/renameproto').status_code, 200)
         self.assertTrue(os.path.isfile(vdl.db_get_download('samepath')['filename']))
@@ -419,12 +447,13 @@ class RenameMutationTest(AppCase):
         self.assertEqual(self.receipt(payload).status_code, 200)
         # A visible row sharing an inaccessible path does not authorize edits to it.
         self.insert('privatealias')
-        vdl.db_update_download('privatealias', status='finished', filename=self.state().json['filename'], output_dir=self.download_dir)
+        vdl.db_update_download('privatealias', status='finished', filename=vdl.db_get_download('renameproto')['filename'], output_dir=self.download_dir)
         vdl.db_set_download_visibility('privatealias', 'private')
         vdl.db_set_download_visibility('renameproto', 'public')
         result = self.mutate(self.attempt('Denied'), viewer)
-        self.assertEqual(result.status_code, 409)
-        self.assertEqual(result.json['mutation']['outcome'], 'rejected')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json['mutation']['outcome'], 'committed')
+        self.assertEqual(vdl.db_get_download('privatealias')['display_filename'], None)
 
     def test_alias_access_loss_after_move_restores_every_confirmed_source_reference(self):
         vdl.db_create_user('aliasrenamer', 'alias-password', 'normal')
@@ -432,6 +461,7 @@ class RenameMutationTest(AppCase):
         self.insert('alias')
         vdl.db_update_download('alias', status='finished', filename=self.source, output_dir=self.download_dir)
         payload = self.attempt()
+        legacy_admit('renameproto', payload, username='aliasrenamer')
         def revoke_alias(phase, operation):
             if phase == 'moved':
                 vdl.db_set_download_visibility('alias', 'private')
@@ -450,6 +480,7 @@ class RenameMutationTest(AppCase):
         for phase in ('source_removed', 'moved'):
             with self.subTest(phase=phase):
                 payload = self.attempt('Revoked-' + phase)
+                legacy_admit('renameproto', payload)
                 def revoke(actual, operation):
                     if actual == phase:
                         with vdl._db_lock, vdl.db() as conn:
@@ -463,11 +494,11 @@ class RenameMutationTest(AppCase):
                 with vdl._db_lock, vdl.db() as conn:
                     conn.execute('UPDATE users SET suspended = 0 WHERE username = ?', ('admin',))
                 self.assertEqual(self.receipt(payload).status_code, 200)
-                self.source = self.state().json['filename']
+                self.source = vdl.db_get_download('renameproto')['filename']
 
     def test_fingerprint_actor_scoping_expiry_quotas_and_response_loss(self):
         payload = self.attempt()
-        self.crash(payload, 'committed')
+        self.crash(payload, 'committed', legacy=False)
         result = self.receipt(payload)
         self.assertEqual(result.status_code, 200)
         for change in ({'filename': 'Other'}, {'expected_revision': '0'}):
@@ -508,6 +539,7 @@ class RenameMutationTest(AppCase):
 
     def test_postcommit_cleanup_failure_preserves_result_and_bounded_housekeeping(self):
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         with mock.patch.object(vdl, '_finish_rename_cleanup', side_effect=OSError('cleanup unavailable')):
             self.assertEqual(self.mutate(payload).status_code, 200)
         operation = self.operation()
@@ -530,6 +562,7 @@ class RenameMutationTest(AppCase):
         self.insert('alias')
         vdl.db_update_download('alias', status='finished', filename=self.source, output_dir=self.download_dir)
         payload = self.attempt()
+        legacy_admit('renameproto', payload)
         with mock.patch.object(vdl, '_finish_rename_cleanup', side_effect=OSError('cleanup unavailable')):
             self.assertEqual(self.mutate(payload).status_code, 200)
         operation = self.operation()

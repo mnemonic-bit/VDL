@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import vdl
@@ -9,6 +10,67 @@ from tests.support.fake_ytdlp import FakeYoutubeDL
 
 
 class DownloadLifecycleTest(AppCase):
+    def test_resume_adopts_legacy_partial_from_original_directory(self):
+        download_id = self.insert('legacy-resume')
+        part = Path(self.download_dir, f'fixture_{download_id}.mp4.part')
+        part.write_bytes(b'legacy partial')
+        claimed = Path(self.download_dir, f'fixture_{download_id}.f1.mp4')
+        claimed.write_bytes(b'another entry')
+        self.insert('partial-alias')
+        vdl.db_update_download('partial-alias', status='finished', filename=str(claimed))
+        inode = part.stat().st_ino
+        vdl.db_update_download(download_id, status='cancelled', output_dir=self.download_dir)
+        other_dir = str(Path(self.temp_dir.name, 'other'))
+        vdl.db_set_preferences({'download_dir': other_dir})
+        test = self
+
+        class ResumingYoutubeDL(FakeYoutubeDL):
+            def download(self, urls):
+                staged = Path(self.options['outtmpl']
+                              .replace('%(title)s', 'fixture')
+                              .replace('%(ext)s', 'mp4') + '.part')
+                test.assertTrue(self.options['continuedl'])
+                test.assertEqual(staged.read_bytes(), b'legacy partial')
+                test.assertEqual(staged.stat().st_ino, inode)
+                staged.unlink()
+                super().download(urls)
+
+        with (
+            mock.patch.object(vdl.yt_dlp, 'YoutubeDL', ResumingYoutubeDL),
+            mock.patch.object(vdl, 'ffprobe_resolution', return_value='360p'),
+            self.start_immediately(),
+        ):
+            response = self.client.post(f'/api/resume/{download_id}')
+        self.assertEqual(response.status_code, 200)
+        row = vdl.db_get_download(download_id)
+        self.assertEqual(row['status'], 'finished')
+        self.assertEqual(Path(row['filename']).parent, Path(self.download_dir))
+        self.assertFalse(part.exists())
+        self.assertEqual(claimed.read_bytes(), b'another entry')
+
+    def test_restart_reuses_precommit_hardlink_and_removes_staged_alias(self):
+        download_id = self.insert('linked-restart')
+        vdl.db_update_download(download_id, output_dir=self.download_dir)
+        work_dir = vdl._prepare_download_work_dir(vdl.db_get_download(download_id), self.download_dir, download_id)
+        staged = Path(work_dir, f'fixture_{download_id}.mp4')
+        staged.write_bytes(b'fixture-media')
+        vdl.db_update_download(download_id, status='downloading', filename=str(staged))
+        destination, _ = vdl._publish_download_file(str(staged), self.download_dir, download_id)
+        inode = Path(destination).stat().st_ino
+        vdl.init_db()
+        self.assertEqual(vdl.db_get_download(download_id)['status'], 'interrupted')
+        with (
+            mock.patch.object(vdl.yt_dlp, 'YoutubeDL', FakeYoutubeDL),
+            mock.patch.object(vdl, 'ffprobe_resolution', return_value='360p'),
+            self.start_immediately(),
+        ):
+            response = self.client.post(f'/api/resume/{download_id}')
+        self.assertEqual(response.status_code, 200)
+        row = vdl.db_get_download(download_id)
+        self.assertEqual((row['status'], row['filename']), ('finished', destination))
+        self.assertEqual(Path(destination).stat().st_ino, inode)
+        self.assertFalse(staged.exists())
+
     def test_url_publication_queues_both_assets_without_extraction(self):
         FakeYoutubeDL.reset()
         download_id = self.insert('queued-url')

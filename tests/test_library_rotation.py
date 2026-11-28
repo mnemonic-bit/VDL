@@ -92,7 +92,13 @@ class LibraryRotationTest(AppCase):
         })
         self.assertEqual(repeated.status_code, 200)
         vdl.init_db()
-        self.assertEqual(self.library(), first)
+        reopened = self.library()
+        self.assertEqual(reopened['order'], first['order'])
+        self.assertEqual(self.ids(reopened), self.ids(first))
+        self.assertEqual(
+            [item['display_filename'] for item in reopened['items']],
+            [f'{download_id}.mp4' for download_id in self.ids(first)],
+        )
         self.assertEqual(self.shuffle.call_count, 1)
 
     def test_exact_expiry_and_long_downtime_generate_once(self):

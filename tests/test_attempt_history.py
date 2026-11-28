@@ -137,6 +137,27 @@ class AttemptHistoryTest(AppCase):
         self.assertEqual(self.client.get('/api/library').get_json(), [])
         self.assertTrue(all(row['library_id'] is None for row in self.attempts()['items']))
 
+    def test_finished_attempt_keeps_its_snapshot_and_searches_the_live_filename(self):
+        self.insert('rename-attempt')
+        vdl.db_update_download('rename-attempt', title='Source title',
+                               requested_filename='Submitted stem',
+                               display_filename='Original name.mp4')
+        path = self.finished_file('rename-attempt', name='stored-attempt.mp4')
+        rename = self.client.post('/api/rename/rename-attempt',
+                                  json={'filename': 'Abendspaziergang am Fluss Ü.mp4'})
+        self.assertEqual(rename.status_code, 200)
+
+        history = self.attempts('?filter=%22am+Fluss+U%CC%88%22')
+        self.assertEqual(history['total'], 1)
+        item = history['items'][0]
+        self.assertEqual(item['display_filename'], 'Abendspaziergang am Fluss Ü.mp4')
+        self.assertEqual(item['filename'], 'Original name.mp4')
+        self.assertEqual(item['title'], 'Source title')
+        self.assertEqual(self.attempts('?filter=Original')['total'], 0)
+        self.assertEqual(self.attempts('?filter=%22Source+title%22')['total'], 1)
+        self.assertEqual(vdl.db_get_download('rename-attempt')['filename'], path)
+        self.assertNotIn(self.download_dir, str(history))
+
     def test_history_clear_deletes_only_terminal_attempts_and_does_not_backfill_again(self):
         self.finished_file('keep')
         self.insert('active')

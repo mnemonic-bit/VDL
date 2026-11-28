@@ -156,21 +156,37 @@ def fail_mounted(conn, work_id, error):
 def page(conn, user_id, is_admin, terms, requested_page, page_size):
     # Administrators additionally see ownerless system imports. Public media
     # visibility never grants access to another account's acquisition log.
-    where = ['(owner_user_id = ? OR (owner_user_id IS NULL AND ?))']
-    values = [user_id, int(is_admin)]
+    sources = (
+        "FROM download_attempts AS attempt LEFT JOIN downloads AS media "
+        "ON media.id = attempt.download_id AND media.status = 'finished' "
+        "AND attempt.status = 'finished' AND media.display_filename <> '' "
+        "AND (media.visibility = 'public' OR media.owner_user_id = ? OR ?) "
+    )
+    where = ['(attempt.owner_user_id = ? OR (attempt.owner_user_id IS NULL AND ?))']
+    values = [user_id, int(is_admin), user_id, int(is_admin)]
+    # Use the live filename for matching while retaining the acquisition snapshot.
+    conn.create_function('attempt_search_key', 1,
+                         lambda value: unicodedata.normalize('NFC', value).casefold(),
+                         deterministic=True)
+    search_text = (
+        "CASE WHEN media.id IS NULL THEN attempt.search_text ELSE "
+        "attempt_search_key(attempt.title || ' ' || media.display_filename || ' ' || "
+        "attempt.source_reference || ' ' || attempt.source_type || ' ' || "
+        "replace(attempt.source_type, '_', ' ') || ' ' || attempt.error_summary) END"
+    )
     for term in terms:
         term = unicodedata.normalize('NFC', term).casefold()
         if term.startswith('status:'):
-            where.append('status = ?')
+            where.append('attempt.status = ?')
             values.append(term[7:])
         else:
-            where.append('instr(search_text, ?) > 0')
+            where.append(f'instr({search_text}, ?) > 0')
             values.append(term)
     condition = ' AND '.join(where)
-    total = conn.execute('SELECT COUNT(*) FROM download_attempts WHERE ' + condition, values).fetchone()[0]
+    total = conn.execute('SELECT COUNT(*) ' + sources + 'WHERE ' + condition, values).fetchone()[0]
     current_page = min(requested_page, max(1, (total + page_size - 1) // page_size))
-    rows = conn.execute('SELECT * FROM download_attempts WHERE ' + condition
-                        + ' ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?',
+    rows = conn.execute('SELECT attempt.* ' + sources + 'WHERE ' + condition
+                        + ' ORDER BY attempt.started_at DESC, attempt.id DESC LIMIT ? OFFSET ?',
                         (*values, page_size, (current_page - 1) * page_size)).fetchall()
     items = []
     for row in rows:

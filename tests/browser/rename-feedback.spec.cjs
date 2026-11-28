@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const { readFile } = require('node:fs/promises');
 const { reset, seed, refresh, switchAccount } = require('./support.cjs');
 
 const card = (page, id) => page.locator(`[data-row-id="${id}"]`);
@@ -131,7 +132,7 @@ test('rename projects within 50 ms while the request waits and confirms canonica
     expect(gate.requests[0].expected_revision).toMatch(/^\d+$/);
     const pending = await snapshot(page, 'rename-immediate');
     expect(pending.filename).toBe(before.filename);
-    expect(pending.requested_filename).toContain('Requested');
+    expect(pending.pending_rename_filename).toContain('Requested');
     expect(await ids(page)).toEqual(order);
     const elapsed = await page.evaluate(() => window.renameFeedbackMs);
     expect(elapsed).toBeLessThan(50);
@@ -183,22 +184,85 @@ test('duplicate submission waits while a newer draft retains text, input identit
     await expect(row.locator('.rename-display')).toHaveText('First request.mp4');
 });
 
-test('a filesystem collision preserves the requested text and leaves other metadata usable', async ({ page }) => {
+test('rename accepts an existing display filename and stored basename', async ({ page }) => {
     await ready(page, [{ id: 'rename-collision' }, { id: 'rename-taken', name: 'Taken.mp4' }]);
     const row = card(page, 'rename-collision');
-    const before = await snapshot(page, 'rename-collision');
+    const other = card(page, 'rename-taken');
+    const otherBefore = await snapshot(page, 'rename-taken');
     await openInfo(row);
     await edit(row, 'Taken');
     await input(row).press('Enter');
-    await expect(feedback(row)).toContainText(/already exists/i);
-    await expect(feedback(row)).toContainText('Taken');
-    expect((await snapshot(page, 'rename-collision')).filename).toBe(before.filename);
+    await confirmed(row, 'Taken.mp4');
+    const otherAfter = await snapshot(page, 'rename-taken');
+    expect(otherAfter.filename).toBe(otherBefore.filename);
+    expect(otherAfter.rename_revision).toBe(otherBefore.rename_revision);
     await row.locator('.favorite-toggle-inline').click();
     await expect(row.locator('.favorite-toggle-inline')).toHaveAttribute('aria-pressed', 'true');
-    await edit(row, 'Corrected');
-    await input(row).press('Enter');
-    await confirmed(row, 'Corrected.mp4');
+    await row.getByRole('button', { name: 'Close info', exact: true }).click();
+    await openInfo(other);
+    await confirmed(other, 'Taken.mp4');
     expect((await page.request.get('/api/file/rename-taken')).ok()).toBeTruthy();
+});
+
+test('confirmed display filenames supersede submitted names in Info, search, History, and saved copies', async ({ page }) => {
+    const id = 'rename-display';
+    const originalDisplay = 'Submitted Name.mp4';
+    const finalDisplay = 'Café on the river.mp4';
+    await ready(page, [{
+        id, name: 'media-storage-identity.mp4', display_filename: originalDisplay,
+        requested_filename: 'Submitted Name', title: 'Source Title',
+    }]);
+    const row = card(page, id);
+    const openHistory = async () => {
+        await page.locator('#accountMenuButton').click();
+        await page.locator('#attemptHistoryButton').click();
+    };
+    const attempt = page.locator('.attempt-row');
+    const savedCopy = async name => {
+        const downloadPromise = page.waitForEvent('download');
+        await row.locator('.kebab-btn').click();
+        await row.getByRole('button', { name: 'Download', exact: true }).click();
+        const download = await downloadPromise;
+        expect(download.suggestedFilename()).toBe(name);
+        const streamed = await page.request.get(`/api/file/${id}`);
+        expect(streamed.ok()).toBeTruthy();
+        expect(await readFile(await download.path())).toEqual(await streamed.body());
+    };
+    await openInfo(row);
+    await confirmed(row, originalDisplay);
+    await row.getByRole('button', { name: 'Edit name', exact: true }).click();
+    await expect(input(row)).toHaveValue(originalDisplay);
+    await input(row).fill('Café on the river.webm');
+    const gate = gateRename(page, id);
+    await gate.installed;
+    await input(row).press('Enter');
+    await expect(feedback(row)).toContainText('Café on the river.webm');
+    await row.getByRole('button', { name: 'Close info', exact: true }).click();
+    await savedCopy(originalDisplay);
+    await openHistory();
+    await expect(attempt.locator('.attempt-result')).toContainText('Renaming');
+    await releaseNext(gate);
+    await expect.poll(async () => (await snapshot(page, id)).display_filename).toBe(finalDisplay);
+    await expect(attempt.locator('.attempt-result')).toContainText(finalDisplay);
+    await expect(attempt.locator('.attempt-result')).not.toContainText('Renaming');
+    await page.reload();
+    await expect(row.locator('.history-card-title')).toHaveText('Source Title');
+    await openInfo(row);
+    await confirmed(row, finalDisplay);
+    await row.getByRole('button', { name: 'Edit name', exact: true }).click();
+    await expect(input(row)).toHaveValue(finalDisplay);
+    await input(row).press('Escape');
+    await row.getByRole('button', { name: 'Close info', exact: true }).click();
+    await page.locator('#historySearchToggle').click();
+    await page.locator('#historySearchInput').fill('"Café on the river"');
+    await expect(row).toBeVisible();
+    await savedCopy(finalDisplay);
+    await openHistory();
+    await page.locator('#attemptSearchToggle').click();
+    await page.locator('#attemptSearchInput').fill('"Café on the river"');
+    await expect(attempt).toHaveCount(1);
+    await expect(attempt.locator('.attempt-result')).toContainText(finalDisplay);
+    await expect(attempt.locator('.attempt-title strong')).toHaveText('Source Title');
 });
 
 test('a definite rejection retains submitted text without replacing a newer draft or taking focus', async ({ page }) => {
@@ -253,7 +317,7 @@ test('old reads and an older rename acknowledgement cannot restore an earlier na
     releaseRead();
     await oldRead;
     await expect(feedback(row)).toContainText('Renaming');
-    expect((await snapshot(page, 'rename-stale')).requested_filename).toContain('First canonical');
+    expect((await snapshot(page, 'rename-stale')).pending_rename_filename).toContain('First canonical');
     expect((await page.request.post('/api/rename/rename-stale', { data: { filename: 'Newer remote' } })).ok()).toBeTruthy();
     await refresh(page);
     await releaseNext(gate);
@@ -290,7 +354,7 @@ test('unknown rename survives close/reopen and deliberate replay uses the same f
     await expect(row.locator('.history-info-popover')).toBeVisible();
 });
 
-test('a committed rename with a lost response confirms through the receipt with one filesystem mutation', async ({ page }) => {
+test('a committed rename with a lost response confirms through its receipt', async ({ page }) => {
     await ready(page, [{ id: 'rename-lost-response' }]);
     const row = card(page, 'rename-lost-response');
     let writes = 0;

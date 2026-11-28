@@ -712,7 +712,7 @@
             "source_hints": [
                 {
                     "path": "vdl.py",
-                    "scope": "background_download, progress_hook, request_cancel, request_pause"
+                    "scope": "background_download, progress_hook, staged file publication, request_cancel, request_pause"
                 }
             ],
             "tests": {
@@ -1042,7 +1042,7 @@
             "source_hints": [
                 {
                     "path": "vdl.py",
-                    "scope": "_trusted_download_directories, _is_allowed_download_path, _file_identity, ownership journals"
+                    "scope": "_trusted_download_directories, _is_allowed_download_path, storage path allocation, _file_identity, ownership journals"
                 },
                 {
                     "path": "cache_retirement.py",
@@ -1066,6 +1066,10 @@
                 {
                     "area": "bulk-clear",
                     "reason": "bulk-clear relies on stored-path authorization and captured file identity before reading, publishing, or retiring bytes."
+                },
+                {
+                    "area": "download-lifecycle",
+                    "reason": "download-lifecycle reserves distinct storage paths when publishing completed downloads."
                 },
                 {
                     "area": "download-recovery",
@@ -1118,7 +1122,7 @@
             "source_hints": [
                 {
                     "path": "download_history.py",
-                    "scope": "Attempt history and query/filter persistence"
+                    "scope": "Immutable attempt snapshots, live display filename filtering, and pagination"
                 },
                 {
                     "path": "vdl.py",
@@ -1465,6 +1469,10 @@
                 {
                     "path": "static/app.js",
                     "scope": "Playlist editor, mutation actions, shelf merging, and queue UI"
+                },
+                {
+                    "path": "tests/support/legacy_rename.py",
+                    "scope": "Pending-rename fixtures for shared mutation admission"
                 }
             ],
             "tests": {
@@ -1558,7 +1566,7 @@
             "expands_to": []
         },
         "rename": {
-            "summary": "Rename validation, canonical identity, filesystem recovery, and UI feedback.",
+            "summary": "Display-only rename validation, canonical revisions, legacy filesystem recovery, and UI feedback.",
             "source_hints": [
                 {
                     "path": "vdl.py",
@@ -1571,6 +1579,10 @@
                 {
                     "path": "static/mutations.js",
                     "scope": "Rename-specific admission and response handling"
+                },
+                {
+                    "path": "tests/support/legacy_rename.py",
+                    "scope": "Legacy journal fixtures for upgrade and recovery checks"
                 }
             ],
             "tests": {
@@ -1770,6 +1782,10 @@
                 {
                     "path": "tests/support/fake_ytdlp.py",
                     "scope": "Deterministic downloader transitions and faults"
+                },
+                {
+                    "path": "tests/support/legacy_rename.py",
+                    "scope": "Pre-upgrade rename journal fixtures for recovery and mutation namespace tests"
                 },
                 {
                     "path": "tests/support/fixture_server.py",

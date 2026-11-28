@@ -124,9 +124,10 @@ class RealMediaIntegrationTest(AppCase):
         super().setUp()
         self.media = generate_media(self.temp_dir.name)
 
-    def download(self, url, selector, download_id):
+    def download(self, url, selector, download_id, requested_filename=None):
         self.insert(download_id, url)
-        vdl.db_update_download(download_id, requested_format=selector)
+        vdl.db_update_download(download_id, requested_format=selector,
+                               requested_filename=requested_filename)
         vdl.background_download(url, download_id)
         row = vdl.db_get_download(download_id)
         self.assertEqual(row["status"], "finished", row["progress"])
@@ -173,17 +174,19 @@ class RealMediaIntegrationTest(AppCase):
         actual = streams(row["filename"])
         self.assertTrue(any(item["codec_type"] == "video" and item["height"] == 360 for item in actual))
         self.assertTrue(any(item["codec_type"] == "audio" for item in actual))
+        self.assertTrue(row["display_filename"].endswith(".mp4"))
+        self.assertTrue(row["filename"].endswith("_dash0360.mp4"))
 
         playback = self.client.get("/api/file/dash0360", headers={"Range": "bytes=0-99"})
         self.assertEqual((playback.status_code, len(playback.data)), (206, 100))
         playback.close()
         renamed = self.client.post("/api/rename/dash0360", json={"filename": "renamed-dash"})
         self.assertEqual(renamed.status_code, 200)
-        renamed_path = vdl.db_get_download("dash0360")["filename"]
-        self.assertEqual(renamed.get_json()["filename"], os.path.basename(renamed_path))
-        self.assertTrue(os.path.isfile(renamed_path))
+        self.assertEqual(renamed.get_json()["filename"], "renamed-dash.mp4")
+        self.assertEqual(vdl.db_get_download("dash0360")["filename"], row["filename"])
+        self.assertTrue(os.path.isfile(row["filename"]))
         self.client.post("/api/remove/dash0360")
-        self.assertFalse(os.path.exists(renamed_path))
+        self.assertFalse(os.path.exists(row["filename"]))
 
     def test_separate_stream_audio_selection_is_audio_only(self):
         with fixture_server(self.temp_dir.name) as server:
@@ -193,8 +196,13 @@ class RealMediaIntegrationTest(AppCase):
 
     def test_combined_source_audio_selection_extracts_audio(self):
         with fixture_server(self.temp_dir.name) as server:
-            row = self.download(server.base_url + "/combined.mp4", "bestaudio/best", "mp4audio")
+            row = self.download(server.base_url + "/combined.mp4", "bestaudio/best",
+                                "mp4audio", requested_filename="Café Audio")
         self.assertTrue(all(item["codec_type"] == "audio" for item in streams(row["filename"])))
+        extension = os.path.splitext(row["filename"])[1]
+        self.assertNotEqual(extension, ".mp4")
+        self.assertEqual(row["display_filename"], "Café Audio" + extension)
+        self.assertTrue(row["filename"].endswith("_mp4audio" + extension))
 
     def test_hover_preview_is_a_cached_silent_browser_mp4(self):
         media_path = os.path.join(self.download_dir, "preview-source.mp4")
@@ -246,6 +254,7 @@ class RealMediaIntegrationTest(AppCase):
         first = self.client.get("/api/preview/preview1")
         self.assertEqual(first.status_code, 200)
         self.assertEqual(first.mimetype, "video/mp4")
+        preview_identity = first.headers["ETag"]
         first.close()
 
         preview_path = vdl._preview_path(
@@ -260,8 +269,12 @@ class RealMediaIntegrationTest(AppCase):
         self.assertAlmostEqual(vdl.ffprobe_video_duration(preview_path), 2, delta=0.5)
         modified_at = os.path.getmtime(preview_path)
 
+        renamed = self.client.post("/api/rename/preview1",
+                                   json={"filename": "Renamed preview source"})
+        self.assertEqual(renamed.status_code, 200)
         second = self.client.get("/api/preview/preview1")
         self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.headers["ETag"], preview_identity)
         self.assertEqual(os.path.getmtime(preview_path), modified_at)
         second.close()
 

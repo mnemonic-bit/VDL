@@ -836,6 +836,7 @@ def init_db():
             # Keep the user's basename separate from yt-dlp's reported path.
             # Resumed workers need the same template to find existing parts.
             ("requested_filename", "ALTER TABLE downloads ADD COLUMN requested_filename TEXT"),
+            ("download_work_dir", "ALTER TABLE downloads ADD COLUMN download_work_dir TEXT"),
             # Progress percentages are presentation data. Keep the underlying
             # byte counts so every client can aggregate jobs without losing
             # precision or giving small and large downloads equal weight.
@@ -1241,6 +1242,7 @@ def init_db():
     _recover_rename_operations()
     _recover_removal_operations()
     _recover_bulk_clear_operations()
+    _migrate_display_filenames()
     _reconcile_preference_runtime(restore_rotation=False)
     # The debug reloader's parent must not renew the shared deck alongside
     # its serving child. Ordinary WSGI imports still own their deadline timer.
@@ -1398,6 +1400,7 @@ def db_update_download(download_id, *, status=None, progress=None,
                        speed=None, eta=None, title=None, finished_at=None,
                        formats=None, requested_format=None, output_dir=None,
                        requested_filename=None, display_filename=None,
+                       download_work_dir=None,
                        downloaded_bytes=None,
                        total_bytes=_NO_UPDATE, duration_seconds=_NO_UPDATE,
                        media_metadata_probed=None):
@@ -1426,6 +1429,8 @@ def db_update_download(download_id, *, status=None, progress=None,
         fields.append("requested_format = ?"); values.append(requested_format)
     if output_dir is not None:
         fields.append("output_dir = ?"); values.append(output_dir)
+    if download_work_dir is not None:
+        fields.append("download_work_dir = ?"); values.append(download_work_dir)
     if requested_filename is not None:
         fields.append("requested_filename = ?"); values.append(requested_filename)
     if display_filename is not None:
@@ -1918,6 +1923,12 @@ def _rename_snapshot(conn, download_id, row=None):
             'rename_revision': str(row['rename_revision']), 'removal_revision': str(row['removal_revision'])}
 
 
+def _public_rename_result(result):
+    if 'filename' not in result:
+        return result
+    return dict(result, filename=_display_filename(result))
+
+
 def _rename_checkpoint(phase, operation):
     """Crash-injection seam; callers have already persisted each boundary."""
 
@@ -1998,8 +2009,8 @@ def _rename_unresolved():
             'code': 'rename_recovery_required'}, 503
 
 
-def _assert_no_pending_rename(entry, exclude=None):
-    with db() as conn:
+def _assert_no_pending_rename(entry, exclude=None, *, connection=None):
+    with db() if connection is None else nullcontext(connection) as conn:
         operations = conn.execute('SELECT * FROM rename_operations').fetchall()
         removals = conn.execute("SELECT * FROM removal_operations WHERE phase NOT IN ('done', 'cleaned')").fetchall()
         upload = conn.execute('SELECT cleanup_pending FROM upload_operations WHERE id=?', (entry['id'],)).fetchone()
@@ -2254,8 +2265,78 @@ def _recover_rename_operations():
                 _recover_rename_operation(operation)
 
 
+def _legacy_display_filename(row, renamed):
+    basename = os.path.basename(row['filename'])
+    if renamed or (row['attempt_filename'] and row['attempt_filename'] != basename):
+        return basename
+    stem, extension = os.path.splitext(basename)
+    requested = row['requested_filename']
+    if row['source_type'] == 'download' and not requested:
+        suffix = '_' + row['id']
+        if stem.endswith(suffix):
+            original = stem[:-len(suffix)]
+            # A terminal attempt recorded before upgrade proves the published
+            # basename. Older rows can also have the unmodified source title.
+            if original and (row['attempt_filename'] == basename or
+                    (row['rename_revision'] <= 1 and row['title'] == original)):
+                return original + extension
+    if row['source_type'] == 'upload' and requested and not row['ingest_source_path']:
+        try:
+            requested = _validated_upload_filename(requested)
+        except ValueError:
+            return basename
+        source_stem, source_extension = os.path.splitext(requested)
+        collision = extension == source_extension and re.fullmatch(
+            re.escape(source_stem) + r' \([1-9][0-9]{0,3}\)', stem
+        )
+        if collision and (row['upload_path'] == row['filename']
+                          or row['attempt_filename'] == basename
+                          or row['rename_revision'] == 1):
+            return requested
+    return basename
+
+
+def _migrate_display_filenames():
+    changed = False
+    with _file_operation_lock, _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        rows = conn.execute("""
+            SELECT d.id, d.filename, d.title, d.source_type, d.requested_filename,
+                   d.ingest_source_path, d.rename_revision, u.final_path AS upload_path,
+                   (SELECT a.filename FROM download_attempts AS a
+                    WHERE a.work_id = d.id AND a.status = 'finished' AND a.legacy = 0
+                    ORDER BY a.started_at DESC, a.id DESC LIMIT 1) AS attempt_filename
+            FROM downloads AS d
+            LEFT JOIN upload_operations AS u ON u.id = d.id AND u.phase = 'published'
+            WHERE d.status = 'finished' AND d.filename IS NOT NULL AND d.filename != ''
+              AND d.display_filename IS NULL
+              AND NOT EXISTS (SELECT 1 FROM removal_operations AS r
+                              WHERE r.target_id = d.id AND r.phase NOT IN ('done', 'cleaned'))
+        """).fetchall()
+        if not rows:
+            return
+        pending_ids, pending_paths = set(), set()
+        for operation in conn.execute('SELECT target_id, source, destination FROM rename_operations'):
+            pending_ids.add(operation['target_id'])
+            pending_paths.update((operation['source'], operation['destination']))
+        renamed = {(receipt['target_id'], receipt['revision']) for receipt in conn.execute("""
+            SELECT target_id, json_extract(response, '$.rename_revision') AS revision
+            FROM mutation_receipts
+            WHERE status = 200 AND json_extract(response, '$.mutation.domain') = 'rename'
+              AND json_extract(response, '$.changed') = 1
+        """)}
+        for row in rows:
+            if row['id'] in pending_ids or os.path.abspath(row['filename']) in pending_paths:
+                continue
+            name = _legacy_display_filename(row, (row['id'], str(row['rename_revision'])) in renamed)
+            conn.execute('UPDATE downloads SET display_filename = ? WHERE id = ?', (name, row['id']))
+            changed = True
+    if changed:
+        _publish_metadata_change('rename')
+
+
 def _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, status, outcome='rejected'):
-    state = _rename_snapshot(conn, row['id'], row)
+    state = _public_rename_result(_rename_snapshot(conn, row['id'], row))
     result = dict(state, error=error, changed=False, server_time=int(time.time() * 1000),
                   mutation={'id': mutation_id, 'domain': 'rename', 'outcome': outcome, 'revision': state['rename_revision']})
     conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -2263,33 +2344,36 @@ def _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, 
     return result, status
 
 
-def _rename_rejection(download_id, mutation_id, fingerprint, error, status, outcome='rejected'):
-    with _db_lock, db() as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        actor = _tag_actor(conn)
-        row = _tag_visible_row(conn, download_id, actor) if actor else None
-        if actor is None or row is None:
-            return {'error': 'Authentication required' if actor is None else 'Unknown download id'}, 401 if actor is None else 404
-        receipt = conn.execute('SELECT fingerprint, response, status FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone()
-        if receipt is not None:
-            if receipt['fingerprint'] != fingerprint:
-                return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-            return json.loads(receipt['response']), receipt['status']
-        if conn.execute('SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone():
-            return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-        now = time.time()
-        counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id = ?', (now - 60, actor['id'])).fetchone()
-        active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS (SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (actor['id'],)).fetchone()[0]
-        if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-            return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429
-        return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, status, outcome)
+def _rename_filename_error(row, value, conn):
+    if not isinstance(value, str) or not value.strip():
+        return None, 'Filename must not be empty', 400
+    name = value.strip()
+    if any(char in value for char in ('/', '\\', '\x00')) or name in ('.', '..'):
+        return None, 'Filename must not contain path separators', 400
+    if '\r' in name or '\n' in name:
+        return None, 'Filename must not contain line breaks', 400
+    if row['status'] != 'finished':
+        return None, 'Only finished downloads can be renamed', 409
+    source = row['filename']
+    if not source or not _is_allowed_download_path(source, _trusted_download_directories(conn)):
+        return None, 'Original file is missing on disk', 410
+    if not os.path.isfile(source):
+        return None, 'Original file is missing on disk', 410
+    stem = os.path.splitext(name)[0]
+    final_name = stem + os.path.splitext(source)[1]
+    try:
+        encoded = final_name.encode('utf-8')
+    except UnicodeEncodeError:
+        return None, 'Filename must be valid Unicode', 400
+    if len(encoded) > 255:
+        return None, 'Filename is too long', 400
+    return final_name, None, 200
 
 
 def _execute_rename_mutation(download_id, payload):
     protocol = 'client_mutation_id' in payload or 'expected_revision' in payload
+    committed = False
     with _file_operation_lock:
-        # Authorization and journal/receipt replay precede inspecting old paths:
-        # a completed move necessarily made that old source disappear.
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _tag_actor(conn)
@@ -2298,14 +2382,15 @@ def _execute_rename_mutation(download_id, payload):
             row = _tag_visible_row(conn, download_id, actor)
             if row is None:
                 return {'error': 'Unknown download id'}, 404
-            row = dict(row)
-            state = _rename_snapshot(conn, download_id, row)
-            expected = payload.get('expected_revision') if protocol else state['rename_revision']
-            mutation_id = payload.get('client_mutation_id') if protocol else str(int(time.time() * 1000)) + '-' + secrets.token_hex(16)
+            revision = str(row['rename_revision'])
+            expected = payload.get('expected_revision') if protocol else revision
+            now = time.time()
+            mutation_id = payload.get('client_mutation_id') if protocol else str(int(now * 1000)) + '-' + secrets.token_hex(16)
             match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
             if match is None:
                 return {'error': 'Invalid mutation identifier'}, 400
-            fingerprint = hashlib.sha256(json.dumps(['POST', 'rename.set', download_id, payload.get('filename'), expected],
+            value = payload.get('filename')
+            fingerprint = hashlib.sha256(json.dumps(['POST', 'rename.set', download_id, value, expected],
                                                     ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
             receipt = conn.execute('SELECT fingerprint, status, response FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone()
             operation = conn.execute('SELECT * FROM rename_operations WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone()
@@ -2313,111 +2398,49 @@ def _execute_rename_mutation(download_id, payload):
                 recorded = receipt if receipt is not None else operation
                 if recorded['fingerprint'] != fingerprint:
                     return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                if receipt is not None:
-                    result, status = json.loads(receipt['response']), receipt['status']
-                else:
-                    result = status = None
+                result, status = (json.loads(receipt['response']), receipt['status']) if receipt is not None else (None, None)
                 operation = dict(operation) if operation is not None else None
             else:
-                operation = None
-                now = time.time()
                 _prune_mutation_receipts(conn, now)
                 counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id = ?', (now - 60, actor['id'])).fetchone()
                 active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS (SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (actor['id'],)).fetchone()[0]
                 if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
                     return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429
-                error, status, outcome = None, 200, 'committed'
-                value = payload.get('filename')
-                if int(match.group(1)) / 1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > now + 300:
-                    error, status = 'Mutation identifier expired or clock is incorrect', 400
-                elif not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
-                    error, status = 'Expected revision must be a decimal string', 400
-                elif not isinstance(value, str) or not value.strip():
-                    error, status = 'Filename must not be empty', 400
-                elif any(char in value for char in ('/', '\\', '\x00')) or value.strip() in ('.', '..'):
-                    error, status = 'Filename must not contain path separators', 400
-                elif row['status'] != 'finished':
-                    error, status = 'Only finished downloads can be renamed', 409
-                elif expected != state['rename_revision']:
-                    error, status, outcome = 'Editable state changed; review the current state', 409, 'conflicted'
+                created = int(match.group(1)) / 1000
+                if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
+                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Mutation identifier expired or clock is incorrect', 400)
+                if not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
+                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Expected revision must be a decimal string', 400)
+                if expected != revision:
+                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Editable state changed; review the current state', 409, 'conflicted')
+                try:
+                    _assert_no_pending_rename(dict(row), connection=conn)
+                    final_name, error, status = _rename_filename_error(row, value, conn)
+                except OSError:
+                    return _rename_unresolved()
                 if error is not None:
-                    if outcome != 'conflicted':
-                        outcome = 'rejected'
-                    result = dict(state, error=error, changed=False, server_time=int(now * 1000),
-                                  mutation={'id': mutation_id, 'domain': 'rename', 'outcome': outcome, 'revision': state['rename_revision']})
-                    conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                 (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), now))
-                else:
-                    result = status = None
-        if result is not None and operation is not None and operation['phase'] == 'done':
-            try:
-                _finish_rename_cleanup(operation)
-            except _RenameRecoveryRequired:
-                return _rename_unresolved()
-            except OSError:
-                app.logger.warning('rename recovery outcome=cleanup-required')
-        if result is None and operation is None:
-            try:
-                _assert_no_pending_rename(row)
-                old_path = row.get('filename')
-                if not old_path or not _is_allowed_download_path(old_path):
-                    return _rename_rejection(download_id, mutation_id, fingerprint, 'Original file is missing on disk', 410)
-                source = os.path.abspath(old_path)
-                if os.path.realpath(source) != source:
-                    return _rename_rejection(download_id, mutation_id, fingerprint, 'File location does not support safe rename', 409)
-                identity = _rename_identity(source)
-                old_ext = os.path.splitext(source)[1]
-                base = os.path.splitext(payload['filename'].strip())[0]
-                if not base:
-                    return _rename_rejection(download_id, mutation_id, fingerprint, 'Filename must not be empty', 400)
-                final_name = base + old_ext
-                if len(os.fsencode(final_name)) > 255:
-                    return _rename_rejection(download_id, mutation_id, fingerprint, 'Filename is too long', 400)
-                display_name = final_name if row.get('display_filename') else None
-                destination = source if display_name is not None else os.path.join(os.path.dirname(source), final_name)
-                if destination != source and os.path.lexists(destination):
-                    return _rename_rejection(download_id, mutation_id, fingerprint, 'A file with that name already exists', 409)
-                operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
-                                 fingerprint=fingerprint, actor_session_version=actor['session_version'],
-                                 expected_revision=expected, source=source, destination=destination,
-                                 anchor=os.path.join(os.path.dirname(source), '.vdl-rename-' + secrets.token_hex(16) + '.source'),
-                                 identity=json.dumps(identity), display_name=display_name, phase='prepared', recorded_at=time.time())
-                with _db_lock, db() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    current = _tag_actor(conn)
-                    current_row = _tag_visible_row(conn, download_id, current) if current else None
-                    if current is None:
-                        return {'error': 'Authentication required'}, 401
-                    if current_row is None:
-                        return {'error': 'Unknown download id'}, 404
-                    # Hashing is deliberately outside SQLite serialization;
-                    # admission must therefore recheck namespace, budget, clock.
-                    if (conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone()
-                            or conn.execute('SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone()):
-                        return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                    admitted_now = time.time()
-                    counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id = ?', (admitted_now - 60, current['id'])).fetchone()
-                    active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS (SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
-                    if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                        return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429
-                    created = int(match.group(1)) / 1000
-                    if created < admitted_now - MUTATION_REPLAY_SECONDS or created > admitted_now + 300:
-                        return _record_rename_rejection(conn, current, current_row, mutation_id, fingerprint, 'Mutation identifier expired or clock is incorrect', 400)
-                    if str(current_row['rename_revision']) != expected:
-                        return _record_rename_rejection(conn, current, current_row, mutation_id, fingerprint, 'Editable state changed; review the current state', 409, 'conflicted')
-                    if not _rename_aliases_authorized(conn, operation, current):
-                        return _record_rename_rejection(conn, current, current_row, mutation_id, fingerprint, 'File location does not support safe rename', 409)
-                    conn.execute('INSERT INTO rename_operations(' + ','.join(operation) + ') VALUES (' + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
-                _rename_checkpoint('prepared', operation)
-            except FileNotFoundError:
-                return _rename_rejection(download_id, mutation_id, fingerprint, 'Original file is missing on disk', 410)
-            except OSError:
-                return _rename_unresolved()
-        if result is None:
+                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, status)
+                changed = final_name != _display_filename(dict(row))
+                if changed:
+                    conn.execute('UPDATE downloads SET display_filename = ? WHERE id = ?', (final_name, download_id))
+                state = _public_rename_result(_rename_snapshot(conn, download_id))
+                result = dict(state, changed=changed, server_time=int(now * 1000),
+                              mutation={'id': mutation_id, 'domain': 'rename',
+                                        'outcome': 'committed', 'revision': state['rename_revision']})
+                conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                             (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), now))
+                committed = True
+        if operation is not None:
             result, status = _recover_rename_operation(operation, request_actor=True)
+            if status == 200:
+                _migrate_display_filenames()
+        if committed:
+            _rename_checkpoint('committed', result)
+            if result['changed']:
+                _publish_metadata_change('rename')
         if not protocol and status == 200:
             return {'message': 'Renamed' if result['changed'] else 'Unchanged', 'id': download_id,
-                    'filename': result['display_filename'] or os.path.basename(result['filename'])}, status
+                    'filename': _display_filename(result)}, status
         return result, status
 
 
@@ -2516,6 +2539,34 @@ def db_remove_download_tag(download_id, value):
     return tags, changed
 
 
+def _download_artifact_names(directory, entry_id, *, strict=False):
+    """Find files whose names carry the worker's output-template ID."""
+    owned_name = re.compile(rf"^.*_{re.escape(str(entry_id))}\..+$")
+    try:
+        with os.scandir(directory) as items:
+            return {
+                item.path: item.stat(follow_symlinks=False)
+                for item in items
+                if owned_name.fullmatch(item.name)
+                and (item.is_file(follow_symlinks=False) or item.is_symlink())
+            }
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if strict:
+            raise
+        return {}
+
+
+def _claimed_download_paths(excluding=()):
+    with db() as conn:
+        return {
+            os.path.realpath(row['filename'])
+            for row in conn.execute('SELECT id, filename FROM downloads WHERE filename IS NOT NULL')
+            if row['id'] not in excluding
+        }
+
+
 def _download_artifact_candidates(entry, fallback_dir=None, *, strict=False):
     """Capture the existing cleanup scope without applying effects."""
     candidates = set()
@@ -2544,31 +2595,30 @@ def _download_artifact_candidates(entry, fallback_dir=None, *, strict=False):
     if filename:
         search_dirs.add(os.path.dirname(os.path.abspath(filename)))
 
-    # Every output template includes this random row ID. It remains present in
-    # split-format, fragment, .part, and .ytdl names even when no filename was
-    # recorded before cancellation.
-    owned_name = re.compile(rf"^.*_{re.escape(str(entry['id']))}\..+$")
-    for directory in filter(None, search_dirs):
-        try:
-            with os.scandir(os.path.abspath(directory)) as items:
-                for item in items:
-                    if (owned_name.fullmatch(item.name)
-                            and (item.is_file(follow_symlinks=False)
-                                 or item.is_symlink())):
-                        candidates.add(item.path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            if strict:
-                raise
+    work_dir = entry.get('download_work_dir')
+    staged_identities = set()
+    if work_dir and os.path.isdir(work_dir) and not os.path.islink(work_dir):
+        staged = _download_artifact_names(work_dir, entry['id'], strict=strict)
+        candidates.update(staged)
+        staged_identities.update(
+            (info.st_dev, info.st_ino) for info in staged.values()
+            if stat.S_ISREG(info.st_mode)
+        )
 
-    if filename:
-        with db() as conn:
-            references = conn.execute('SELECT id, filename FROM downloads WHERE id != ? AND filename IS NOT NULL', (entry['id'],)).fetchall()
-        if any(os.path.abspath(reference['filename']) == os.path.abspath(filename)
-               and reference['id'] not in entry.get('_removing_ids', ()) for reference in references):
-            candidates.discard(filename)
-    return candidates
+    # Older workers wrote files straight into output_dir. A staged worker
+    # only owns a public pathname when the row records it or when its inode
+    # matches a staged file linked immediately before an interrupted commit.
+    for directory in filter(None, search_dirs):
+        if work_dir and not staged_identities:
+            continue
+        paths = _download_artifact_names(os.path.abspath(directory), entry['id'], strict=strict)
+        candidates.update(
+            path for path, info in paths.items()
+            if not work_dir or (info.st_dev, info.st_ino) in staged_identities
+        )
+
+    claimed = _claimed_download_paths({entry['id'], *entry.get('_removing_ids', ())})
+    return {path for path in candidates if os.path.realpath(path) not in claimed}
 
 
 def delete_download_artifacts(entry, fallback_dir=None):
@@ -2581,7 +2631,16 @@ def delete_download_artifacts(entry, fallback_dir=None):
         except FileNotFoundError:
             # A postprocessor may already have consumed a temporary file.
             pass
+    _remove_empty_download_work_dir(entry.get('download_work_dir'), entry['id'])
     return removed
+
+
+def _remove_empty_download_work_dir(directory, entry_id):
+    if directory and os.path.basename(directory) == f'.vdl-download-{entry_id}':
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
 
 
 def _removal_checkpoint(phase, operation):
@@ -2686,7 +2745,9 @@ def _restore_removal_sources(operation):
 
 
 def _finish_removal_cleanup(operation):
+    source_directories = set()
     for item in json.loads(operation['artifacts']):
+        source_directories.add(os.path.dirname(item['source']))
         for path in (item['retired'], item['anchor']):
             if not _removal_exists(path):
                 continue
@@ -2695,6 +2756,8 @@ def _finish_removal_cleanup(operation):
             os.unlink(path)
             _rename_sync(os.path.dirname(path))
             _removal_checkpoint('retired_removed' if path == item['retired'] else 'anchor_removed', operation)
+    for directory in source_directories:
+        _remove_empty_download_work_dir(directory, operation['target_id'])
     _removal_phase(operation, 'cleaned')
 
 
@@ -3439,14 +3502,14 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
         return downloads
 
 
+def _display_filename(entry):
+    return entry.get('display_filename') or os.path.basename(entry.get('filename') or '') or None
+
+
 def _public_download_entry(entry):
     """Keep physical library paths out of ordinary browser responses."""
     public = dict(entry)
-    stored = public.get('filename')
-    public['filename'] = (
-        public.get('display_filename') or os.path.basename(stored)
-        if stored else None
-    )
+    public['filename'] = _display_filename(entry)
     if (entry['status'] in ('starting', 'downloading', 'paused')
             and is_cancel_requested(entry['id'])):
         public['progress'] = 'Stopping download; waiting for the source to respond'
@@ -3776,10 +3839,7 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
                 return False
 
     title = _history_search_key(entry.get('title'))
-    display_filename = _history_search_key(
-        entry.get('display_filename')
-        or os.path.basename(entry.get('filename') or '')
-    )
+    display_filename = _history_search_key(_display_filename(entry))
     tags = {
         _history_search_key(tag) for tag in entry.get('tags', [])
     }
@@ -4453,7 +4513,7 @@ def _shuffle_choice(candidates):
 
 def _playback_item(entry, *, include_source_revision=False):
     filename = entry.get('filename') or ''
-    title = entry.get('title') or Path(filename).stem or 'Untitled download'
+    title = entry.get('title') or Path(_display_filename(entry) or '').stem or 'Untitled download'
     item = {
         'id': str(entry['id']),
         'title': title,
@@ -4576,7 +4636,7 @@ def _playlist_download_playable(entry, user_id, is_admin):
 
 def _playlist_download_row(conn, download_id):
     row = conn.execute(
-        "SELECT id, status, filename, title, duration_seconds, visibility, "
+        "SELECT id, status, filename, display_filename, title, duration_seconds, visibility, "
         "owner_user_id FROM downloads WHERE id = ?",
         (download_id,),
     ).fetchone()
@@ -4634,7 +4694,7 @@ class PlaylistService:
         return conn.execute(
             "SELECT playlist_items.download_id, downloads.id AS id, "
             "playlist_items.position, "
-            "playlist_items.added_at, downloads.status, downloads.filename, "
+            "playlist_items.added_at, downloads.status, downloads.filename, downloads.display_filename, "
             "downloads.title, downloads.duration_seconds, "
             "downloads.visibility, downloads.owner_user_id "
             "FROM playlist_items "
@@ -5985,16 +6045,17 @@ class _RedactingYtdlpLogger:
         _redact_sensitive_text(message, self._sensitive_values)
 
 
-def _resolve_companion_download(user, request_id, canonical_url):
+def _resolve_companion_download(user, request_id, canonical_url, requested_filename=None):
     """Resolve idempotency, dedupe, resume, or insert under one transaction."""
     with _db_lock, db() as conn:
         row = conn.execute(
-            "SELECT id, url, status, visibility FROM downloads "
+            "SELECT id, url, status, visibility, requested_filename FROM downloads "
             "WHERE owner_user_id = ? AND extension_request_id = ?",
             (user['id'], request_id),
         ).fetchone()
         if row is not None:
-            if row['url'] != canonical_url:
+            if (row['url'] != canonical_url or
+                    (requested_filename is not None and row['requested_filename'] != requested_filename)):
                 return None, 'conflict', None
             return dict(row), 'existing', None
 
@@ -6002,8 +6063,9 @@ def _resolve_companion_download(user, request_id, canonical_url):
             "SELECT id, url, status, visibility FROM downloads "
             "WHERE owner_user_id = ? AND browser_authenticated = 1 "
             "AND url = ? AND status IN ('starting', 'downloading', 'paused') "
+            "AND (? IS NULL OR requested_filename = ?) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (user['id'], canonical_url),
+            (user['id'], canonical_url, requested_filename, requested_filename),
         ).fetchone()
         if row is not None:
             return dict(row), 'already_active', None
@@ -6012,8 +6074,9 @@ def _resolve_companion_download(user, request_id, canonical_url):
             "SELECT id, url, status, visibility FROM downloads "
             "WHERE owner_user_id = ? AND browser_authenticated = 1 "
             "AND url = ? AND status IN ('cancelled', 'interrupted') "
+            "AND (? IS NULL OR requested_filename = ?) "
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (user['id'], canonical_url),
+            (user['id'], canonical_url, requested_filename, requested_filename),
         ).fetchone()
         if row is not None:
             conn.execute(
@@ -6036,11 +6099,11 @@ def _resolve_companion_download(user, request_id, canonical_url):
             "INSERT INTO downloads("
             "id, url, status, progress, created_at, owner_user_id, "
             "owner_username, visibility, browser_authenticated, "
-            "extension_request_id"
-            ") VALUES (?, ?, 'starting', '0%', ?, ?, ?, 'private', 1, ?)",
+            "extension_request_id, requested_filename"
+            ") VALUES (?, ?, 'starting', '0%', ?, ?, ?, 'private', 1, ?, ?)",
             (
                 download_id, canonical_url, time.time(), user['id'],
-                user['username'], request_id,
+                user['username'], request_id, requested_filename,
             ),
         )
         download_history.record(conn, download_id, create=True)
@@ -6984,9 +7047,13 @@ def _validated_custom_filename(value):
     name = value.strip()
     if not name:
         raise ValueError('Filename must not be empty')
-    if ('/' in name or '\\' in name or '\x00' in name
+    if ('/' in name or '\\' in name or '\x00' in name or '\r' in name or '\n' in name
             or name in ('.', '..')):
-        raise ValueError('Filename must not contain path separators')
+        raise ValueError('Filename must be a valid basename')
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Filename must be a valid basename') from None
 
     # The downloaded media decides its extension. Mirroring inline rename
     # avoids names such as video.webm.mp4 when a user supplies a suffix.
@@ -7133,6 +7200,71 @@ def background_download(url, download_id, cookie_bundle=None):
             event_bus.publish('change', {'reason': 'worker-stopped', 'id': download_id})
 
 
+def _prepare_download_work_dir(entry, output_dir, download_id):
+    work_dir = os.path.join(output_dir, f'.vdl-download-{download_id}')
+    try:
+        os.mkdir(work_dir, 0o700)
+    except FileExistsError:
+        if not stat.S_ISDIR(os.lstat(work_dir).st_mode):
+            raise OSError('Download staging directory is unavailable') from None
+        if not entry.get('download_work_dir') and os.listdir(work_dir):
+            raise OSError('Download staging directory is already occupied') from None
+    db_update_download(download_id, download_work_dir=work_dir)
+    if entry.get('output_dir'):
+        # Older releases wrote partials, fragment state and completed streams
+        # beside the final media. Reuse their exact yt-dlp basenames on resume.
+        previous_file = os.path.abspath(entry['filename']) if entry.get('filename') else None
+        claimed = _claimed_download_paths({download_id})
+        for path, info in _download_artifact_names(output_dir, download_id, strict=True).items():
+            suffix = os.path.basename(path).rsplit(f'_{download_id}.', 1)[1]
+            if not stat.S_ISREG(info.st_mode) or os.path.realpath(path) in claimed:
+                continue
+            if (path != previous_file
+                    and not re.search(r'\.part(?:-|$)|\.ytdl$|^f[^.]+\.', suffix)):
+                continue
+            try:
+                _rename_noreplace(path, os.path.join(work_dir, os.path.basename(path)))
+            except FileExistsError:
+                # The staging file belongs to the newer attempt.
+                continue
+    return work_dir
+
+
+def _publish_download_file(source, output_dir, download_id):
+    stem, extension = os.path.splitext(os.path.basename(source))
+    id_suffix = f'_{download_id}'
+    if not stem.endswith(id_suffix):
+        raise OSError('Unexpected download output filename')
+    display_stem = stem.removesuffix(id_suffix)
+    source_info = os.lstat(source)
+    if not stat.S_ISREG(source_info.st_mode):
+        raise OSError('Download output is not a regular file')
+    limit = os.pathconf(output_dir, 'PC_NAME_MAX')
+    claimed = _claimed_download_paths({download_id})
+    storage_stem = display_stem
+    for suffix in range(10000):
+        collision_suffix = f' ({suffix})' if suffix else ''
+        tail = collision_suffix + id_suffix + extension
+        while storage_stem and 0 < limit < len(os.fsencode(storage_stem + tail)):
+            storage_stem = storage_stem[:-1]
+        candidate = os.path.join(output_dir, storage_stem + tail)
+        if os.path.realpath(candidate) in claimed:
+            continue
+        try:
+            os.link(source, candidate, follow_symlinks=False)
+        except FileExistsError:
+            # After a restart the link may already exist for these staged
+            # bytes. An unrelated occupant must keep its name and contents.
+            try:
+                if not os.path.samestat(source_info, os.lstat(candidate)):
+                    continue
+            except FileNotFoundError:
+                continue
+        _rename_sync(output_dir)
+        return candidate, display_stem + extension
+    raise OSError('Unable to choose an unused download filename')
+
+
 def _background_download(url, download_id, cookie_bundle=None):
     sensitive_values = tuple(
         secret
@@ -7141,16 +7273,25 @@ def _background_download(url, download_id, cookie_bundle=None):
         if secret
     )
     cookie_buffer = None
+    output_dir = work_dir = None
+
+    def diagnostic(error):
+        hidden = list(sensitive_values)
+        hidden.extend(path for path in (work_dir, output_dir) if path and os.path.dirname(path) != path)
+        return _redact_sensitive_text(error, hidden)
+
     try:
         prefs = db_get_preferences()
-        output_dir = prefs.get("download_dir", ".")
-        output_dir = _prepare_download_directory(output_dir)
-        db_update_download(download_id, output_dir=os.path.abspath(output_dir))
+        entry = db_get_download(download_id) or {}
+        output_dir = entry.get('output_dir') or prefs.get('download_dir', '.')
+        output_dir = os.path.abspath(output_dir)
+        _prepare_download_directory(output_dir)
+        db_update_download(download_id, output_dir=output_dir)
+        work_dir = _prepare_download_work_dir(entry, output_dir, download_id)
 
         # Check if there's a format override from quality selection; otherwise use preference
-        entry = db_get_download(download_id)
-        fmt = (entry.get('requested_format') if entry else None) or prefs.get("format", "best")
-        requested_filename = entry.get('requested_filename') if entry else None
+        fmt = entry.get('requested_format') or prefs.get("format", "best")
+        requested_filename = entry.get('requested_filename')
         audio_only = fmt == 'bestaudio/best'
 
         # Progress hooks report the paths of individual downloaded formats. The
@@ -7178,7 +7319,7 @@ def _background_download(url, download_id, cookie_bundle=None):
             options = {
                 'format': format_selector,
                 'outtmpl': os.path.join(
-                    output_dir, f'{template_stem}_{download_id}.%(ext)s'
+                    work_dir.replace('%', '%%'), f'{template_stem}_{download_id}.%(ext)s'
                 ),
                 'progress_hooks': [lambda d: progress_hook(d, download_id)],
                 'postprocessor_hooks': [capture_postprocessed_path],
@@ -7299,6 +7440,8 @@ def _background_download(url, download_id, cookie_bundle=None):
             with yt_dlp.YoutubeDL(build_opts(best_id)) as ydl, _guard_download_network(ydl, download_id):
                 govern_download(ydl, _bandwidth, download_id)
                 ydl.download([url])
+        if is_cancel_requested(download_id):
+            raise DownloadCancelled()
         # Re-stat the final file (post-processing may have changed it,
         # e.g. ffmpeg merging .f137 + .f140 into a single .mp4).
         entry = db_get_download(download_id)
@@ -7309,6 +7452,8 @@ def _background_download(url, download_id, cookie_bundle=None):
             )
             # If extension changed during merge (e.g. .webm -> .mp4),
             # try the prefix-matched candidate.
+            if final_path:
+                final_path = os.path.join(work_dir, os.path.basename(final_path))
             if final_path and not os.path.exists(final_path):
                 base, _ = os.path.splitext(final_path)
                 for ext in ('.mp4', '.mkv', '.webm', '.m4a'):
@@ -7317,19 +7462,6 @@ def _background_download(url, download_id, cookie_bundle=None):
                         final_path = cand
                         break
             if final_path and os.path.exists(final_path):
-                if requested_filename:
-                    _, final_ext = os.path.splitext(final_path)
-                    requested_path = os.path.join(
-                        output_dir, requested_filename + final_ext
-                    )
-                    if os.path.realpath(requested_path) != os.path.realpath(final_path):
-                        if os.path.lexists(requested_path):
-                            raise FileExistsError(
-                                f'A file named {os.path.basename(requested_path)} '
-                                'already exists'
-                            )
-                        os.rename(final_path, requested_path)
-                        final_path = requested_path
                 # Probe the merged file with ffprobe for the authoritative
                 # resolution. yt-dlp's progress hook reports the per-stream
                 # resolution, which is None for the audio half of a merged
@@ -7337,11 +7469,16 @@ def _background_download(url, download_id, cookie_bundle=None):
                 # extractors. ffprobe always reflects the final container.
                 final_res = ffprobe_resolution(final_path)
                 final_duration = _consume_media_probe(final_path, final_res)
+                published_path, display_filename = _publish_download_file(final_path, output_dir, download_id)
                 _persist_worker_outcome(
                     download_id,
                     status='finished',
                     progress='100%',
-                    filename=final_path,
+                    filename=published_path,
+                    display_filename=(
+                        requested_filename + os.path.splitext(final_path)[1]
+                        if requested_filename else display_filename
+                    ),
                     filesize=os.path.getsize(final_path),
                     resolution=final_res,
                     duration_seconds=final_duration,
@@ -7350,6 +7487,10 @@ def _background_download(url, download_id, cookie_bundle=None):
                     eta=0,
                     finished_at=time.time(),
                 )
+                try:
+                    os.unlink(final_path)
+                except OSError:
+                    app.logger.warning('Download staging cleanup failed for %s', download_id)
             else:
                 raise FileNotFoundError(
                     'Download completed but the final output file is missing'
@@ -7362,16 +7503,17 @@ def _background_download(url, download_id, cookie_bundle=None):
         else:
             _persist_worker_outcome(
                 download_id, status='error',
-                progress=_redact_sensitive_text(e, sensitive_values),
+                progress=diagnostic(e),
                 finished_at=time.time(),
             )
     except Exception as e:
         _persist_worker_outcome(
             download_id, status='error',
-            progress=_redact_sensitive_text(e, sensitive_values),
+            progress=diagnostic(e),
             finished_at=time.time(),
         )
     finally:
+        _remove_empty_download_work_dir(work_dir, download_id)
         if cookie_buffer is not None:
             cookie_buffer.close()
 
@@ -7514,8 +7656,8 @@ def _reserve_upload_path(directory, filename):
     raise OSError('Unable to choose an unused filename for the upload')
 
 
-def _reserve_mounted_path(directory, filename):
-    """Reserve a new opaque library basename without replacing any file."""
+def _publish_mounted_file(source, directory, filename):
+    """Link the verified bytes to a new opaque library basename."""
     stem, extension = os.path.splitext(filename)
     limit = os.pathconf(directory, 'PC_NAME_MAX')
     available = limit - len(os.fsencode(extension)) - len('--') - 12
@@ -7523,17 +7665,17 @@ def _reserve_mounted_path(directory, filename):
         raise ValueError('Mounted filename extension is too long')
     while len(os.fsencode(stem)) > available:
         stem = stem[:-1]
+    claimed = _claimed_download_paths()
     for _attempt in range(10000):
         candidate = os.path.join(
             directory, f'{stem}--{uuid.uuid4().hex[:12]}{extension}'
         )
+        if os.path.realpath(candidate) in claimed:
+            continue
         try:
-            descriptor = os.open(
-                candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-            )
+            os.link(source, candidate, follow_symlinks=False)
         except FileExistsError:
             continue
-        os.close(descriptor)
         return candidate
     raise OSError('Unable to choose an unused filename for the import')
 
@@ -7763,9 +7905,7 @@ def _ingest_watched_file(source_path, expected_signature, *,
             raise IngestSourceChanged()
 
         with _upload_lock:
-            final_path = _reserve_mounted_path(output_dir, original_name)
-            os.replace(temporary_path, final_path)
-            temporary_path = None
+            final_path = _publish_mounted_file(temporary_path, output_dir, original_name)
 
         if _current_file_identity(final_path) != copy_identity:
             raise IngestSourceChanged()
@@ -8442,7 +8582,7 @@ def extension_downloads():
     data, error = _read_json_body(256 * 1024, require_length=True)
     if error:
         return error
-    if set(data) != {
+    if set(data) - {'filename'} != {
         'schema', 'request_id', 'page_url', 'captured_at', 'cookies',
     } or data.get('schema') != 1:
         return _companion_error(400, 'invalid_request', 'Invalid download request')
@@ -8457,18 +8597,19 @@ def extension_downloads():
             raise ValueError
         canonical_url = _canonical_page_url(data.get('page_url'))
         cookies = _validated_cookies(data.get('cookies'), canonical_url)
+        requested_filename = _validated_custom_filename(data['filename']) if 'filename' in data else None
     except (TypeError, ValueError):
         return _companion_error(400, 'invalid_request', 'Invalid download request')
 
     if _token_rate_limited(auth['id'], request_id):
         return _companion_error(429, 'rate_limited', 'Try downloading again later')
     row, action, event_reason = _resolve_companion_download(
-        auth['user'], request_id, canonical_url
+        auth['user'], request_id, canonical_url, requested_filename
     )
     if action == 'conflict':
         return _companion_error(
             409, 'request_id_conflict',
-            'Request ID was already used for another URL',
+            'Request ID was already used for another URL or filename',
         )
     if event_reason:
         event_bus.publish('change', {'reason': event_reason, 'id': row['id']})
@@ -9073,8 +9214,11 @@ def receive_video_upload(download_id):
                 if operation['cancel_requested'] or is_cancel_requested(download_id):
                     raise DownloadCancelled()
             stem, extension = os.path.splitext(entry['requested_filename'])
+            claimed = _claimed_download_paths({download_id})
             for suffix in range(10000):
                 final_path = os.path.join(output_dir, entry['requested_filename'] if suffix == 0 else f'{stem} ({suffix}){extension}')
+                if os.path.realpath(final_path) in claimed:
+                    continue
                 operation = _upload_phase(download_id, 'publishing', final_path=final_path)
                 try:
                     os.link(temporary_path, final_path)
@@ -9097,9 +9241,9 @@ def receive_video_upload(download_id):
                 final_info = os.stat(final_path, follow_symlinks=False)
                 if str(final_info.st_dev) != operation['device'] or str(final_info.st_ino) != operation['inode']:
                     raise OSError('Upload destination identity changed')
-                conn.execute("UPDATE downloads SET status='finished',progress='100%',filename=?,filesize=?,resolution=?,"
+                conn.execute("UPDATE downloads SET status='finished',progress='100%',filename=?,display_filename=?,filesize=?,resolution=?,"
                              "duration_seconds=?,media_metadata_probed=1,speed=0,eta=0,finished_at=?,downloaded_bytes=?,total_bytes=? WHERE id=?",
-                             (final_path,received,resolution,duration,time.time(),received,received,download_id))
+                             (final_path,entry['requested_filename'],received,resolution,duration,time.time(),received,received,download_id))
                 conn.execute("UPDATE upload_operations SET phase='published',revision=revision+1,cleanup_pending=0 WHERE id=?", (download_id,))
                 conn.execute("INSERT OR IGNORE INTO media_hashes(download_id,state) VALUES (?,'pending')", (download_id,))
                 download_history.record(conn, download_id)
@@ -9112,7 +9256,7 @@ def receive_video_upload(download_id):
         _register_media_assets(download_id)
         _wake_duplicate_backfill()
         with db() as conn:
-            return jsonify({'message':'Video added to library','filename':os.path.basename(final_path), **_upload_result(conn, download_id)})
+            return jsonify({'message':'Video added to library','filename':entry['requested_filename'], **_upload_result(conn, download_id)})
     except DownloadCancelled:
         _finish_upload_failure(download_id, 'cancelled', 'Cancelled')
         with db() as conn:
@@ -9294,7 +9438,10 @@ def _dispatch_download_command(command_id):
                     assets.invalidate([target], conn=conn)
                 delete_download_artifacts(row, db_get_preferences().get('download_dir', '.'))
                 with _db_lock, db() as conn:
-                    conn.execute('UPDATE downloads SET filename = NULL, filesize = NULL WHERE id = ?', (target,))
+                    conn.execute(
+                        'UPDATE downloads SET filename = NULL, display_filename = NULL, filesize = NULL, '
+                        'output_dir = NULL, download_work_dir = NULL WHERE id = ?', (target,)
+                    )
                     conn.execute('DELETE FROM asset_invalidations WHERE download_id = ?', (target,))
         if action in ('submit', 'retry', 'resume'):
             clear_cancel(target)
@@ -9679,7 +9826,7 @@ def rename_download(download_id):
     if error is not None:
         return error
     result, status = _execute_rename_mutation(download_id, payload)
-    response = jsonify(result)
+    response = jsonify(_public_rename_result(result))
     response.status_code = status
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -9789,6 +9936,9 @@ def get_history():
             entry = dict(entry) if entry is not None else None
             available = bool(entry and _playable_library_entry(entry))
             item['library_id'] = entry['id'] if available and item['status'] == 'finished' else None
+            if entry and entry['status'] == item['status'] == 'finished':
+                item['display_filename'] = _display_filename(entry)
+                item['rename_revision'] = str(entry['rename_revision'])
             item['media_state'] = ('available' if item['library_id'] else
                                    'removed' if entry is None else 'unavailable')
             latest = conn.execute(
@@ -9851,7 +10001,8 @@ def retry_download(download_id):
                     return jsonify({'error': 'Download changed; review its current state'}), 409
                 conn.execute(
                     "UPDATE downloads SET status = 'starting', progress = '0%', "
-                    "filename = NULL, finished_at = NULL, downloaded_bytes = 0, "
+                    "filename = NULL, display_filename = NULL, finished_at = NULL, downloaded_bytes = 0, "
+                    "output_dir = NULL, download_work_dir = NULL, "
                     "total_bytes = NULL, filesize = NULL, speed = 0, eta = NULL "
                     "WHERE id = ?", (download_id,),
                 )
@@ -10691,7 +10842,7 @@ def editable_download_state(download_id):
             return jsonify({'error': 'Unknown download id'}), 404
         result = _tag_snapshot(conn, download_id, row)
         result.update(_favorite_snapshot(conn, download_id, row))
-        result.update(_rename_snapshot(conn, download_id, row))
+        result.update(_public_rename_result(_rename_snapshot(conn, download_id, row)))
         result.update(_download_command_snapshot(conn, download_id, row))
         result['removal_revision'] = str(row['removal_revision'])
         result.update(_visibility_snapshot(conn, download_id, row, actor))
@@ -10727,7 +10878,9 @@ def mutation_receipt(mutation_id):
                                      (session.get('user_id'), mutation_id)).fetchone()
         if pending is not None:
             result, status = _recover_rename_operation(dict(pending), request_actor=True)
-            response = jsonify(result)
+            if status == 200:
+                _migrate_display_filenames()
+            response = jsonify(_public_rename_result(result))
             response.status_code = status
             response.headers['Cache-Control'] = 'no-store'
             return response
@@ -10794,6 +10947,8 @@ def mutation_receipt(mutation_id):
                     result = _command_receipt_state(conn, result)
                 if result.get('mutation', {}).get('domain') == 'tags':
                     result['available_tags'] = _tag_vocabulary(conn, actor)
+                if result.get('mutation', {}).get('domain') == 'rename':
+                    result = _public_rename_result(result)
                 response = jsonify(result)
                 response.status_code = receipt['status']
             else:
@@ -10998,13 +11153,15 @@ def stream_file(download_id):
         ext = os.path.splitext(entry.get('filename') or real)[1].lower()
         mimetype = _MIME_MAP.get(ext) or mimetypes.guess_type(real)[0] or 'application/octet-stream'
         as_attachment = request.args.get('download') == '1'
+        name = _display_filename(entry) or os.path.basename(real)
+        # Legacy renames could put line breaks in names that now reach a header.
+        header_name = name.replace('\r', ' ').replace('\n', ' ')
         return send_file(
             real,
             mimetype=mimetype,
             conditional=True,
             as_attachment=as_attachment,
-            download_name=(entry.get('display_filename') or os.path.basename(entry.get('filename') or real))
-            if as_attachment else None,
+            download_name=header_name,
         )
 
 def _asset_eligible(entry):

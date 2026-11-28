@@ -71,6 +71,7 @@ class UploadTest(AppCase):
         self.assertEqual(row["total_bytes"], len(b"video bytes"))
         self.assertIsNone(row["requested_format"])
         self.assertEqual(os.path.basename(row["filename"]), "desktop-video.mp4")
+        self.assertEqual(row["display_filename"], "desktop-video.mp4")
         self.assertEqual(row["output_dir"], os.path.abspath(self.download_dir))
         with open(row["filename"], "rb") as stored:
             self.assertEqual(stored.read(), b"video bytes")
@@ -103,14 +104,28 @@ class UploadTest(AppCase):
             vdl, "inspect_uploaded_video", return_value=None
         ):
             upload_id, response = self.upload(payload=b"new video")
+            second_id, second_response = self.upload(payload=b"another video")
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
         row = vdl.db_get_download(upload_id)
+        second = vdl.db_get_download(second_id)
         self.assertEqual(os.path.basename(row["filename"]), "desktop-video (1).mp4")
+        self.assertEqual(os.path.basename(second["filename"]), "desktop-video (2).mp4")
+        for upload, result in ((row, response), (second, second_response)):
+            self.assertEqual(upload["display_filename"], "desktop-video.mp4")
+            self.assertEqual(result.json["filename"], "desktop-video.mp4")
+            self.assertEqual(result.json["download"]["filename"], "desktop-video.mp4")
         with open(existing, "rb") as original:
             self.assertEqual(original.read(), b"existing")
         with open(row["filename"], "rb") as stored:
             self.assertEqual(stored.read(), b"new video")
+        with open(second["filename"], "rb") as stored:
+            self.assertEqual(stored.read(), b"another video")
+        with vdl.db() as conn:
+            snapshots = conn.execute("SELECT filename FROM download_attempts WHERE work_id IN (?, ?)",
+                                     (upload_id, second_id)).fetchall()
+        self.assertEqual([snapshot["filename"] for snapshot in snapshots], ["desktop-video.mp4"] * 2)
 
     def test_client_path_is_reduced_to_a_safe_basename(self):
         with mock.patch.object(

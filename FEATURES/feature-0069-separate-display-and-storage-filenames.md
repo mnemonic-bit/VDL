@@ -1,7 +1,7 @@
 # Separate display and storage filenames
 
 **Source:** User request to keep unique server filenames and readable video filenames\
-**Status:** Proposed\
+**Status:** Implemented in 0.69.9\
 **Baseline:** Commit `67f3c77`, application version `0.69.0`\
 **Related:** [Feature 0034, unique mounted imports](feature-0034-find-duplicate-media-and-uniquely-name-imports.md) and [Feature 0053, immediate feedback for rename](feature-0053-immediate-feedback-and-safe-recovery-for-rename.md)
 

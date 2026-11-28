@@ -1,5 +1,6 @@
 import os
 import unittest
+from urllib.parse import quote
 
 import vdl
 from tests.support.app_case import AppCase
@@ -81,6 +82,33 @@ class PlaybackTest(AppCase):
             "attachment; filename=\"saved video.mp4\"",
         )
         response.close()
+
+    def test_save_copy_uses_confirmed_unicode_name_and_preserves_stream_identity(self):
+        payload = b"downloadable media"
+        path = self.finished_file(name="storage_test0001.mp4", data=payload)
+        vdl.db_update_download("test0001", display_filename="Readable.mp4",
+                               requested_filename="Submitted")
+        other = self.finished_file("other", name="other.mp4", data=b"other media")
+        vdl.db_update_download("other", display_filename="Café am Fluss.mp4")
+
+        with self.client.get("/api/file/test0001") as stream:
+            result = self.client.post("/api/rename/test0001",
+                                      json={"filename": "Café am Fluss.mkv"})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(stream.data, payload)
+            self.assertNotIn("storage_test0001", stream.headers["Content-Disposition"])
+
+            with self.client.get("/api/file/test0001?download=1") as saved:
+                self.assertEqual(saved.status_code, 200)
+                self.assertEqual(saved.data, payload)
+                self.assertEqual(saved.headers["ETag"], stream.headers["ETag"])
+                encoded = quote("Café am Fluss.mp4")
+                self.assertIn(f"filename*=UTF-8''{encoded}", saved.headers["Content-Disposition"])
+
+        self.assertEqual(self.client.post("/api/remove/test0001").status_code, 200)
+        self.assertFalse(os.path.exists(path))
+        with open(other, "rb") as remaining:
+            self.assertEqual(remaining.read(), b"other media")
 
     def test_supported_audio_and_video_extensions_have_stable_mime_types(self):
         cases = {
