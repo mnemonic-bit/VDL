@@ -9594,7 +9594,9 @@ function handlePlayerShortcut(ev) {
     const fullscreenShortcut = (ev.key === 'f' || ev.key === 'F')
         && endlessPlayback.presentation === 'original';
     const playbackShortcut = ev.key === ' ' && !ev.shiftKey;
-    if (!fullscreenShortcut && !playbackShortcut) return false;
+    const seekShortcut = playerControlsReady && !ev.shiftKey
+        && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight');
+    if (!fullscreenShortcut && !playbackShortcut && !seekShortcut) return false;
 
     if (ev.target instanceof Element) {
         if (ev.target.isContentEditable
@@ -9602,7 +9604,7 @@ function handlePlayerShortcut(ev) {
 
         const control = ev.target.closest('button, input, select, [role="slider"]');
         if (control) {
-            // Space belongs to the focused control; F remains available after
+            // Focused controls keep their native keys. F stays available after
             // using player buttons and ranges without moving keyboard focus.
             if (!fullscreenShortcut || !control.closest('#playerContainer')) return false;
             // Native popups own their typing. Older browsers without :open
@@ -9615,6 +9617,7 @@ function handlePlayerShortcut(ev) {
     ev.preventDefault();
     if (ev.repeat) return true;
     if (fullscreenShortcut) requestPlayerFullscreen();
+    else if (seekShortcut) playerControl(ev.key === 'ArrowLeft' ? 'playerRewind' : 'playerForward').click();
     else togglePlayerPlayback();
     return true;
 }

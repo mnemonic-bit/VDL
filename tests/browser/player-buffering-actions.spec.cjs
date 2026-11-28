@@ -401,6 +401,128 @@ for (const { mode, fullscreen, paused } of [
     });
 }
 
+async function recordSeekWrites(video) {
+    await video.evaluate(video => {
+        window.__shortcutSeekWrites = [];
+        const clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        Object.defineProperty(video, 'currentTime', {
+            configurable: true,
+            get: () => clock.get.call(video),
+            set: target => {
+                window.__shortcutSeekWrites.push({ from: clock.get.call(video), target });
+                clock.set.call(video, target);
+            },
+        });
+    });
+}
+
+async function takeSeekWrites(page) {
+    return page.evaluate(() => window.__shortcutSeekWrites.splice(0));
+}
+
+for (const fullscreen of [false, true]) {
+    test(`arrow keys seek ten seconds during ${fullscreen ? 'fullscreen' : 'overlay'} playback`, async ({ page }) => {
+        await addVideo(page);
+        await openVideo(page);
+        await playing(page);
+        const container = page.locator('#playerContainer');
+        const video = page.locator('#playerVideo');
+        if (fullscreen) {
+            await page.locator('#playerFullscreen').click();
+            await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+        }
+        await container.focus();
+        await expect(container).toBeFocused();
+        await video.evaluate(video => { video.currentTime = 15; });
+        await recordSeekWrites(video);
+
+        for (const [key, offset] of [['ArrowLeft', -10], ['ArrowRight', 10]]) {
+            await page.keyboard.press(key);
+            const writes = await takeSeekWrites(page);
+            expect(writes).toHaveLength(1);
+            const { from, target } = writes[0];
+            expect(target - from).toBeCloseTo(offset, 1);
+            await expect.poll(() => video.evaluate((video, target) =>
+                !video.seeking && video.currentTime > target + 0.02 && video.currentTime < target + 1.5,
+            target)).toBe(true);
+            expect(await video.evaluate(video => video.paused)).toBe(false);
+            await expect(video.locator('source')).toHaveAttribute('src', '/api/file/buffer-actions');
+        }
+    });
+}
+
+test('arrow keys share the seek button limits and availability', async ({ page }) => {
+    await addVideo(page);
+    await openVideo(page);
+    await playing(page);
+    await page.locator('#playerPlayPause').click();
+    const container = page.locator('#playerContainer');
+    const video = page.locator('#playerVideo');
+    const duration = await video.evaluate(video => video.duration);
+    await recordSeekWrites(video);
+
+    const directions = [
+        { key: 'ArrowLeft', button: page.locator('#playerRewind'), position: 3, limit: 0 },
+        { key: 'ArrowRight', button: page.locator('#playerForward'), position: 27, limit: duration - 0.001 },
+    ];
+    for (const { key, button, position, limit } of directions) {
+        await video.evaluate((video, position) => { video.currentTime = position; }, position);
+        await takeSeekWrites(page);
+        await button.click();
+        const buttonWrites = await takeSeekWrites(page);
+        expect(buttonWrites).toHaveLength(1);
+        expect(buttonWrites[0].target).toBeCloseTo(limit, 3);
+
+        await video.evaluate((video, position) => { video.currentTime = position; }, position);
+        await takeSeekWrites(page);
+        await container.focus();
+        await page.keyboard.press(key);
+        const keyWrites = await takeSeekWrites(page);
+        expect(keyWrites).toHaveLength(1);
+        expect(keyWrites[0].target).toBe(buttonWrites[0].target);
+    }
+
+    await video.evaluate(video => {
+        Object.defineProperty(video, 'seekable', { configurable: true, value: { length: 0 } });
+        video.dispatchEvent(new Event('progress'));
+    });
+    for (const { key, button } of directions) {
+        await expect(button).toBeDisabled();
+        await page.keyboard.press(key);
+        expect(await takeSeekWrites(page)).toEqual([]);
+    }
+});
+
+test('focused seek and volume sliders keep their arrow key steps', async ({ page }) => {
+    await addVideo(page);
+    await openVideo(page);
+    await playing(page);
+    await page.locator('#playerPlayPause').click();
+    const video = page.locator('#playerVideo');
+    await video.evaluate(video => { video.currentTime = 15; });
+    await recordSeekWrites(video);
+
+    const seek = page.locator('#playerSeek');
+    await expect(seek).toHaveValue('15');
+    await seek.focus();
+    await expect(seek).toBeFocused();
+    for (const [key, target] of [['ArrowLeft', 14.9], ['ArrowRight', 15]]) {
+        await page.keyboard.press(key);
+        await expect(seek).toHaveValue(String(target));
+        expect((await takeSeekWrites(page)).map(write => write.target)).toEqual([target]);
+    }
+
+    await page.locator('#playerMute').focus();
+    await page.keyboard.press('Tab');
+    const volume = page.locator('#playerVolume');
+    await expect(volume).toBeFocused();
+    for (const [key, value] of [['ArrowLeft', '99'], ['ArrowRight', '100']]) {
+        await page.keyboard.press(key);
+        await expect(volume).toHaveValue(value);
+        expect(await takeSeekWrites(page)).toEqual([]);
+    }
+});
+
 test('ten-second buttons preserve explicit seeks into configured intro and outro boundaries', async ({ page }) => {
     await page.request.post('/api/preferences', { data: { skip_video_edges: true } });
     await page.evaluate(() => loadPreferences());

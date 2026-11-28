@@ -479,8 +479,9 @@ Issue 88 tracks Library cards that stay visible with progress feedback after
 the user selects Delete. The card must disappear on local queue admission
 while the delete request runs in the background.
 
-Issue 89 tracks missing Left Arrow and Right Arrow shortcuts for the built-in
-player's 10-second rewind and forward actions.
+Issue 89 was fixed locally in version `0.69.7`. Left Arrow and Right Arrow
+use the built-in player's 10-second rewind and forward actions in the overlay
+and fullscreen. Focused Seek and Volume sliders keep their native steps.
 
 Issue 90 tracks Library thumbnails that lag after pagination and Delete.
 A running hover-preview montage can delay uncached thumbnails, and deletion

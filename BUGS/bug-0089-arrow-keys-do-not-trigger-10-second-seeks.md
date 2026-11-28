@@ -2,8 +2,8 @@
 
 **Severity:** Low
 
-**Status:** Open. User-reported behavior reviewed against commit `67f3c77`
-(version `0.69.0`).
+**Status:** Fixed locally in version `0.69.7`. The original report reviewed
+the user-reported behavior against commit `67f3c77` (version `0.69.0`).
 
 ### Actual behavior
 
@@ -34,19 +34,30 @@ trigger those actions during playback.
   Right Arrow. Verify that each key still adjusts the focused slider using
   its existing step and triggers no separate 10-second seek.
 
-### Source findings
+### Baseline source findings
 
 `handlePlayerShortcut` handles `F` and Space. The seek buttons apply a
 relative offset of `-10` or `+10` seconds through `commitPlayerSeek`, which
 limits the target to the available seekable ranges. The focused Seek and
 Volume sliders already use arrow keys for their native range adjustments.
-[Shortcut handler](../static/app.js#L9532) ·
-[Seek buttons](../static/app.js#L7086) ·
-[Seek limits](../static/app.js#L7031) ·
-[Slider keyboard checks](../tests/browser/player-fullscreen-shortcut.spec.cjs#L52)
+[Shortcut handler](../static/app.js#L9589) ·
+[Seek buttons](../static/app.js#L7128) ·
+[Seek limits](../static/app.js#L7073)
+
+### Implementation
+
+The player shortcut handler activates the matching seek button for Left Arrow
+and Right Arrow. The button applies the existing seek limits and skips the
+action while disabled. Focused controls retain their native arrow-key behavior.
 
 ### Verification
 
-- `passed` — Source review confirmed the missing arrow-key bindings and the
-  existing 10-second button actions.
-- `not_run` — Browser reproduction and acceptance checks remain pending.
+- `failed` on the baseline — Chromium recorded zero seek updates for the
+  arrow keys in the overlay and fullscreen. The slider checks passed.
+- `passed` — Four targeted regressions covered AC-1 through AC-3 in Chromium
+  and Firefox. [Player seek regressions](../tests/browser/player-buffering-actions.spec.cjs#L424)
+- `passed` — `python3 tests/run-area.py playback --layer browser` ran 157
+  Chromium cases.
+- `passed` — `python3 tests/run-area.py --check` validated the test-area map.
+- `passed` — `./tests/run-all.sh --unit` ran 991 cases with nine skips and
+  93.2% `vdl.py` line coverage on Python 3.12.
