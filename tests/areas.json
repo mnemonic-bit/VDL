@@ -2123,11 +2123,15 @@
             "expands_to": []
         },
         "workflow-validation": {
-            "summary": "Pinned CodeQL actions and deterministic validation/release ordering.",
+            "summary": "Pinned CodeQL actions, parallel validation and shard diagnostics, and the required gate for pull requests and publication.",
             "source_hints": [
                 {
                     "path": ".github/workflows/validation.yml",
-                    "scope": "Deterministic gate setup and validation ordering"
+                    "scope": "Preflight, independent validation tiers, Playwright shards, and aggregate dependency results"
+                },
+                {
+                    "path": ".github/workflows/main.yml",
+                    "scope": "Reusable validation prerequisite for companion resolution and publication"
                 },
                 {
                     "path": "scripts/check-codeql-pins.cjs",
@@ -2138,6 +2142,7 @@
                 "python": [],
                 "node": [
                     "tests/codeql-pins.test.cjs",
+                    "tests/extension-workflow.test.cjs",
                     "tests/validation-workflow.test.cjs"
                 ],
                 "browser": [],

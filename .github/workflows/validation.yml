@@ -10,16 +10,16 @@ permissions:
     contents: read
 
 jobs:
-    deterministic-gate:
-        name: Deterministic gate
+    preflight:
+        name: Preflight
         runs-on: ubuntu-24.04
-        timeout-minutes: 60
+        timeout-minutes: 15
         steps:
             - name: Check out repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
+                  ref: ${{ github.sha }}
                   persist-credentials: false
-                  fetch-depth: 0
 
             - name: Set up Python
               uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -35,11 +35,28 @@ jobs:
                   node-version: "24.8.0"
                   package-manager-cache: false
 
-            - name: Install workflow and extension tooling
+            - name: Install workflow tooling
               run: npm ci
 
             - name: Validate CodeQL action pins
               run: node scripts/check-codeql-pins.cjs
+
+    python-coverage:
+        name: Python coverage
+        needs: preflight
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
 
             - name: Install native dependencies
               run: |
@@ -48,13 +65,47 @@ jobs:
                   python -m pip install --upgrade pip
                   python -m pip install -r requirements.txt
 
+            - name: Run Python coverage gate
+              env:
+                  VDL_PYTHON: python
+              run: ./tests/run-all.sh --unit
+
+    node-and-companion:
+        name: Node and Firefox companion
+        needs: preflight
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+                  fetch-depth: 0
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
+
+            - name: Set up Node.js
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  node-version: "24.8.0"
+                  package-manager-cache: false
+
+            - name: Install workflow and extension tooling
+              run: npm ci
+
+            - name: Install server dependencies
+              run: |
+                  python -m pip install --upgrade pip
+                  python -m pip install -r requirements.txt
+
             - name: Run JavaScript tests
               env:
                   VDL_PYTHON: python
               run: node --test tests/*.test.cjs
-
-            - name: Validate multi-platform container dependency lock
-              run: ./tests/container/check-lock.sh
 
             - name: Verify Firefox companion package contents
               env:
@@ -65,20 +116,160 @@ jobs:
                   python scripts/extension_release.py validate --base-ref "$BASE_REF" \
                       --built-dir "$RUNNER_TEMP/extension-build"
 
+    playwright:
+        name: Playwright (${{ matrix.shard }}/4)
+        needs: preflight
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                shard: [1, 2, 3, 4]
+        # Require each shard to report its result, even if the matrix reports success.
+        outputs:
+            shard-1: ${{ matrix.shard == 1 && job.status || '' }}
+            shard-2: ${{ matrix.shard == 2 && job.status || '' }}
+            shard-3: ${{ matrix.shard == 3 && job.status || '' }}
+            shard-4: ${{ matrix.shard == 4 && job.status || '' }}
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
+
+            - name: Set up Node.js
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  node-version: "24.8.0"
+                  package-manager-cache: false
+
+            - name: Install native dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install --yes ffmpeg
+                  python -m pip install --upgrade pip
+                  python -m pip install -r requirements.txt
+
             - name: Install browser dependencies
               working-directory: tests/browser
               run: |
                   npm ci
                   npx playwright install --with-deps chromium
 
-            - name: Run complete deterministic gate
-              id: run-deterministic-gate
-              run: ./tests/run-all.sh --all
+            - name: Run Playwright shard
+              id: run-playwright-shard
+              env:
+                  VDL_PYTHON: python
+              run: python tests/browser/run.py --shard=${{ matrix.shard }}/4
 
             - name: Upload Playwright failure diagnostics
-              if: failure() && steps.run-deterministic-gate.outcome == 'failure'
+              if: failure() && steps.run-playwright-shard.outcome == 'failure'
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
               with:
-                  name: playwright-failure-diagnostics
+                  name: playwright-failure-diagnostics-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
                   path: tests/browser/test-results/
                   if-no-files-found: ignore
+
+    real-media:
+        name: Real media
+        needs: preflight
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
+
+            - name: Install native dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install --yes ffmpeg
+                  python -m pip install --upgrade pip
+                  python -m pip install -r requirements.txt
+
+            - name: Run real-media tests
+              env:
+                  VDL_PYTHON: python
+              run: ./tests/run-all.sh --media
+
+    container:
+        name: Container
+        needs: preflight
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
+
+            - name: Validate multi-platform container dependency lock
+              env:
+                  VDL_LOCK_PYTHON: python
+              run: ./tests/container/check-lock.sh
+
+            - name: Build and smoke-test the container
+              run: ./tests/run-all.sh --container
+
+    deterministic-gate:
+        name: Deterministic gate
+        needs:
+            - preflight
+            - python-coverage
+            - node-and-companion
+            - playwright
+            - real-media
+            - container
+        if: always()
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        steps:
+            - name: Require successful validation jobs
+              env:
+                  VALIDATION_RESULTS: ${{ toJSON(needs) }}
+              run: |
+                  python3 - <<'PY'
+                  import json
+                  import os
+                  import sys
+
+                  results = json.loads(os.environ["VALIDATION_RESULTS"])
+                  required_jobs = (
+                      "preflight", "python-coverage", "node-and-companion",
+                      "playwright", "real-media", "container",
+                  )
+                  failures = []
+                  for job in required_jobs:
+                      result = results.get(job, {}).get("result") or "missing"
+                      if result != "success":
+                          failures.append(f"{job} did not pass ({result})")
+
+                  shard_results = results.get("playwright", {}).get("outputs") or {}
+                  for shard in range(1, 5):
+                      result = shard_results.get(f"shard-{shard}") or "missing"
+                      if result != "success":
+                          failures.append(f"Playwright shard {shard} did not pass ({result})")
+
+                  if failures:
+                      sys.exit("\n".join(failures))
+                  print("All validation jobs and Playwright shards passed")
+                  PY
