@@ -3326,6 +3326,9 @@ function hasRemovalProtocol() {
 function removalIntent(id) {
     return tagMutations.pending().find(entry => entry.kind === 'entry.remove' && entry.targetId === String(id)) || compatibilityRemovals.get(String(id)) || null;
 }
+function hidesLibraryRemoval(entry) {
+    return entry?.viewToken === 'library-delete' && ['queued', 'sending'].includes(entry.status);
+}
 function removalBlocksWrites(id) {
     const intent = removalIntent(id);
     return !!intent && intent.status !== 'rejected' || bulkLibraryRetainedPositions().has(String(id));
@@ -3340,7 +3343,7 @@ function removalText(entry) {
 }
 function removalStatusHtml(id) {
     const entry = removalIntent(id);
-    if (!entry) return '';
+    if (!entry || hidesLibraryRemoval(entry)) return '';
     const action = (mode, label) => `<button type="button" data-removal-action="${mode}" data-intent-id="${escapeAttr(entry.id)}">${label}</button>`;
     const controls = entry.status === 'unconfirmed'
         ? entry.legacy ? action('check', 'Check current entry')
@@ -3352,20 +3355,23 @@ function removalStatusSlot(id) {
     return `<div class="download-command-status entry-removal-status" data-removal-status="${escapeAttr(id)}" aria-live="off">${removalStatusHtml(id)}</div>`;
 }
 function refreshRemovalPresentations() {
-    const entries = tagMutations.pending().filter(entry => entry.kind === 'entry.remove').concat([...compatibilityRemovals.values()]);
+    const entries = tagMutations.pending()
+        .filter(entry => entry.kind === 'entry.remove' && entry.status !== 'confirmed')
+        .concat([...compatibilityRemovals.values()]);
+    const visibleEntries = entries.filter(entry => !hidesLibraryRemoval(entry));
     for (const [id] of removalPositions) if (!removalIntent(id)) removalPositions.delete(id);
     for (const node of document.querySelectorAll('[data-removal-status]')) {
         const html = removalStatusHtml(node.dataset.removalStatus);
         if (node.innerHTML !== html) node.innerHTML = html;
     }
-    for (const entry of entries) {
+    for (const entry of visibleEntries) {
         const message = removalText(entry);
         if (removalAnnouncements.get(entry.id) !== message) {
             removalAnnouncements.set(entry.id, message);
             announceTagStatus(message);
         }
     }
-    for (const id of removalAnnouncements.keys()) if (!entries.some(entry => entry.id === id)) removalAnnouncements.delete(id);
+    for (const id of removalAnnouncements.keys()) if (!visibleEntries.some(entry => entry.id === id)) removalAnnouncements.delete(id);
     for (const row of document.querySelectorAll('[data-row-id]')) {
         const blocked = removalBlocksWrites(row.dataset.rowId);
         row.classList.toggle('entry-removal-pending', blocked);
@@ -3386,9 +3392,9 @@ function refreshRemovalPresentations() {
     }
     const summary = document.getElementById('removal-mutation-summary');
     if (summary) {
-        const html = entries.map(entry => `<div class="download-command-summary-entry"><strong>${escapeHtml(tagState.writer.confirmed(entry.targetId)?.title || 'Entry removal')}</strong>${removalStatusHtml(entry.targetId)}</div>`).join('');
+        const html = visibleEntries.map(entry => `<div class="download-command-summary-entry"><strong>${escapeHtml(tagState.writer.confirmed(entry.targetId)?.title || 'Entry removal')}</strong>${removalStatusHtml(entry.targetId)}</div>`).join('');
         if (summary.innerHTML !== html) summary.innerHTML = html;
-        summary.hidden = !entries.length;
+        summary.hidden = !visibleEntries.length;
     }
     for (const [field, statuses] of [['pending', ['queued', 'sending', 'unconfirmed', 'conflicted']], ['unconfirmed', ['unconfirmed']], ['conflicted', ['conflicted']]]) removalMutationMetrics[field] = entries.filter(entry => statuses.includes(entry.status)).length;
 }
@@ -3420,13 +3426,19 @@ function handleRemovalMutationEvent(event) {
     const entry = tagMutations.status(event.intentId);
     if (event.outcome === 'reconciliation') removalMutationMetrics.reconciliationReads++;
     if (event.outcome === 'confirmed' && entry) finishRemovalPresentation(entry.targetId);
-    else refreshRemovalPresentations();
+    else {
+        refreshRemovalPresentations();
+        if (entry?.viewToken === 'library-delete' && ['rejected', 'conflicted'].includes(event.outcome)) fetchHistory();
+    }
 }
-function deleteDownload(rawId) {
+function deleteDownload(rawId, { fromLibrary = false } = {}) {
     const id = String(rawId);
     closeAllMenus();
     const existing = removalIntent(id);
-    if (existing) { announceTagStatus(removalText(existing)); return; }
+    if (existing) {
+        if (!hidesLibraryRemoval(existing)) announceTagStatus(removalText(existing));
+        return;
+    }
     const upload = droppedUploads.get(id);
     if (upload && !upload.registered && upload.settled && !upload.unknown && !uploadIntent(upload)) {
         droppedUploads.delete(id);
@@ -3447,7 +3459,10 @@ function deleteDownload(rawId) {
     const started = performance.now();
     removalPositions.set(id, historyPageItems.findIndex(info => String(info.id) === id));
     if (hasRemovalProtocol()) {
-        const result = tagMutations.submit({ kind: 'entry.remove', targetId: id, value: { scope: 'entry-and-files' } });
+        const result = tagMutations.submit({
+            kind: 'entry.remove', targetId: id, value: { scope: 'entry-and-files' },
+            viewToken: fromLibrary ? 'library-delete' : null,
+        });
         if (!result.accepted) { removalPositions.delete(id); announceTagStatus(result.message || 'Removal could not be submitted.'); }
         renderDownloadCollections();
         removalMutationMetrics.latestLocalFeedbackMs = Math.max(0, performance.now() - started);
@@ -5430,7 +5445,7 @@ function renderHistoryCard(info) {
     if (!isFinished) {
         menuItems.push(`<button data-download-command="retry" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-url-action="reload" data-download-id="${escapeAttr(id)}" ${urlData}><svg class="menu-icon"><use href="#i-sync"/></svg>Reload</button>`);
     }
-    menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}')"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
+    menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}', { fromLibrary: true })"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
 
     const favoriteButton = renderFavoriteControl(info);
     const viewCount = Math.max(0, Number.parseInt(info.view_count, 10) || 0);
@@ -6710,13 +6725,16 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
         }
     }
 
-    const newHistoryIds = new Set(pageItems.map(i => String(i.id)));
+    // Keep the page positions and playback queue until the server establishes the outcome.
+    const hiddenRemovalIds = new Set(tagMutations.pending().filter(hidesLibraryRemoval).map(entry => entry.targetId));
+    const visiblePageItems = pageItems.filter(info => !hiddenRemovalIds.has(String(info.id)));
+    const newHistoryIds = new Set(visiblePageItems.map(info => String(info.id)));
     pendingHistoryAnimations.forEach(id => {
         if (!newHistoryIds.has(id)) pendingHistoryAnimations.delete(id);
     });
 
     renderCurrentDownloadRows(active);
-    reconcileCards(document.getElementById('historyList'), pageItems, info => renderItem(info, true), 'data-row-id');
+    reconcileCards(document.getElementById('historyList'), visiblePageItems, info => renderItem(info, true), 'data-row-id');
     updateAssetViewport();
     refreshDownloadCommandPresentations();
     refreshRemovalPresentations();

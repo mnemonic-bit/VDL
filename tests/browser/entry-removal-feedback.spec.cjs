@@ -49,36 +49,40 @@ async function flush(page) {
 test.beforeEach(async ({ page }) => reset(page));
 test.setTimeout(25_000);
 
-test('removal retains its row within 50 ms and canonical acknowledgement needs neither SSE nor collection reads', async ({ page }, testInfo) => {
+test('Library Delete hides its card on admission and through a stale collection refresh', async ({ page }) => {
     const id = 'remove-immediate';
     await ready(page, [{ id }, { id: 'remove-neighbor' }]);
     const row = card(page, id);
-    const before = await page.locator('#historyList [data-row-id]').evaluateAll(rows => rows.map(row => row.dataset.rowId));
     const held = await gate(page, id);
     try {
-        const local = await row.evaluate((element, id) => {
-            window.removalOriginalCard = element;
-            const started = performance.now();
-            deleteDownload(id);
-            return { elapsed: performance.now() - started, text: element.textContent, connected: element.isConnected };
-        }, id);
-        expect(local.elapsed).toBeLessThan(50);
-        expect(local.text).toContain('Removing');
-        expect(local.connected).toBe(true);
-        await testInfo.attach('entry-removal-local-feedback', { body: JSON.stringify({ local_feedback_ms: local.elapsed }), contentType: 'application/json' });
-        await expect(status(row, id)).toContainText('Removing');
-        await expect(row).not.toHaveClass(/item-fade-out/);
+        await row.locator('.kebab-btn').click();
+        await row.evaluate(element => {
+            document.addEventListener('click', () => {
+                window.removalCardConnectedAfterClick = element.isConnected;
+            }, { once: true });
+        });
+        await row.getByRole('button', { name: 'Delete', exact: true }).click();
+        expect(await page.evaluate(() => window.removalCardConnectedAfterClick)).toBe(false);
+        await expect(row).toBeHidden();
         await expect.poll(() => held.requests.length).toBe(1);
         expect(held.requests[0].expected_revision).toMatch(/^\d+$/);
         expect(held.requests[0].scope).toBe('entry-and-files');
-        await refresh(page);
-        expect(await row.evaluate(element => element === window.removalOriginalCard)).toBe(true);
-        expect(await page.locator('#historyList [data-row-id]').evaluateAll(rows => rows.map(row => row.dataset.rowId))).toEqual(before);
+        const [snapshot] = await Promise.all([
+            page.waitForResponse('**/api/library?include_order=true'),
+            refresh(page),
+        ]);
+        expect((await snapshot.json()).items.map(item => item.id)).toContain(id);
+        expect(await page.evaluate(id => tagState.selectDownload(id)?.id, id)).toBe(id);
+        await expect(row).toBeHidden();
         let reads = 0;
         page.on('request', request => { if (collectionRequest(request)) reads++; });
         held.release();
+        await expect.poll(async () => (await page.evaluate(() => VDL.entryRemovalMetrics())).acknowledgements).toBe(1);
         await expect(row).toHaveCount(0);
         expect(reads).toBe(0);
+        await refresh(page);
+        await expect(row).toHaveCount(0);
+        expect(held.requests).toHaveLength(1);
         expect((await page.request.get(`/api/file/${id}`)).status()).toBe(404);
         await expect(card(page, 'remove-neighbor')).toBeVisible();
         const metrics = await page.evaluate(() => VDL.entryRemovalMetrics());
@@ -99,28 +103,29 @@ test('real Delete control prevents duplicate removals and contradictory metadata
     page.on('request', request => {
         if (/\/api\/(favorite|rename|visibility)\/remove-duplicates/.test(request.url())) otherWrites++;
     });
+    const favorite = await row.locator('.favorite-toggle').first().elementHandle();
     try {
         await removeThroughMenu(row);
         await expect.poll(() => held.requests.length).toBe(1);
-        await page.evaluate(id => {
+        await page.evaluate(({ id, favorite }) => {
             deleteDownload(id);
             deleteDownload(id);
-            const button = document.querySelector(`[data-row-id="${id}"] .favorite-toggle`);
-            if (button) toggleFavorite(button);
-        }, id);
-        await expect(status(row, id)).toContainText('Removing');
+            toggleFavorite(favorite);
+        }, { id, favorite });
+        await expect(row).toBeHidden();
         expect(held.requests).toHaveLength(1);
         expect(otherWrites).toBe(0);
         const neighbor = card(page, 'remove-editable');
         await neighbor.locator('.favorite-toggle').first().click();
         await expect(neighbor.locator('.favorite-toggle').first()).toHaveAttribute('aria-pressed', 'true');
         held.release();
-        await expect(row).toHaveCount(0);
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     } finally { held.release(); }
 });
 
 test('pending Current removal survives closing and reopening the drawer with an accessible recovery summary', async ({ page }) => {
     const id = 'remove-current';
+    await page.clock.install();
     await ready(page, [{ id, status: 'cancelled', progress: 'Stopped' }]);
     await openCurrent(page);
     const row = card(page, id);
@@ -132,6 +137,10 @@ test('pending Current removal survives closing and reopening the drawer with an 
         await expect(summary(page)).toContainText('Removing');
         await openCurrent(page);
         await expect(status(row, id)).toContainText('Removing');
+        await expect.poll(() => held.requests.length).toBe(1);
+        await page.clock.fastForward(5_100);
+        await expect(status(row, id)).toContainText('Still waiting for removal confirmation.');
+        await expect(summary(page)).toContainText('Still waiting for removal confirmation.');
         held.release();
         await expect(row).toHaveCount(0);
         await expect(summary(page)).not.toContainText('Removing');
@@ -148,6 +157,7 @@ test('a committed removal with a lost response is established by its receipt wit
         await route.abort('failed');
     });
     await removeThroughMenu(card(page, id));
+    await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     await expect(card(page, id)).toHaveCount(0);
     expect(writes).toBe(1);
     expect((await page.request.get(`/api/file/${id}`)).status()).toBe(404);
@@ -172,6 +182,7 @@ test('unknown removal retains its exact attempt until deliberate replay confirms
     expect(requests).toHaveLength(1);
     await page.unroute('**/api/mutations/*');
     await recovery(row, 'replay').click();
+    await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     await expect(row).toHaveCount(0);
     expect(requests).toHaveLength(2);
     expect(requests[1]).toEqual(requests[0]);
@@ -222,11 +233,13 @@ test('explicit receipt checking resolves a committed unknown removal after its s
     expect(writes).toBe(1);
 });
 
-test('a definite refusal retains current fields and enables a corrected future action', async ({ page }) => {
+test('a definite refusal restores the card with current fields and enables a corrected future action', async ({ page }) => {
     const id = 'remove-rejected';
-    await ready(page, [{ id }]);
-    await page.route(`**/api/remove/${id}`, route => {
+    await ready(page, [{ id, title: 'Original title' }]);
+    let release;
+    await page.route(`**/api/remove/${id}`, async route => {
         const payload = route.request().postDataJSON();
+        await new Promise(resolve => { release = resolve; });
         return route.fulfill({ status: 400, json: {
             id, removed: false, scope: payload.scope, removal_revision: payload.expected_revision,
             error: 'Removal is temporarily prohibited',
@@ -234,17 +247,21 @@ test('a definite refusal retains current fields and enables a corrected future a
         } });
     });
     const row = card(page, id);
-    await removeThroughMenu(row);
-    await expect(status(row, id)).toContainText('Removal is temporarily prohibited');
-    await expect(row).toBeVisible();
-    expect((await page.request.get(`/api/file/${id}`)).ok()).toBe(true);
-    await seed(page, { id, status: 'finished', title: 'Newer confirmed title', display_filename: 'Newer confirmed title' });
-    await refresh(page);
-    await expect(row).toContainText('Newer confirmed title');
-    await page.unroute(`**/api/remove/${id}`);
-    await recovery(row, 'resolve').click();
-    await page.evaluate(id => deleteDownload(id), id);
-    await expect(row).toHaveCount(0);
+    try {
+        await removeThroughMenu(row);
+        await expect.poll(() => Boolean(release)).toBe(true);
+        await expect(row).toBeHidden();
+        await seed(page, { id, status: 'finished', title: 'Newer confirmed title', file: false });
+        release();
+        await expect(status(row, id)).toContainText('Removal is temporarily prohibited');
+        await expect(row).toBeVisible();
+        await expect(row).toContainText('Newer confirmed title');
+        expect((await page.request.get(`/api/file/${id}`)).ok()).toBe(true);
+        await page.unroute(`**/api/remove/${id}`);
+        await recovery(row, 'resolve').click();
+        await removeThroughMenu(row);
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
+    } finally { release?.(); }
 });
 
 test('a remote rename conflicts with an older removal rather than deleting the newly named file', async ({ page }) => {
@@ -278,6 +295,7 @@ test('an older collection response cannot restore a confirmed removed card', asy
     const read = page.evaluate(() => fetchHistory());
     await expect.poll(() => Boolean(captured && releaseRead)).toBe(true);
     await removeThroughMenu(card(page, id));
+    await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     await expect(card(page, id)).toHaveCount(0);
     releaseRead();
     await read;
@@ -293,6 +311,7 @@ test('confirmed removal preserves attempt History with truthful media-removed st
     const attempt = before.items.find(attempt => attempt.download_id === id);
     expect(attempt).toBeTruthy();
     await removeThroughMenu(card(page, id));
+    await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     await expect(card(page, id)).toHaveCount(0);
     await page.locator('#accountMenuButton').click();
     await page.locator('#attemptHistoryButton').click();
@@ -318,21 +337,16 @@ for (const theme of ['light', 'dark']) {
             await row.locator('.kebab-btn').press('Enter');
             await row.getByRole('button', { name: 'Delete', exact: true }).focus();
             await row.getByRole('button', { name: 'Delete', exact: true }).press('Enter');
-            await expect(status(row, id)).toContainText('Removing');
-            await expect(page.locator('#tagMutationStatus')).toContainText(/Removing/i);
-            const spinner = status(row, id).locator('.options-spinner');
-            if (await spinner.count()) {
-                await expect(spinner).toHaveAttribute('aria-hidden', 'true');
-                await expect(spinner).toHaveCSS('animation-name', 'none');
-            }
+            await expect(row).toBeHidden();
+            await expect.poll(() => held.requests.length).toBe(1);
             expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
             held.release();
-            await expect(row).toHaveCount(0);
+            await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
         } finally { held.release(); }
     });
 }
 
-test('a slow removal explains its pending state after five seconds without another write', async ({ page }) => {
+test('a slow Library Delete stays hidden without removal feedback after five seconds', async ({ page }) => {
     const id = 'remove-slow';
     await page.clock.install();
     await ready(page, [{ id }]);
@@ -340,11 +354,16 @@ test('a slow removal explains its pending state after five seconds without anoth
     try {
         await removeThroughMenu(card(page, id));
         await expect.poll(() => held.requests.length).toBe(1);
+        await expect(card(page, id)).toBeHidden();
+        await expect(page.locator('[data-removal-state] .options-spinner')).toHaveCount(0);
+        await expect(page.getByText('Removing…', { exact: true })).toHaveCount(0);
         await page.clock.fastForward(5_100);
-        await expect(status(card(page, id), id)).toContainText(/waiting|taking|not confirmed/i);
+        await expect(card(page, id)).toBeHidden();
+        await expect(page.getByText('Still waiting for removal confirmation.', { exact: true })).toHaveCount(0);
         expect(held.requests).toHaveLength(1);
         held.release();
-        await expect(card(page, id)).toHaveCount(0);
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
+        await expect(page.locator('#tagMutationStatus')).toHaveText('Entry removed.');
     } finally { held.release(); }
 });
 
@@ -497,7 +516,7 @@ test('known access loss fences a pending removal before its late request can exe
     } finally { held.release(); }
 });
 
-test('filtered absence during pending removal retains its status without implying authoritative deletion', async ({ page }) => {
+test('changing the filter keeps a pending Library removal hidden and preserves its server state', async ({ page }) => {
     const id = 'remove-filtered';
     await ready(page, [{ id }, { id: 'remove-filter-neighbor' }]);
     const held = await gate(page, id);
@@ -507,17 +526,17 @@ test('filtered absence during pending removal retains its status without implyin
         await page.locator('#historySearchToggle').click();
         await page.locator('#historySearchInput').fill('remove-filter-neighbor');
         await refresh(page);
-        await expect(summary(page)).toContainText('Removing');
+        await expect(summary(page)).toBeEmpty();
         expect(await page.evaluate(id => tagState.selectDownload(id) !== null, id)).toBe(true);
         expect((await page.request.get(`/api/file/${id}`)).ok()).toBe(true);
         await page.locator('#historySearchClear').click();
-        await expect(status(card(page, id), id)).toContainText('Removing');
+        await expect(card(page, id)).toBeHidden();
         held.release();
-        await expect(card(page, id)).toHaveCount(0);
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
     } finally { held.release(); }
 });
 
-test('a held removal on page two preserves its page position and card identity through refresh', async ({ page }) => {
+test('a held removal on page two preserves the page and neighboring card order through refresh', async ({ page }) => {
     await ready(page, []);
     for (let index = 0; index < 14; index++) await seed(page, { id: `remove-page-${String(index).padStart(2, '0')}`, status: 'finished' });
     await refresh(page);
@@ -528,16 +547,16 @@ test('a held removal on page two preserves its page position and card identity t
     const order = await cards.evaluateAll(rows => rows.map(row => row.dataset.rowId));
     const id = order[1];
     const row = card(page, id);
-    await row.evaluate(element => { window.removalPageCard = element; });
+    const remaining = order.filter(rowId => rowId !== id);
     const held = await gate(page, id);
     try {
         await removeThroughMenu(row);
-        await expect(status(row, id)).toContainText('Removing');
+        await expect(row).toHaveCount(0);
         await refresh(page);
-        expect(await cards.evaluateAll(rows => rows.map(row => row.dataset.rowId))).toEqual(order);
-        expect(await row.evaluate(element => element === window.removalPageCard)).toBe(true);
+        expect(await cards.evaluateAll(rows => rows.map(row => row.dataset.rowId))).toEqual(remaining);
         await expect(page.locator('#pagerInfo')).toContainText('Page 2 of 2');
         held.release();
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
         await expect(row).toHaveCount(0);
         await expect(cards).toHaveCount(3);
     } finally { held.release(); }
@@ -571,7 +590,7 @@ test('reload adopts authoritative removal without persisting or replaying a brow
     try {
         await removeThroughMenu(card(page, id));
         await expect.poll(() => held.releases.length).toBe(1);
-        await expect(status(card(page, id), id)).toContainText('Removing');
+        await expect(card(page, id)).toBeHidden();
         await page.reload();
         held.release();
         await expect(page.locator('#endlessPlaybackButton')).toBeVisible();
@@ -605,6 +624,7 @@ test('a local canonical rename supplies the generation for immediate subsequent 
         await expect.poll(() => held.requests.length).toBe(1);
         expect(held.requests[0].expected_revision).toBe(current);
         held.release();
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
         await expect(row).toHaveCount(0);
         expect(reads).toBe(0);
         expect((await page.request.get(`/api/file/${id}`)).status()).toBe(404);

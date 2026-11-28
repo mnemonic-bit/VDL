@@ -228,13 +228,14 @@ Features 0060–0067 or change playback, lease, asset-demand, worker, progress, 
 companion ownership.
 
 [Feature 0060: Entry removal](../FEATURES/feature-0060-immediate-feedback-and-safe-entry-removal.md)
-adds `entry.remove` in the independent `entry-removal` domain. Removing feedback
-is synchronous and retains the initiating row/card, position, and confirmed
-playback identity. Duplicate removal and contradictory writes are guarded per
-entry. Canonical acknowledgements remove the presentation without SSE or a
-collection read, preserve attempt History with truthful media-removed state,
+adds `entry.remove` in the independent `entry-removal` domain. Library menu
+Delete hides the card on queue admission, and Current Downloads shows pending
+feedback on the retained row. Confirmed state and playback identity remain
+available while pending. Duplicate removal and contradictory writes are
+guarded per entry. Canonical acknowledgements retire the entry without SSE or
+a collection read, preserve attempt History with truthful media-removed state,
 and install a terminal deletion fence against old reads and metadata callbacks.
-Filtering, pagination, and closed surfaces retain pending recovery status.
+The recovery summary remains available for unknown outcomes across navigation.
 
 The persistent decimal-string removal revision includes identity, worker,
 ownership, and visibility writers. The actor-bound frozen request captures its

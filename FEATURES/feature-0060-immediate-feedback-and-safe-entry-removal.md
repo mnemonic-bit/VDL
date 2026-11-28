@@ -8,22 +8,27 @@
 
 ## Decision summary
 
-Make `deleteDownload` retain a marked **Removing…** row or card until the
-server confirms removal. Guard duplicate requests and fence older reads after
-confirmed deletion. File deletion requires its own durable recovery contract;
-a SQLite receipt cannot establish whether a filesystem effect completed.
+Hide the Library card when its **Delete** menu action enters the mutation
+queue. Current Downloads retains a marked **Removing…** row. Guard duplicate
+requests and fence older reads after confirmed deletion. File deletion requires
+its own durable recovery contract because a SQLite receipt alone cannot
+establish whether a filesystem effect completed.
 
 ## User-visible behavior
 
 - Preserve existing permission checks and any confirmation required by the
   current action, including its distinction between record and file removal.
   Capture that exact removal scope before sending it.
-- Mark the initiating row pending immediately, retaining identity, location,
+- On servers supporting `entry.remove`, hide the Library card on local
+  admission and keep it hidden through collection refreshes while the request
+  is queued or sending. Suppress the spinner and delayed waiting message for
+  that action. [Bug 0088](../BUGS/bug-0088-video-cards-stay-visible-while-delete-waits.md)
+- Mark other initiating rows pending immediately, retaining identity, location,
   and an accessible explanation. Disable duplicate removal and contradictory
   writes to the target while pending. Other entries remain usable.
-- Do not hide the target or announce deletion before acknowledgement. Keep
-  existing playback behavior until authoritative removal; afterward remove
-  invalid playback targets according to the player lifecycle.
+- Announce deletion after acknowledgement. Keep existing playback behavior
+  until authoritative removal, then retire invalid playback targets according
+  to the player lifecycle.
 - On definite rejection, restore controls from current confirmed state, not an
   old whole-entry backup. Unknown results keep **Removal not confirmed** and
   recovery actions; dismissing the message is not cancellation.
@@ -66,7 +71,8 @@ response or cancelled fetch does not establish whether files were removed.
 
 ## Acceptance criteria
 
-1. A held removal retains a marked row, prevents duplicate requests, and keeps
+1. A held Library menu removal hides its card on queue admission. Other held
+   removals retain a marked row. Both prevent duplicate requests and keep
    unrelated work usable. Cancellation before submit sends nothing.
 2. With SSE blocked, confirmation removes it once. Inject older collections and
    metadata acknowledgements: neither restores the entry or ordinary controls.
@@ -80,10 +86,13 @@ response or cancelled fetch does not establish whether files were removed.
 ## Adapter and recovery contract
 
 The registered action is `entry.remove` in the independent `entry-removal`
-domain. Current downloads, Library cards, Info, and the compact recovery summary
-share its status-only intent. Pending removal retains the confirmed entry and
-playback identity. It blocks duplicate removal and conflicting writes to that
-entry while other entries remain usable.
+domain. Current Downloads, Library cards, Info, and the compact recovery
+summary share its intent. Pending removal retains the confirmed entry and
+playback identity. A Library menu intent hides the card while queued or
+sending. Rejection and unknown outcomes restore an accessible card from
+current confirmed data and expose the outcome or recovery controls. Pending
+removal blocks duplicate removal and conflicting writes to that entry while
+other entries remain usable.
 
 The negotiated `entry_removal: 1` capability and `entry.remove` action advertise
 the protocol. `POST /api/remove/<id>` accepts `client_mutation_id`, a decimal-string

@@ -411,11 +411,14 @@ leases, and companion transport keep their existing ownership contracts.
 ### Entry removal ownership and recovery
 
 Feature 0060 registers `entry.remove` in the `entry-removal` domain. The client
-retains the confirmed row, card, and playback target with a status-only pending
-intent. Duplicate removal and contradictory writes are guarded per target;
-other entries remain usable. Canonical deletion installs a terminal identity
-fence and invalidates collection and attempt-History reads before retiring the
-presentation. Filtered or paginated absence cannot establish a removal outcome.
+retains the confirmed entry and playback target while removal is pending. A
+Library menu intent carries a view token that suppresses the card and pending
+status while queued or sending. Rejection and unknown outcomes allow the card
+to render from current confirmed state. Duplicate removal and contradictory
+writes are guarded per target, and other entries remain usable. Canonical
+deletion installs a terminal identity fence and invalidates collection and
+attempt-History reads before retiring the presentation. Filtered or paginated
+absence cannot establish a removal outcome.
 
 The server serializes removal with file operations, asset publication, and
 worker ownership. The persistent decimal-string `removal_revision` covers

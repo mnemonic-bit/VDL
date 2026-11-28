@@ -2,8 +2,8 @@
 
 **Severity:** Medium
 
-**Status:** Open. User-reported behavior reviewed against commit `67f3c77`
-(version `0.69.0`).
+**Status:** Fixed locally in version `0.69.6`. The original report reviewed
+the user-reported behavior against commit `67f3c77` (version `0.69.0`).
 
 ### Actual behavior
 
@@ -40,13 +40,12 @@ the removal.
   current data and the user can see that deletion failed. If the outcome
   cannot be confirmed, verify that removal recovery remains available.
 
-### Source findings
+### Baseline source findings
 
 `deleteDownload` already submits `entry.remove` through the shared mutation
 coordinator when the server supports the removal protocol. `removalStatusHtml`
 renders the spinner and current status. The coordinator supplies the waiting
-message after five seconds. [Delete handler](../static/app.js#L3415) ·
-[Status rendering](../static/app.js#L3328) ·
+message after five seconds. [Delete handler and status rendering](../static/app.js) ·
 [Delay timer](../static/mutations.js#L471)
 
 The expected behavior supersedes Feature 0060’s pending-card rule for this
@@ -54,12 +53,31 @@ menu action. Local queue admission changes what the Library displays. Server
 confirmation still establishes the deletion outcome.
 [Feature 0060](../FEATURES/feature-0060-immediate-feedback-and-safe-entry-removal.md#user-visible-behavior)
 
+### Implementation
+
+The Library card menu passes its origin to the existing `entry.remove`
+intent. The Library renderer omits the card while that intent is queued or
+sending. The UI suppresses pending status for that intent. The confirmed entry
+keeps its position and playback identity until the server establishes the
+outcome. A rejection or conflict restores the card from the latest confirmed
+state and requests a collection refresh. An unknown outcome exposes the
+existing recovery controls.
+
 ### Verification
 
-- `passed` — Source review confirmed the pending spinner and delayed message.
-  Existing browser tests assert that the card remains visible before
-  acknowledgement and shows a waiting message after five seconds.
-  [Pending card check](../tests/browser/entry-removal-feedback.spec.cjs#L52) ·
-  [Delayed response check](../tests/browser/entry-removal-feedback.spec.cjs#L335)
-- `not_run` — Browser reproduction and acceptance checks were not run for
-  this documentation change.
+- `failed` on the baseline. The Chromium regression observed a visible card
+  while the request was held and SSE was blocked.
+- `passed` after the fix. Chromium and Firefox exercised immediate hiding,
+  a stale collection response, the five-second timer, rejection with updated
+  Library data, and recovery of an unknown outcome.
+  [Browser regressions](../tests/browser/entry-removal-feedback.spec.cjs)
+- `passed`. The focused entry-removal, history, and live-refresh run passed
+  95 Python and 23 Node tests.
+- `failed` on the first focused Chromium run. 124 of 125 tests passed. The
+  viewport test in `asset-demand.spec.cjs` exceeded its 10-second deadline.
+  The same test exceeded its deadline on the baseline and passed twice on the
+  fixed code in isolation.
+- `passed`. `python3 tests/run-area.py --check` validated the test-area map.
+- `passed`. `./tests/run-all.sh --unit` ran 991 cases with nine skips and
+  93.2% `vdl.py` line coverage on Python 3.12. The first run stalled in the
+  asset-queue test. The retry used a memory-backed temporary directory.
