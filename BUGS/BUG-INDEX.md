@@ -493,6 +493,15 @@ can proceed while another request checks media. The workflow preserves
 Playwright diagnostics for future failures. The original CI trigger and the
 cause of the reported production delays remain open.
 
+Issue 92 tracks playback controls that reappear when **Repeat current
+video** restarts the video. Replay must preserve control visibility and the
+scheduled auto-hide time.
+
+Issue 93 tracks browser input that queues during Library snapshot processing.
+A controlled refresh delayed the Current Downloads close click and Library
+Search typing by about ten seconds. Search must separate text entry from
+query submission and result rendering.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -586,6 +595,8 @@ cause of the reported production delays remain open.
 - [Bug 0089 — Arrow keys do not trigger 10-second seeks in the built-in player](bug-0089-arrow-keys-do-not-trigger-10-second-seeks.md)
 - [Bug 0090 — Library thumbnails lag after pagination and Delete](bug-0090-library-thumbnails-lag-after-pagination-and-delete.md)
 - [Bug 0091 — Library rotation can lose the More actions click and queue behind media checks](bug-0091-library-rotation-info-click-and-storage-latency.md)
+- [Bug 0092 — Repeat current video reveals hidden playback controls](bug-0092-repeat-reveals-playback-controls.md)
+- [Bug 0093 — Library refresh delays clicks and Search typing](bug-0093-library-refresh-delays-clicks-and-search-typing.md)
 
 ## Accepted UI decisions
 
