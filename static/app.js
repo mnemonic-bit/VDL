@@ -7218,6 +7218,8 @@ function initializePlayerControls() {
             showPlayerControls();
         });
         listen(container, 'keydown', event => {
+            // Handle fullscreen entry before keyboard activity can reveal hidden controls.
+            if ((event.key === 'f' || event.key === 'F') && handlePlayerShortcut(event)) return;
             playerPointerFocus = false;
             if (volume.contains(document.activeElement)) volume.classList.add('volume-keyboard-open');
             showPlayerControls();
@@ -7256,7 +7258,12 @@ function initializePlayerControls() {
                 });
             }
         }
-        listen(document, 'fullscreenchange', () => { syncPlayerControls(); showPlayerControls(); });
+        listen(document, 'fullscreenchange', () => {
+            syncPlayerControls();
+            if (!playerInFullscreen() || container.classList.contains('player-controls-visible')) {
+                showPlayerControls();
+            }
+        });
         const logout = document.querySelector('form.logout-form');
         if (logout) listen(logout, 'submit', resetPlayerListening);
         playerControlsReady = true;

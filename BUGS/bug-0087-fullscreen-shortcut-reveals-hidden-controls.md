@@ -2,8 +2,8 @@
 
 **Severity:** Low
 
-**Status:** Open. User-reported behavior reviewed against commit `67f3c77`
-(version `0.69.0`).
+**Status:** Fixed locally in version `0.69.5`. The original report reviewed
+the user-reported behavior against commit `67f3c77` (version `0.69.0`).
 
 ### Actual behavior
 
@@ -33,16 +33,28 @@ controls back into view, covering part of the video until the next idle timeout.
   hiding after a fresh three-second idle interval, as if the pointer had
   moved at fullscreen entry.
 
-### Source findings
+### Baseline source findings
 
-`handlePlayerShortcut` calls `requestPlayerFullscreen` for `F`. The custom
-controls' `fullscreenchange` listener calls `showPlayerControls`
-unconditionally. `showPlayerControls` makes the controls visible and restarts
-the idle timer. [Shortcut handler](../static/app.js#L9532) ·
-[Fullscreen listener](../static/app.js#L7234) ·
-[Visibility and timer](../static/app.js#L8266)
+The player container's `keydown` listener revealed the controls before the
+document listener processed `F`. The custom controls' `fullscreenchange`
+listener also revealed the controls unconditionally during entry.
+
+### Implementation
+
+The player container processes `F` before treating a key press as control
+activity. Fullscreen entry synchronizes the controls and refreshes the
+three-second idle timer if the controls are visible. Pointer movement reveals
+hidden controls after entry.
 
 ### Verification
 
-- `passed` — Source review confirmed the unconditional reveal and timer reset.
-- `not_run` — The browser reproduction and acceptance checks remain pending.
+- `failed` on the baseline — Chromium entered fullscreen and revealed the
+  controls with the pointer stationary.
+- `passed` — The two targeted regressions covered AC-1 and AC-2 in Chromium
+  and Firefox. [Player interaction regressions](../tests/browser/player-interactions.spec.cjs)
+- `passed` — `python3 tests/run-area.py playback crossfade --layer browser`
+  ran 184 Chromium cases.
+- `passed` — `python3 tests/run-area.py --check` validated the test-area map.
+- `passed` — `./tests/run-all.sh --unit` ran 991 cases with nine skips and
+  93.2% `vdl.py` line coverage on Python 3.12. The retry used a memory-backed
+  temporary directory after the first run stalled in the asset-queue test.

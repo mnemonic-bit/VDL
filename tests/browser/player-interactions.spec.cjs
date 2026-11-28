@@ -73,6 +73,72 @@ test('stationary header and pointer-focused controls do not pin the idle bars', 
     await expect(container).not.toHaveClass(/player-controls-visible/, { timeout: 3800 });
 });
 
+async function openVideoForFullscreenShortcut(page) {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await addVideo(page, 'interaction-one', 'fit-16-9');
+    await page.clock.install();
+    await openVideo(page);
+    const video = page.locator('#playerVideo');
+    const container = page.locator('#playerContainer');
+    await expect.poll(() => video.evaluate(node => playerMediaProgressing.has(node))).toBe(true);
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await expect(container).toBeFocused();
+    await video.hover();
+    await expect(container).toHaveClass(/player-controls-visible/);
+    return { video, container };
+}
+
+async function enterFullscreenUsingShortcut(page) {
+    await page.evaluate(() => {
+        document.addEventListener('fullscreenchange', () => {
+            window.__shortcutFullscreenTarget = document.fullscreenElement?.id;
+        }, { once: true });
+    });
+    await page.keyboard.press('f');
+    await expect.poll(() => page.evaluate(() => window.__shortcutFullscreenTarget)).toBe('playerContainer');
+}
+
+test('F keeps idle controls hidden through entry until the pointer moves', async ({ page }) => {
+    const { video, container } = await openVideoForFullscreenShortcut(page);
+    await page.clock.fastForward(3000);
+    await expect(page.locator('#playerControls')).toBeHidden();
+    await container.evaluate(node => {
+        // Preserve evidence of a reveal even if fullscreen entry hides the controls again.
+        window.__controlsRevealedOnEntry = false;
+        const observer = new MutationObserver(changes => {
+            if (node.classList.contains('player-controls-visible')
+                || changes.some(change => change.oldValue?.split(' ').includes('player-controls-visible'))) {
+                window.__controlsRevealedOnEntry = true;
+            }
+        });
+        observer.observe(node, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+    });
+
+    await enterFullscreenUsingShortcut(page);
+    expect(await page.evaluate(() => window.__controlsRevealedOnEntry)).toBe(false);
+    const entryTime = await video.evaluate(node => node.currentTime);
+    await expect.poll(() => video.evaluate(node => node.currentTime)).toBeGreaterThan(entryTime);
+    await page.clock.fastForward(3000);
+    expect(await page.evaluate(() => window.__controlsRevealedOnEntry)).toBe(false);
+    await expect(page.locator('#playerControls')).toBeHidden();
+
+    const { x, y, width, height } = await video.boundingBox();
+    await page.mouse.move(x + width * 0.6, y + height * 0.6);
+    await expect(page.locator('#playerControls')).toBeVisible();
+});
+
+test('F gives visible controls a fresh three-second idle interval on entry', async ({ page }) => {
+    const { container } = await openVideoForFullscreenShortcut(page);
+    await page.clock.fastForward(2000);
+    await expect(container).toHaveClass(/player-controls-visible/);
+
+    await enterFullscreenUsingShortcut(page);
+    await page.clock.fastForward(2999);
+    await expect(container).toHaveClass(/player-controls-visible/);
+    await page.clock.fastForward(1);
+    await expect(container).not.toHaveClass(/player-controls-visible/);
+});
+
 async function openFullscreenVideo(page) {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.clock.install();
