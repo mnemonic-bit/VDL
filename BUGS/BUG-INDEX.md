@@ -454,6 +454,39 @@ with Python 3.12 and Node.js 24.8.0. The Python 3.12 unit gate passes with
 deterministic gate must pass and its workflow URL and commit SHA must be
 recorded before closure.
 
+Issue 83 tracks the newest-first order in Current Downloads. The drawer must
+display active and resumable downloads oldest first, with new downloads added
+below earlier entries.
+
+Issue 84 tracks queued rows that omit a title already fetched by the Download
+dialog. The Current Downloads API reproduces the missing title while the row
+is waiting for a download slot.
+
+Issue 85 tracks Download submissions that keep the dialog open until the
+server replies, then show a dismissible success message below the main video
+list. The dialog must close and add a pending row to Current Downloads on local
+queue admission. Requests must run or time out in the background without
+showing request feedback on the main view.
+
+Issue 86 tracks fullscreen controls that disappear under the pointer during
+playback and stay visible when playback is paused or ended. It also specifies
+an infinity icon for the Repeat current video button.
+
+Issue 87 tracks the `F` shortcut revealing hidden controls when entering
+fullscreen. Hidden controls must stay hidden. Visible controls must stay
+visible for a fresh idle interval.
+
+Issue 88 tracks Library cards that stay visible with progress feedback after
+the user selects Delete. The card must disappear on local queue admission
+while the delete request runs in the background.
+
+Issue 89 tracks missing Left Arrow and Right Arrow shortcuts for the built-in
+player's 10-second rewind and forward actions.
+
+Issue 90 tracks Library thumbnails that lag after pagination and Delete.
+A running hover-preview montage can delay uncached thumbnails, and deletion
+can block delivery of another video's cached thumbnail.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -538,6 +571,14 @@ recorded before closure.
 - [Bug 0080 — Overlay Escape also exits Firefox macOS application fullscreen](bug-0080-overlay-escape-also-exits-firefox-macos-fullscreen.md)
 - [Bug 0081 — Overlay fullscreen shortcut is ignored after interacting with player controls](bug-0081-overlay-fullscreen-shortcut-ignored-after-control-interaction.md)
 - [Bug 0082 — Tag identity parity test runs before Python dependencies in GitHub Actions](bug-0082-tag-identity-parity-test-runs-before-python-dependencies.md)
+- [Bug 0083 — Current Downloads shows newest entries first](bug-0083-current-downloads-show-newest-first.md)
+- [Bug 0084 — Queued downloads omit known video titles](bug-0084-queued-downloads-omit-known-video-titles.md)
+- [Bug 0085 — Download dialog waits for server acceptance and shows a success notice](bug-0085-download-dialog-waits-for-server-acceptance.md)
+- [Bug 0086 — Fullscreen controls time out during hover and stay visible when paused](bug-0086-fullscreen-controls-ignore-hover-and-paused-idle.md)
+- [Bug 0087 — The F shortcut reveals hidden controls on fullscreen entry](bug-0087-fullscreen-shortcut-reveals-hidden-controls.md)
+- [Bug 0088 — Video cards stay visible while Delete waits for the server](bug-0088-video-cards-stay-visible-while-delete-waits.md)
+- [Bug 0089 — Arrow keys do not trigger 10-second seeks in the built-in player](bug-0089-arrow-keys-do-not-trigger-10-second-seeks.md)
+- [Bug 0090 — Library thumbnails lag after pagination and Delete](bug-0090-library-thumbnails-lag-after-pagination-and-delete.md)
 
 ## Accepted UI decisions
 
