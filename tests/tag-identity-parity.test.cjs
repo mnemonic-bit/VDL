@@ -12,7 +12,7 @@ test('checked-in identity versions negotiate without approximating unknown versi
     const context = vm.createContext({});
     vm.runInContext(source, context);
     const identity = context.VDL.tagIdentity;
-    for (const version of ['14.0.0', '15.0.0', '15.1.0', '16.0.0']) {
+    for (const version of ['14.0.0', '15.0.0', '15.1.0', '16.0.0', '17.0.0']) {
         assert.equal(identity.useVersion(`python-casefold-${version}-v1`), true);
         assert.equal(identity.normalize(' Straße  Σς İ ').key, 'strasse σσ i̇');
         assert.equal(identity.normalize('😀'.repeat(64)).name.length, 128);

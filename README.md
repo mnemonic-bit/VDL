@@ -294,7 +294,7 @@ docker run --rm -p 127.0.0.1:5000:5000 \
   -v /srv/vdl/ingest:/ingest:ro vdl:local
 ```
 
-The image contains yt-dlp `2026.08.19`, Deno `2.9.5`, EJS, curl-cffi,
+The image contains yt-dlp `2026.08.19`, Deno `2.9.8`, EJS, curl-cffi,
 ffmpeg, and ffprobe. It runs through tini as fixed UID/GID `10001:10001` and
 does not contain Chromium or a browser automation package.
 

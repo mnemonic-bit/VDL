@@ -365,6 +365,10 @@
                     "scope": "Hashed multi-platform container dependencies"
                 },
                 {
+                    "path": "requirements-container.constraints",
+                    "scope": "Reviewed pins that the wheel lock must satisfy"
+                },
+                {
                     "path": "tests/container/check-lock.sh",
                     "scope": "Package-index wheel availability and hash verification"
                 }

@@ -2,7 +2,7 @@
 """Regenerate browser identity data from the Python versions used to run VDL.
 
 Example: python3 scripts/generate-tag-identity.py --python python3.11 \
-    --python python3.12 --python python3.13 --python python3.14
+    --python python3.12 --python python3.13 --python python3.14 --python python3.15
 
 Each interpreter contributes its own Unicode tables. Keep the native/test and
 container versions together: capability negotiation deliberately refuses an

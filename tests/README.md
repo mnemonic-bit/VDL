@@ -288,10 +288,10 @@ VDL_TEST_BROWSER=firefox python3 tests/browser/run.py tags.spec.cjs immediate-fe
 
 The tag identity asset contains the Python Unicode tables used by supported
 native interpreters and the container. Regenerate it using Python 3.11, 3.12,
-3.13 and 3.14 together; `--check` verifies reproducibility without writing:
+3.13, 3.14 and 3.15 together; `--check` verifies reproducibility without writing:
 
 ```bash
-python3 scripts/generate-tag-identity.py --python python3.11 --python python3.12 --python python3.13 --python python3.14 --check
+python3 scripts/generate-tag-identity.py --python python3.11 --python python3.12 --python python3.13 --python python3.14 --python python3.15 --check
 ```
 
 The parity test compares the helper with the actual server validator over case

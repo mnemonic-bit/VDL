@@ -27,12 +27,13 @@ check_platform() {
         --python-version "$python_version" \
         --abi "$abi" \
         --require-hashes \
+        -c "$root/requirements-container.constraints" \
         -r "$root/requirements-container.txt"
 }
 
 check_platform 3.12 cp312 amd64 manylinux_2_17_x86_64
 check_platform 3.12 cp312 arm64 manylinux_2_17_aarch64
-check_platform 3.14 cp314 amd64 manylinux_2_17_x86_64
-check_platform 3.14 cp314 arm64 manylinux_2_17_aarch64
+check_platform 3.15 cp315 amd64 manylinux_2_17_x86_64
+check_platform 3.15 cp315 arm64 manylinux_2_17_aarch64
 
-echo "Container dependency lock resolves for Python 3.12 and 3.14 on linux/amd64 and linux/arm64"
+echo "Container dependency lock resolves for Python 3.12 and 3.15 on linux/amd64 and linux/arm64"

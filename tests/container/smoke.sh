@@ -87,12 +87,16 @@ done
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import urllib.error
 import urllib.request
 import zipfile
 
 import vdl
+
+identity_table = Path('/app/static/tag-identity.js').read_text(encoding='utf-8')
+assert f'"{vdl.TAG_IDENTITY_VERSION}":' in identity_table, vdl.TAG_IDENTITY_VERSION
 
 for path in ('/api/health', '/', '/static/app.js', '/static/styles.css'):
     with urllib.request.urlopen('http://127.0.0.1:5000' + path, timeout=3) as response:
