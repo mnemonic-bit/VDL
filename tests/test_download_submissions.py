@@ -30,7 +30,7 @@ class DownloadSubmissionTest(AppCase):
                          for table in ('downloads', 'download_attempts', 'download_commands', 'mutation_receipts'))
 
     def test_acceptance_has_one_correlated_job_and_history_attempt(self):
-        payload = self.payload(format='v360+a1', filename='chosen.webm')
+        payload = self.payload(format='v360+a1', filename='chosen.webm', title='Probed video 🎬')
         with mock.patch.object(vdl, 'enqueue_download') as enqueue:
             response = self.send(payload)
         self.assertEqual(response.status_code, 202)
@@ -45,11 +45,14 @@ class DownloadSubmissionTest(AppCase):
         row = vdl.db_get_download(result['id'])
         self.assertEqual(row['requested_format'], 'v360+a1')
         self.assertEqual(row['requested_filename'], 'chosen')
+        self.assertEqual(row['title'], payload['title'])
         self.assertEqual(row['status'], 'starting')
         self.assertIsNone(row['filename'])
         self.assertEqual(self.counts(), (1, 1, 1, 1))
+        attempt = self.client.get('/api/history').json['items'][0]
+        self.assertEqual(attempt['title'], payload['title'])
         for snapshot in (self.client.get('/api/current-downloads').json[0],
-                         self.client.get('/api/history').json['items'][0],
+                         attempt,
                          self.client.get('/api/downloads/' + result['id'] + '/editable-state').json):
             self.assertEqual(snapshot['current_attempt_id'], result['current_attempt_id'])
             self.assertEqual(snapshot['job_id'], result['job']['id'])
@@ -100,11 +103,11 @@ class DownloadSubmissionTest(AppCase):
         self.assertEqual(self.counts(), (2, 2, 2, 2))
 
     def test_fingerprint_covers_exact_url_options_and_omitted_fields(self):
-        payload = self.payload(filename='chosen.webm')
+        payload = self.payload(filename='chosen.webm', title='Probed video')
         with mock.patch.object(vdl, 'enqueue_download') as enqueue:
             self.assertEqual(self.send(payload).status_code, 202)
             for changes in ({'url': payload['url'] + '?signature=changed'}, {'filename': 'chosen.mp4'},
-                            {'format': None}, {'extra': True}):
+                            {'format': None}, {'title': 'Different video'}, {'extra': True}):
                 response = self.send(dict(payload, **changes))
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(response.json['code'], 'mutation_id_conflict')
@@ -129,7 +132,8 @@ class DownloadSubmissionTest(AppCase):
                         {'url': 'https://fixture.invalid/\nsecret'}, {'url': 'https://bad:port/video'},
                         {'format': 7}, {'format': []}, {'format': ''}, {'format': 'bad\nselector'},
                         {'format': 'x' * 4097}, {'filename': '../secret'}, {'filename': None},
-                        {'filename': 'x' * 1025}, {'cookies': 'secret'}, {'expected_revision': '0'}):
+                        {'filename': 'x' * 1025}, {'title': []}, {'title': '\ud800'},
+                        {'cookies': 'secret'}, {'expected_revision': '0'}):
             with self.subTest(changes=changes), mock.patch.object(vdl, 'enqueue_download') as enqueue:
                 payload = self.payload(**changes)
                 response = self.send(payload)
@@ -281,12 +285,13 @@ class DownloadSubmissionTest(AppCase):
         self.assertEqual(self.counts(), (1, 1, 1, 1))
 
     def test_receipts_never_copy_url_options_or_credentials_into_presentation(self):
-        payload = self.payload(url='https://fixture.invalid/video?token=private-secret', filename='private-name', format='private-selector')
+        payload = self.payload(url='https://fixture.invalid/video?token=private-secret', filename='private-name',
+                               format='private-selector', title='private-title')
         with mock.patch.object(vdl, 'enqueue_download'):
             result = self.send(payload).json
         with vdl.db() as conn:
             stored = conn.execute('SELECT response FROM mutation_receipts').fetchone()[0]
-        for forbidden in (payload['url'], 'private-secret', 'private-name', 'private-selector'):
+        for forbidden in (payload['url'], 'private-secret', 'private-name', 'private-selector', 'private-title'):
             self.assertNotIn(forbidden, stored)
             self.assertNotIn(forbidden, json.dumps(result))
         self.assertEqual(self.receipt(payload).json['id'], result['id'])

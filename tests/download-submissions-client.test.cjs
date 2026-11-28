@@ -57,12 +57,15 @@ test('duplicate clicks share the operation, while intentional same-URL operation
     h.requests.forEach(request => request.resolve(h.ack(request))); await tick();
     assert.equal(h.submit().accepted, false);
 });
-test('captured URL/options remain frozen through newer input and exact same-attempt replay', async () => {
-    const h = harness(); const value = { url: 'https://fixture.invalid/captured', filename: 'Captured', format: 'best' };
+test('captured URL, options and title remain frozen through newer input and exact same-attempt replay', async () => {
+    const h = harness();
+    const value = { url: 'https://fixture.invalid/captured', filename: 'Captured', format: 'best', title: 'Probed title' };
     const entry = h.submit('submission:a', value);
-    value.url = 'https://fixture.invalid/new'; value.filename = 'New';
+    value.url = 'https://fixture.invalid/new'; value.filename = 'New'; value.title = 'New title';
+    assert.equal(entry.accepted, true);
     await tick(); const first = h.requests[0];
     assert.equal(first.body.filename, 'Captured');
+    assert.equal(first.body.title, 'Probed title');
     first.reject(new Error('lost acceptance')); await tick();
     h.requests[1].resolve({ status: 404, body: { error: 'Mutation unavailable', final: false } }); await tick();
     const replay = h.mutations.recover(entry.intentId, { replay: true }); await tick();

@@ -1254,15 +1254,15 @@ def init_db():
 
 
 def db_insert_download(download_id, url, owner_user_id=None,
-                       owner_username=None):
+                       owner_username=None, *, title=None):
     with _db_lock, db() as conn:
         conn.execute(
             "INSERT INTO downloads(id, url, status, progress, created_at, "
-            "owner_user_id, owner_username) "
-            "VALUES (?, ?, 'starting', '0%', ?, ?, ?)",
+            "owner_user_id, owner_username, title) "
+            "VALUES (?, ?, 'starting', '0%', ?, ?, ?, ?)",
             (
                 download_id, url, time.time(), owner_user_id,
-                owner_username,
+                owner_username, title,
             ),
         )
         download_history.record(conn, download_id, create=True)
@@ -6995,6 +6995,16 @@ def _validated_custom_filename(value):
     return stem
 
 
+def _valid_probe_title(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def _persist_worker_outcome(download_id, **changes):
     # Keep ownership until the outcome is durable. A one-shot fallback write
     # can hit the same busy database and strand an active row without a worker.
@@ -8591,6 +8601,7 @@ def add_download():
         url,
         g.current_user['id'],
         g.current_user['username'],
+        title=_valid_probe_title(data.get('title')),
     )
 
     # Store per-download format override if provided (selected quality)
@@ -9370,11 +9381,11 @@ def _execute_download_submission(payload):
                                           'revision': '0', 'outcome': 'rejected'},
                                 error='Too many mutations; wait before submitting more',
                                 code='mutation_limit', server_time=int(now * 1000)), 429
-                error, filename = None, None
+                error, filename, title = None, None, None
                 created = int(match.group(1)) / 1000
                 if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
                     error = 'Mutation identifier expired or clock is incorrect'
-                elif set(payload) - {'client_mutation_id', 'url', 'format', 'filename'}:
+                elif set(payload) - {'client_mutation_id', 'url', 'format', 'filename', 'title'}:
                     error = 'Unsupported download fields'
                 else:
                     try:
@@ -9387,14 +9398,18 @@ def _execute_download_submission(payload):
                             if isinstance(payload['filename'], str) and len(payload['filename'].encode('utf-8')) > 1024:
                                 raise ValueError('Filename is too long')
                             filename = _validated_custom_filename(payload['filename'])
+                        if 'title' in payload:
+                            title = _valid_probe_title(payload['title'])
+                            if title is None:
+                                raise ValueError('Invalid video title')
                     except (ValueError, UnicodeError) as exc:
                         error = str(exc)
                 download_id, attempt_id, job = None, None, None
                 if error is None:
                     download_id, dispatch_id = uuid.uuid4().hex, uuid.uuid4().hex
-                    conn.execute("INSERT INTO downloads(id,url,status,progress,created_at,owner_user_id,owner_username,requested_format,requested_filename) "
-                                 "VALUES (?,?,'starting','0%',?,?,?,?,?)",
-                                 (download_id, payload['url'], now, actor['id'], actor['username'], payload.get('format'), filename))
+                    conn.execute("INSERT INTO downloads(id,url,status,progress,created_at,owner_user_id,owner_username,requested_format,requested_filename,title) "
+                                 "VALUES (?,?,'starting','0%',?,?,?,?,?,?)",
+                                 (download_id, payload['url'], now, actor['id'], actor['username'], payload.get('format'), filename, title))
                     download_history.record(conn, download_id, create=True)
                     attempt_id = _download_command_snapshot(conn, download_id)['current_attempt_id']
                     conn.execute('INSERT INTO download_commands(id,actor_id,mutation_id,target_id,actor_session_version,action,source_attempt_id,attempt_id,phase,recorded_at) '

@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test');
-const { reset, openNewDownload, switchAccount } = require('./support.cjs');
+const { reset, openCurrent, openNewDownload, switchAccount } = require('./support.cjs');
 const { downloadAcceptance, downloadRejection } = require('./submission-support.cjs');
 
 const status = page => page.locator('#downloadSubmissionStatus');
@@ -134,6 +134,41 @@ test('a replacement URL and a late old probe cannot be cleared by an older accep
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/new-draft');
     await expect(page.locator('#optionsFilename')).toHaveValue('keep-new-options');
     await expect(page.locator('#optionsFilename')).toHaveAttribute('placeholder', /New draft/);
+});
+
+test('a queued download shows the replacement URL’s probed title after submission and reload', async ({ page }) => {
+    expect((await page.request.post('/__test__/preferences', { data: { max_concurrent: '1' } })).ok()).toBe(true);
+    expect((await page.request.post('/__test__/hold-downloads')).ok()).toBe(true);
+    const first = await page.request.post('/api/download', {
+        data: { url: 'https://fixture.invalid/occupy-slot' },
+    });
+    expect(first.ok()).toBe(true);
+
+    await expect.poll(() => page.evaluate(() => tagCapabilities?.actions?.includes('download.submit'))).toBe(true);
+    await openNewDownload(page);
+    const url = page.locator('#urlInput');
+    const filename = page.locator('#optionsFilename');
+    await url.fill('https://fixture.invalid/initial-title');
+    await expect(filename).toHaveAttribute('placeholder', /initial-title/);
+    await url.fill('https://fixture.invalid/raw-title');
+    await expect(filename).toHaveAttribute('placeholder', /Rock & Roll <Live>/);
+
+    const submission = page.waitForResponse(response => new URL(response.url()).pathname === '/api/download');
+    await page.locator('#downloadSubmit').click();
+    const accepted = await submission;
+    expect(accepted.status()).toBe(202);
+    const { id } = await accepted.json();
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
+
+    const queued = page.locator(`#currentDownloadsDrawer [data-row-id="${id}"]`);
+    await openCurrent(page);
+    await expect(queued.locator('.download-summary-row')).toContainText('Waiting for a download slot');
+    await expect(queued.locator('.item-title')).toHaveText('Rock & Roll <Live>');
+
+    await page.reload();
+    await openCurrent(page);
+    await expect(queued.locator('.download-summary-row')).toContainText('Waiting for a download slot');
+    await expect(queued.locator('.item-title')).toHaveText('Rock & Roll <Live>');
 });
 
 test('close and reopen retains a pending request and an old acceptance cannot close the new dialog', async ({ page }) => {

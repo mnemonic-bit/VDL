@@ -768,7 +768,11 @@
                 },
                 {
                     "path": "static/app.js",
-                    "scope": "Download form probing, draft retention, and submission recovery"
+                    "scope": "Download form probing, title capture, draft retention, and submission recovery"
+                },
+                {
+                    "path": "static/mutations.js",
+                    "scope": "download.submit request validation and replay"
                 }
             ],
             "tests": {

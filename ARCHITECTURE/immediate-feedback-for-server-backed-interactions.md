@@ -344,7 +344,10 @@ generations independently. Presentation describes delivery only and does not
 create a playable placeholder or project worker progress.
 
 The trusted descriptor sends `POST /api/download` with `client_mutation_id`,
-`url`, and optional `format` and `filename`. Creation has no expected resource
+`url`, and optional `format`, `filename`, and `title`. The title comes from
+the current URL probe. The download row carries it while waiting for a slot,
+and the worker can update it after probing the source. The dialog omits titles
+that would exceed the request body limit. Creation has no expected resource
 revision. Its decoder requires the matching mutation identity and domain,
 `accepted` outcome, decimal-string submission revision, and consistent download,
 attempt, and job identities. A definite rejection has no job. Unsupported

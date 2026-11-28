@@ -1282,7 +1282,13 @@ function startDownload(event) {
     }
     
     for (const id of ['optionsQualitySelect', 'optionsContainerSelect', 'optionsFilename']) downloadOptionValues.set(id, document.getElementById(id).value);
-    submitDownloadRequest({ url, ...(finalFormat ? { format: finalFormat } : {}), ...(customFilename ? { filename: customFilename } : {}) }, {
+    const value = { url, ...(finalFormat ? { format: finalFormat } : {}), ...(customFilename ? { filename: customFilename } : {}) };
+    if (probedTitle.trim() && !/[\uD800-\uDFFF]/u.test(probedTitle)) {
+        // Leave room for the mutation ID so a long source title cannot block submission.
+        const body = JSON.stringify({ ...value, title: probedTitle, client_mutation_id: '0'.repeat(64) });
+        if (new TextEncoder().encode(body).length <= 16384) value.title = probedTitle;
+    }
+    submitDownloadRequest(value, {
         generation, dialogSession, draftGeneration: downloadDraftGeneration,
         fields: downloadOptionDraft(),
     });
@@ -1489,6 +1495,7 @@ let probeTimeout;
 let probeGeneration = 0;
 let probeState = 'empty';
 let probedUrl = '';
+let probedTitle = '';
 let downloadSubmitting = false;
 let downloadDraftGeneration = 0;
 let downloadRestoredOptions = null;
@@ -1680,8 +1687,9 @@ function probeVideoUrl(url, generation) {
             throw new Error('Invalid probe response');
         }
 
-        if (data.title) {
-            document.getElementById('optionsFilename').placeholder = `Will be auto-filled: ${data.title}`;
+        probedTitle = data.title || '';
+        if (probedTitle) {
+            document.getElementById('optionsFilename').placeholder = `Will be auto-filled: ${probedTitle}`;
         }
 
         const select = document.getElementById('optionsQualitySelect');
@@ -1723,6 +1731,7 @@ function probeVideoUrl(url, generation) {
 }
 
 function resetOptions(state = 'empty') {
+    probedTitle = '';
     document.getElementById('optionsQualitySelect').innerHTML =
         '<option value="">Use default preference</option>';
     document.getElementById('optionsContainerSelect').innerHTML =

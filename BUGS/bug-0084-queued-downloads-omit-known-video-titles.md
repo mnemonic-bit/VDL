@@ -2,8 +2,9 @@
 
 **Severity:** Low
 
-**Status:** Open. Reproduced at the API on commit `67f3c77` (version `0.69.0`)
-on 2026-11-28. Browser reproduction is `not_run`.
+**Status:** Fixed locally in version `0.69.2`. Reproduced at the API on version
+`0.69.0` and in Chromium on version `0.69.1`. The browser regression passed in
+Chromium and Firefox after the fix.
 
 ### Actual behavior
 
@@ -49,6 +50,18 @@ With a mocked media source and the only slot occupied, `POST /api/probe`
 returned the fixture title, but `GET /api/current-downloads` returned
 `title: null` for the second download. Saving the title to that row made the
 same API return it while the row still reported `Waiting for a download slot`.
+
+### Fix
+
+The Download dialog submits the title from the probe for the current URL. The
+server saves it when creating the download and its initial History attempt.
+Current Downloads can then show the title alongside the wait status and recover
+both from the server after reload. The worker can update the title once it
+probes the source.
+
+The [browser regression](../tests/browser/download-submissions-feedback.spec.cjs)
+probes two URLs in the same dialog and checks that the second URL's title
+appears on its queued row before and after reload.
 
 ### Acceptance criteria
 

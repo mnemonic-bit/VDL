@@ -622,7 +622,12 @@
                     }
                     tag = { key: 'upload', name: immutable(clone(input.value)) };
                 } else if (submissionAction(input.kind)) {
-                    if (!targetId.startsWith('submission:') || !input.value || typeof input.value.url !== 'string' || !input.value.url.trim() || Object.keys(input.value).some(key => !['url', 'format', 'filename'].includes(key)) || ['format', 'filename'].some(key => input.value[key] !== undefined && typeof input.value[key] !== 'string')) throw new Error('Capture a URL and valid download options before submitting.');
+                    const optionalFields = ['format', 'filename', 'title'];
+                    if (!targetId.startsWith('submission:') || !input.value || typeof input.value.url !== 'string' || !input.value.url.trim()
+                            || Object.keys(input.value).some(key => key !== 'url' && !optionalFields.includes(key))
+                            || optionalFields.some(key => input.value[key] !== undefined && typeof input.value[key] !== 'string')) {
+                        throw new Error('Capture a URL and valid download options before submitting.');
+                    }
                     if (utf8Bytes(input.value.url) > 8192 || ['format', 'filename'].some(key => utf8Bytes(input.value[key] || '') > (key === 'format' ? 4096 : 1024)) || utf8Bytes(JSON.stringify({ ...input.value, client_mutation_id: '0'.repeat(64) })) > 16384) throw new Error('The URL or download options are too long. Shorten the retained input before submitting.');
                     tag = { key: 'download-submission', name: immutable(clone(input.value)) };
                 } else if (commandAction(input.kind)) {
