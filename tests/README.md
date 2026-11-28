@@ -233,6 +233,23 @@ authentication changes, and rejection of the revoked bearer credential. Shared
 mutation and client-state changes also require the expanded `mutation-core` and
 `client-state-core` selections. Run the unit coverage gate separately.
 
+## User administration
+
+User administration checks exercise account revisions, authorization races,
+secret-free receipts, frozen-attempt recovery, ownership cleanup, and the real
+Settings controls:
+
+```bash
+python3 tests/run-area.py user-administration --layer python --layer node --layer browser
+VDL_TEST_BROWSER=firefox python3 tests/run-area.py user-administration --layer browser
+```
+
+The browser suite gates requests and committed responses to verify immediate
+feedback, canonical confirmation without SSE, retained drafts, account changes,
+and unknown-outcome recovery. Shared mutation, client-state, authentication,
+and database changes require their expanded area selections. Run the unit
+coverage gate separately.
+
 ## Expected failures
 
 Open bugs assert desired behavior using `unittest.expectedFailure` or

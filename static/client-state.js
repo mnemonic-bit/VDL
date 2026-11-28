@@ -14,6 +14,12 @@
         && revision(value.visibility_revision) && typeof value.can_manage_visibility === 'boolean'
         && typeof value.can_delete === 'boolean' && !!value.permissions
         && ['tags', 'favorite', 'rename', 'visibility'].every(key => typeof value.permissions[key] === 'boolean');
+    const validManagedUser = value => !!value && Number.isSafeInteger(value.id) && value.id > 0
+        && revision(value.revision) && (value.removed === true
+            ? Object.keys(value).every(key => ['id', 'revision', 'removed'].includes(key))
+            : typeof value.username === 'string' && typeof value.name === 'string'
+                && Array.isArray(value.roles) && value.roles.every(role => typeof role === 'string')
+                && typeof value.suspended === 'boolean');
     const validConnectionState = value => !!value && typeof value.id === 'string' && !!value.id
         && typeof value.generation === 'string' && /^[a-f0-9]{32}$/.test(value.generation)
         && revision(value.revision) && ['connected', 'revoked'].includes(value.status)
@@ -77,6 +83,7 @@
         function acceptDownload(snapshot, context = {}) {
             if (!snapshot || snapshot.id == null || (context.epoch !== undefined && context.epoch !== epoch)) return false;
             if (snapshot.tags_revision !== undefined && (!revision(snapshot.tags_revision) || !Array.isArray(snapshot.tags) || !Array.isArray(snapshot.tag_items) || snapshot.tags.length !== snapshot.tag_items.length || snapshot.tag_items.some((tag, index) => !tag || typeof tag.key !== 'string' || typeof tag.name !== 'string' || tag.name !== snapshot.tags[index]) || new Set(snapshot.tag_items.map(tag => tag.key)).size !== snapshot.tag_items.length)) return false;
+            if (snapshot.user_revision !== undefined && (!revision(snapshot.user_revision) || !(snapshot.user === null && snapshot.user_revision === '0' || validManagedUser(snapshot.user) && snapshot.user.revision === snapshot.user_revision))) return false;
             if (snapshot.connection_revision !== undefined && (!validConnectionState(snapshot.connection) || snapshot.connection.id !== String(snapshot.id) || snapshot.connection.revision !== snapshot.connection_revision)) return false;
             if (snapshot.pairing_revision !== undefined && (String(snapshot.id) !== 'pairing' || !validPairingState(snapshot.pairing) || snapshot.pairing.revision !== snapshot.pairing_revision)) return false;
             if (snapshot.bulk_revision !== undefined && (!revision(snapshot.bulk_revision) || !['bulk:history', 'bulk:library'].includes(String(snapshot.id)) || typeof snapshot.bulk_scope !== 'string')) return false;
@@ -103,6 +110,11 @@
                 if (snapshot.bulk_scope === old.bulk_scope && BigInt(snapshot.bulk_revision) < BigInt(old.bulk_revision)) return false;
             }
             const next = { ...(old || {}), ...copy(snapshot), id };
+            if (old && revision(old.user_revision)) {
+                if (!revision(snapshot.user_revision) || BigInt(snapshot.user_revision) < BigInt(old.user_revision)) {
+                    next.user_revision = old.user_revision; next.user = old.user;
+                } else if (snapshot.user_revision === old.user_revision && JSON.stringify(snapshot.user) !== JSON.stringify(old.user)) return false;
+            }
             if (old && revision(old.connection_revision)) {
                 if (!revision(snapshot.connection_revision) || BigInt(snapshot.connection_revision) < BigInt(old.connection_revision)) {
                     next.connection_revision = old.connection_revision; next.connection = old.connection;
@@ -266,6 +278,7 @@
             }
             for (const intent of intents.values()) {
                 if (intent.targetId !== id) continue;
+                if (intent.kind.startsWith('user.')) continue;
                 if (intent.kind.startsWith('pairing.')) { pairingIntents.push(copy(intent)); continue; }
                 if (intent.kind === 'history.clear' || intent.kind === 'library.clear') { bulkIntents.push(copy(intent)); continue; }
                 if (intent.kind === 'entry.remove') { removalIntents.push(copy(intent)); continue; }
@@ -391,6 +404,9 @@
                     return acceptDownload({ ...current, visibility: snapshot.visibility }, { epoch, generation });
                 },
                 confirmed(id) { const value = downloads.get(String(id)); return value ? freeze(copy(value)) : null; },
+                forgetUserCreation() {
+                    downloads.delete('user:new'); fences.delete('user:new'); notify('user:new');
+                },
                 forgetSubmission(id) {
                     id = String(id);
                     if (!id.startsWith('submission:')) return;
@@ -402,6 +418,7 @@
             }),
         });
     }
+    VDL.validManagedUser = validManagedUser;
     VDL.validConnectionState = validConnectionState;
     VDL.validPairingState = validPairingState;
     VDL.validVisibilityState = validVisibilityState;

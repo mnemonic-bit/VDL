@@ -337,7 +337,7 @@ def companion_response_headers(response):
     """Apply the narrow CORS and cache boundary to companion responses."""
     if request.endpoint in ('library_storage', 'client_capabilities',
                             'editable_download_state', 'mutation_receipt', 'download_tags',
-                            'set_download_favorite', 'set_download_visibility', 'preferences', 'start_video_upload', 'upload_status', 'cancel_video_upload', 'receive_video_upload'):
+                            'set_download_favorite', 'set_download_visibility', 'users', 'user', 'preferences', 'start_video_upload', 'upload_status', 'cancel_video_upload', 'receive_video_upload'):
         response.headers['Cache-Control'] = 'no-store'
     if request.endpoint not in EXTENSION_NO_STORE_ENDPOINTS:
         return response
@@ -1023,12 +1023,54 @@ def init_db():
             # Login names remain stable account identifiers while this field
             # gives the administration UI a human-readable label.
             ("name", "ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''"),
+            ("revision", "ALTER TABLE users ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col not in existing_user_cols:
                 conn.execute(ddl)
         conn.execute(
             "UPDATE users SET name = username WHERE name = ''"
         )
+
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS retired_user_ids (id INTEGER PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS retire_user_identity
+            AFTER DELETE ON users BEGIN
+                INSERT OR IGNORE INTO retired_user_ids(id) VALUES (OLD.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS reject_retired_user_identity
+            BEFORE INSERT ON users WHEN EXISTS (
+                SELECT 1 FROM retired_user_ids WHERE id = NEW.id
+            ) BEGIN
+                SELECT RAISE(ABORT, 'User identities cannot be reused');
+            END;
+            CREATE TRIGGER IF NOT EXISTS user_edit_revision
+            AFTER UPDATE OF username, name, password_hash, suspended, session_version ON users
+            WHEN NEW.username IS NOT OLD.username OR NEW.name IS NOT OLD.name
+                OR NEW.password_hash IS NOT OLD.password_hash
+                OR NEW.suspended IS NOT OLD.suspended
+                OR NEW.session_version IS NOT OLD.session_version BEGIN
+                UPDATE users SET revision = OLD.revision + 1 WHERE id = NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS user_role_insert_revision
+            AFTER INSERT ON user_roles BEGIN
+                UPDATE users SET revision = revision + 1 WHERE id = NEW.user_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS user_role_delete_revision
+            AFTER DELETE ON user_roles BEGIN
+                UPDATE users SET revision = revision + 1 WHERE id = OLD.user_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS user_role_update_revision
+            AFTER UPDATE ON user_roles WHEN NEW.user_id IS NOT OLD.user_id
+                OR NEW.role_id IS NOT OLD.role_id BEGIN
+                UPDATE users SET revision = revision + 1 WHERE id = OLD.user_id;
+                UPDATE users SET revision = revision + 1
+                    WHERE id = NEW.user_id AND NEW.user_id != OLD.user_id;
+            END;
+        """)
+        # Password-bearing attempt fingerprints use a server key instead of an
+        # unkeyed digest, and must remain stable across process restarts.
+        conn.execute("INSERT OR IGNORE INTO app_config(key, value) VALUES (?, ?)",
+                     ('user_mutation_secret', secrets.token_hex(32)))
 
         existing_progress_cols = {
             row["name"]
@@ -5193,13 +5235,14 @@ def db_set_preferences(updates: dict, request_actor=False):
 def _db_user(conn, where, values):
     row = conn.execute(
         "SELECT id, username, name, password_hash, suspended, session_version, "
-        f"created_at FROM users WHERE {where}",
+        f"created_at, revision FROM users WHERE {where}",
         values,
     ).fetchone()
     if row is None:
         return None
     user = dict(row)
     user['suspended'] = bool(user['suspended'])
+    user['revision'] = str(user['revision'])
     user['roles'] = [
         role['name'] for role in conn.execute(
             "SELECT roles.name FROM roles "
@@ -5245,21 +5288,25 @@ def db_list_roles():
 
 
 def _public_user(user):
-    return {
-        key: value for key, value in user.items()
-        if key != 'password_hash'
-    }
+    return {key: value for key, value in user.items() if key != 'password_hash'}
+
+
+def _managed_user_snapshot(user):
+    fields = (('id', 'revision', 'removed') if user.get('removed') else
+              ('id', 'username', 'name', 'suspended', 'roles', 'created_at', 'revision'))
+    return {key: user[key] for key in fields}
+
+
+def _db_list_users(conn):
+    ids = [row['id'] for row in conn.execute(
+        'SELECT id FROM users ORDER BY username COLLATE NOCASE')]
+    return [_public_user(_db_user(conn, 'id = ?', (user_id,))) for user_id in ids]
 
 
 def db_list_users():
     with db() as conn:
-        ids = [
-            row['id'] for row in conn.execute(
-                "SELECT id FROM users ORDER BY username COLLATE NOCASE"
-            )
-        ]
-        return [_public_user(_db_user(conn, "id = ?", (user_id,)))
-                for user_id in ids]
+        conn.execute('BEGIN')
+        return _db_list_users(conn)
 
 
 def _b64url(data):
@@ -6050,25 +6097,53 @@ def db_set_initial_admin_password(user_id, password):
         return _db_user(conn, "id = ?", (user_id,))
 
 
+def _prepare_user_changes(data, *, creating=False):
+    changes = {}
+    if creating or 'username' in data:
+        changes['username'] = _validated_username(data.get('username'))
+    if creating or 'name' in data:
+        changes['name'] = _validated_user_name(
+            data.get('name', changes.get('username')))
+    if creating or 'password' in data:
+        changes['password_hash'] = generate_password_hash(
+            _validated_password(data.get('password')))
+    if creating or 'role' in data:
+        role = data.get('role', 'normal')
+        if not isinstance(role, str):
+            raise ValueError('Unknown role')
+        changes['role'] = role
+    if 'suspended' in data:
+        if not isinstance(data['suspended'], bool):
+            raise ValueError('Suspended must be true or false')
+        changes['suspended'] = data['suspended']
+    return changes
+
+
+def _db_create_user(conn, changes):
+    role_id = _db_role_id(conn, changes['role'])
+    # SQLite may reuse a deleted maximum INTEGER PRIMARY KEY. A retained
+    # receipt or stale editor must never refer to a replacement account.
+    user_id = conn.execute('SELECT MAX(id) + 1 FROM ('
+                          'SELECT COALESCE(MAX(id),0) AS id FROM users UNION ALL '
+                          'SELECT COALESCE(MAX(id),0) AS id FROM retired_user_ids)').fetchone()[0]
+    try:
+        conn.execute('INSERT INTO users(id,username,name,password_hash,created_at) VALUES (?,?,?,?,?)',
+                     (user_id, changes['username'], changes['name'],
+                      changes['password_hash'], time.time()))
+    except sqlite3.IntegrityError as exc:
+        raise ValueError('A user with that login name already exists') from exc
+    conn.execute('INSERT INTO user_roles(user_id,role_id) VALUES (?,?)', (user_id, role_id))
+    return _public_user(_db_user(conn, 'id = ?', (user_id,)))
+
+
 def db_create_user(username, password, role_name, name=None):
-    username = _validated_username(username)
-    name = _validated_user_name(username if name is None else name)
-    password_hash = generate_password_hash(_validated_password(password))
+    data = {'username': username, 'password': password, 'role': role_name}
+    if name is not None:
+        data['name'] = name
+    changes = _prepare_user_changes(data, creating=True)
     with _db_lock, db() as conn:
-        role_id = _db_role_id(conn, role_name)
-        try:
-            cursor = conn.execute(
-                "INSERT INTO users(username, name, password_hash, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (username, name, password_hash, time.time()),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError('A user with that login name already exists') from exc
-        conn.execute(
-            "INSERT INTO user_roles(user_id, role_id) VALUES (?, ?)",
-            (cursor.lastrowid, role_id),
-        )
-        return _public_user(_db_user(conn, "id = ?", (cursor.lastrowid,)))
+        conn.execute('BEGIN IMMEDIATE')
+        return _db_create_user(conn, changes)
 
 
 def _db_other_active_admin_exists(conn, user_id):
@@ -6082,92 +6157,247 @@ def _db_other_active_admin_exists(conn, user_id):
     ).fetchone() is not None
 
 
+def _db_update_user(conn, user_id, changes):
+    user = _db_user(conn, 'id = ?', (user_id,))
+    if user is None:
+        return None
+    role = changes.get('role')
+    role_id = _db_role_id(conn, role) if role is not None else None
+    demotes_admin = 'admin' in user['roles'] and role is not None and role.casefold() != 'admin'
+    suspends_admin = 'admin' in user['roles'] and not user['suspended'] and changes.get('suspended') is True
+    if (demotes_admin or suspends_admin) and not _db_other_active_admin_exists(conn, user_id):
+        raise ValueError('At least one active administrator is required')
+    columns = [key for key in ('username', 'name', 'password_hash', 'suspended') if key in changes]
+    if columns:
+        assignments = ', '.join(key + ' = ?' for key in columns)
+        if 'password_hash' in changes:
+            assignments += ', session_version = session_version + 1'
+        try:
+            conn.execute('UPDATE users SET ' + assignments + ' WHERE id = ?',
+                         [changes[key] for key in columns] + [user_id])
+        except sqlite3.IntegrityError as exc:
+            raise ValueError('A user with that login name already exists') from exc
+        if 'username' in changes:
+            conn.execute('UPDATE downloads SET owner_username = ? WHERE owner_user_id = ?',
+                         (changes['username'], user_id))
+    if role is not None and user['roles'] != [role.casefold()]:
+        conn.execute('DELETE FROM user_roles WHERE user_id = ?', (user_id,))
+        conn.execute('INSERT INTO user_roles(user_id,role_id) VALUES (?,?)', (user_id, role_id))
+    return _public_user(_db_user(conn, 'id = ?', (user_id,)))
+
+
 def db_update_user(user_id, *, username=None, name=None, password=None,
                    role_name=None, suspended=None):
+    data = {key: value for key, value in dict(username=username, name=name,
+            password=password, role=role_name, suspended=suspended).items() if value is not None}
+    changes = _prepare_user_changes(data)
     with _db_lock, db() as conn:
-        user = _db_user(conn, "id = ?", (user_id,))
-        if user is None:
-            return None
-        if role_name is not None and not isinstance(role_name, str):
-            raise ValueError('Unknown role')
-
-        demotes_admin = (
-            'admin' in user['roles']
-            and role_name is not None
-            and role_name.casefold() != 'admin'
-        )
-        suspends_active_admin = (
-            'admin' in user['roles']
-            and not user['suspended']
-            and suspended is True
-        )
-        if ((demotes_admin or suspends_active_admin)
-                and not _db_other_active_admin_exists(conn, user_id)):
-            raise ValueError('At least one active administrator is required')
-
-        # Password derivation can be slow. Complete it before the first write
-        # acquires SQLite's writer lock, including combined profile updates.
-        password_hash = (generate_password_hash(_validated_password(password))
-                         if password is not None else None)
-        if username is not None:
-            username = _validated_username(username)
-            try:
-                conn.execute(
-                    "UPDATE users SET username = ? WHERE id = ?",
-                    (username, user_id),
-                )
-                # Keep the fallback label current in case this account is
-                # removed later and the foreign key becomes NULL.
-                conn.execute(
-                    "UPDATE downloads SET owner_username = ? "
-                    "WHERE owner_user_id = ?",
-                    (username, user_id),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError('A user with that login name already exists') from exc
-        if name is not None:
-            conn.execute(
-                "UPDATE users SET name = ? WHERE id = ?",
-                (_validated_user_name(name), user_id),
-            )
-        if suspended is not None:
-            if not isinstance(suspended, bool):
-                raise ValueError('Suspended must be true or false')
-            conn.execute(
-                "UPDATE users SET suspended = ? WHERE id = ?",
-                (int(suspended), user_id),
-            )
-        if password is not None:
-            conn.execute(
-                "UPDATE users SET password_hash = ?, "
-                "session_version = session_version + 1 WHERE id = ?",
-                (password_hash, user_id),
-            )
-        if role_name is not None:
-            role_id = _db_role_id(conn, role_name)
-            conn.execute("DELETE FROM user_roles WHERE user_id = ?", (user_id,))
-            conn.execute(
-                "INSERT INTO user_roles(user_id, role_id) VALUES (?, ?)",
-                (user_id, role_id),
-            )
-        updated = _public_user(_db_user(conn, "id = ?", (user_id,)))
+        conn.execute('BEGIN IMMEDIATE')
+        updated = _db_update_user(conn, user_id, changes)
     if suspended is True:
         _release_playback_sessions_for_user(user_id)
     return updated
 
 
-def db_delete_user(user_id):
-    with _db_lock, db() as conn:
-        user = _db_user(conn, "id = ?", (user_id,))
-        if user is None:
-            return False
-        if ('admin' in user['roles']
-                and not _db_other_active_admin_exists(conn, user_id)):
-            raise ValueError('At least one active administrator is required')
-        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    _release_playback_sessions_for_user(user_id)
+def _db_delete_user(conn, user_id):
+    user = _db_user(conn, 'id = ?', (user_id,))
+    if user is None:
+        return False
+    if 'admin' in user['roles'] and not _db_other_active_admin_exists(conn, user_id):
+        raise ValueError('At least one active administrator is required')
+    # Foreign keys retain download ownership labels, remove private playlists
+    # and credentials, and leave media files untouched.
+    conn.execute('DELETE FROM users WHERE id = ?', (user_id,))
     return True
 
+
+def db_delete_user(user_id):
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        removed = _db_delete_user(conn, user_id)
+    if removed:
+        _release_playback_sessions_for_user(user_id)
+    return removed
+
+
+def _authorized_user_receipt(conn, receipt, actor):
+    if 'admin' not in actor['roles']:
+        return None
+    prefix = 'user:' + str(actor['session_version']) + ':'
+    if not receipt['target_id'].startswith(prefix):
+        return None
+    result = json.loads(receipt['response'])
+    state = result.get('user')
+    if state and not state.get('removed'):
+        current = _db_user(conn, 'id = ?', (state['id'],))
+        if current is None:
+            return None
+        # The correlated acknowledgement is immutable; a later authorized read
+        # may carry a newer revision, which the client preserves independently.
+    result['server_time'] = int(time.time() * 1000)
+    return result
+
+
+def _user_validation_fields(error):
+    if error.startswith('Username') or 'login name' in error:
+        return {'username': error}
+    if error.startswith('Name'):
+        return {'name': error}
+    if error.startswith('Password'):
+        return {'password': error}
+    if error == 'Unknown role':
+        return {'role': error}
+    if error.startswith('Suspended') or error == 'You cannot suspend your own account':
+        return {'suspended': error}
+    return {}
+
+
+def _user_receipt_release_target(conn, result):
+    state = result.get('user')
+    if not state or result['mutation']['outcome'] != 'committed':
+        return None
+    current = conn.execute('SELECT suspended FROM users WHERE id=?', (state['id'],)).fetchone()
+    if (current is None and state.get('removed')) or (current is not None and current['suspended']):
+        return state['id']
+    return None
+
+
+def _execute_user_mutation(payload, action, user_id=None):
+    result, status, release_user = _execute_user_mutation_transaction(payload, action, user_id)
+    # Playback advancement can hold its session lock while entering SQLite.
+    # Release runtime state only after committing and dropping the writer lock.
+    if release_user is not None:
+        _release_playback_sessions_for_user(release_user)
+    return result, status
+
+
+def _execute_user_mutation_transaction(payload, action, user_id=None):
+    protocol = 'client_mutation_id' in payload
+    mutation_id = payload.get('client_mutation_id')
+    match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
+    if protocol and match is None:
+        return {'error': 'Invalid mutation identifier'}, 400, None
+    validation_error = None
+    try:
+        changes = (_prepare_user_changes(payload, creating=action == 'user.create')
+                   if action != 'user.remove' else {})
+    except ValueError as exc:
+        changes, validation_error = {}, str(exc)
+    result, status, release_user = None, 200, None
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor = _tag_actor(conn)
+        if actor is None:
+            return {'error': 'Authentication required'}, 401, None
+        if 'admin' not in actor['roles']:
+            return {'error': 'Administrator access required'}, 403, None
+        if protocol:
+            key = conn.execute("SELECT value FROM app_config WHERE key='user_mutation_secret'").fetchone()['value']
+            fingerprint = hmac.new(bytes.fromhex(key), json.dumps(
+                [action, user_id, payload], sort_keys=True, ensure_ascii=True,
+                separators=(',', ':')).encode(), hashlib.sha256).hexdigest()
+            receipt = conn.execute('SELECT * FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                                   (actor['id'], mutation_id)).fetchone()
+            if receipt is not None:
+                if not hmac.compare_digest(receipt['fingerprint'], fingerprint):
+                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409, None
+                result = _authorized_user_receipt(conn, receipt, actor)
+                if result is None:
+                    return {'error': 'Mutation unavailable'}, 404, None
+                return result, receipt['status'], _user_receipt_release_target(conn, result)
+            if conn.execute("SELECT 1 FROM rename_operations WHERE actor_id=? AND mutation_id=? AND phase!='done'",
+                            (actor['id'], mutation_id)).fetchone():
+                return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409, None
+            now = time.time()
+            _prune_mutation_receipts(conn, now)
+            counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?),0) AS recent '
+                                  'FROM mutation_receipts WHERE actor_id=?', (now - 60, actor['id'])).fetchone()
+            active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id=? AND (phase!='done' OR NOT EXISTS "
+                                  '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=rename_operations.actor_id '
+                                  'AND r.mutation_id=rename_operations.mutation_id))', (actor['id'],)).fetchone()[0]
+            if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
+                return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429, None
+        target = _db_user(conn, 'id = ?', (user_id,)) if user_id is not None else None
+        if user_id is not None and target is None:
+            return {'error': 'Unknown user'}, 404, None
+        state = _public_user(target) if target else None
+        revision = state['revision'] if state else '0'
+        error, outcome = validation_error, 'rejected'
+        if protocol:
+            expected = payload.get('expected_revision')
+            allowed = {'client_mutation_id', 'expected_revision'}
+            if action == 'user.create':
+                allowed |= {'username', 'name', 'password', 'role'}
+            elif action in ('user.update', 'user.suspend'):
+                allowed |= {'username', 'name', 'password', 'role', 'suspended'}
+            created = int(match.group(1)) / 1000
+            if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
+                error = 'Mutation identifier expired or clock is incorrect'
+            elif set(payload) - allowed:
+                error = 'Unsupported user fields'
+            elif not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
+                error = 'Expected revision must be a decimal string'
+            elif expected != revision:
+                status, outcome, error = 409, 'conflicted', 'User changed; review current account before continuing'
+        if error is None and action in ('user.update', 'user.suspend') and not changes:
+            error = 'No user changes provided'
+        if error is None and user_id == actor['id']:
+            if action == 'user.remove':
+                error = 'You cannot remove your own account'
+            elif changes.get('suspended') is True:
+                error = 'You cannot suspend your own account'
+        if error is None:
+            try:
+                if action == 'user.create':
+                    state = _db_create_user(conn, changes)
+                    status = 201
+                elif action == 'user.remove':
+                    _db_delete_user(conn, user_id)
+                    state = {'id': user_id, 'revision': str(int(revision) + 1), 'removed': True}
+                    release_user = user_id
+                else:
+                    state = _db_update_user(conn, user_id, changes)
+                    if changes.get('suspended') is True:
+                        release_user = user_id
+                outcome = 'committed'
+            except ValueError as exc:
+                error = str(exc)
+        if error is not None and status == 200:
+            status = 400
+        invalidated = (protocol and error is None and user_id == actor['id'] and
+                       ('admin' not in state['roles'] or 'password_hash' in changes))
+        if protocol:
+            state = _managed_user_snapshot(state) if state else None
+            revision = state['revision'] if state else '0'
+            result = {'user': state, 'mutation': {'id': mutation_id, 'domain': 'user-administration',
+                       'revision': revision, 'outcome': outcome}, 'server_time': int(time.time() * 1000)}
+            if error is not None:
+                result['error'] = error
+                fields = _user_validation_fields(error)
+                if fields:
+                    result['field_errors'] = fields
+            if invalidated:
+                result.update(session_invalidated=True, auth_reset=True)
+            target_id = state['id'] if state else 'new'
+            conn.execute('INSERT INTO mutation_receipts(actor_id,mutation_id,target_id,fingerprint,status,response,recorded_at) '
+                         'VALUES (?,?,?,?,?,?,?)', (actor['id'], mutation_id,
+                          'user:' + str(actor['session_version']) + ':' + str(target_id),
+                          fingerprint, status, json.dumps(result, separators=(',', ':')), now))
+        elif error is not None:
+            result = {'error': error}
+            fields = _user_validation_fields(error)
+            if fields:
+                result['field_errors'] = fields
+        elif action == 'user.remove':
+            result = {'message': 'User removed', 'id': user_id}
+        else:
+            result = state
+        if error is None and user_id == actor['id']:
+            refreshed = _db_user(conn, 'id = ?', (user_id,))
+            session['session_version'] = refreshed['session_version']
+            if invalidated:
+                session.clear()
+    return result, status, release_user
 
 # ---------------------------------------------------------------------------
 # Download orchestration
@@ -8263,66 +8493,39 @@ def extension_token():
 @admin_required
 def users():
     if request.method == 'GET':
-        return jsonify({
-            'users': db_list_users(),
-            'roles': db_list_roles(),
-            'current_user_id': g.current_user['id'],
-        })
+        with db() as conn:
+            conn.execute('BEGIN')
+            actor = _tag_actor(conn)
+            if actor is None:
+                return jsonify({'error': 'Authentication required'}), 401
+            if 'admin' not in actor['roles']:
+                return jsonify({'error': 'Administrator access required'}), 403
+            return jsonify({'users': _db_list_users(conn),
+                            'roles': [row['name'] for row in conn.execute(
+                                'SELECT name FROM roles ORDER BY name COLLATE NOCASE')],
+                            'current_user_id': actor['id']})
 
-    data = request.get_json(silent=True) or {}
-    try:
-        user = db_create_user(
-            data.get('username'),
-            data.get('password'),
-            data.get('role', 'normal'),
-            data.get('name'),
-        )
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    return jsonify(user), 201
+    payload, error = _read_json_body(16384)
+    if error is not None:
+        return error
+    result, status = _execute_user_mutation(payload, 'user.create')
+    return jsonify(result), status
 
 
 @app.route('/api/users/<int:user_id>', methods=['PATCH', 'DELETE'])
 @admin_required
 def user(user_id):
-    if request.method == 'DELETE':
-        if user_id == g.current_user['id']:
-            return jsonify({"error": "You cannot remove your own account"}), 400
-        try:
-            removed = db_delete_user(user_id)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        if not removed:
-            return jsonify({"error": "Unknown user"}), 404
-        return jsonify({"message": "User removed", "id": user_id})
-
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "A JSON object is required"}), 400
-    allowed = {'username', 'name', 'password', 'role', 'suspended'}
-    if not any(key in data for key in allowed):
-        return jsonify({"error": "No user changes provided"}), 400
-    if user_id == g.current_user['id'] and data.get('suspended') is True:
-        return jsonify({"error": "You cannot suspend your own account"}), 400
-
-    try:
-        updated = db_update_user(
-            user_id,
-            username=data.get('username') if 'username' in data else None,
-            name=data.get('name') if 'name' in data else None,
-            password=data.get('password') if 'password' in data else None,
-            role_name=data.get('role') if 'role' in data else None,
-            suspended=data.get('suspended') if 'suspended' in data else None,
-        )
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    if updated is None:
-        return jsonify({"error": "Unknown user"}), 404
-
-    if user_id == g.current_user['id']:
-        refreshed = db_get_user_by_id(user_id)
-        session['session_version'] = refreshed['session_version']
-    return jsonify(updated)
+    if request.method == 'DELETE' and not request.content_length:
+        payload = {}
+    else:
+        payload, error = _read_json_body(16384)
+        if error is not None:
+            return error
+    action = ('user.remove' if request.method == 'DELETE' else
+              'user.suspend' if set(payload) - {'client_mutation_id', 'expected_revision'} == {'suspended'}
+              else 'user.update')
+    result, status = _execute_user_mutation(payload, action, user_id)
+    return jsonify(result), status
 
 
 @app.route('/api/health', methods=['GET'])
@@ -10446,9 +10649,9 @@ def record_download_view(download_id):
 @app.route('/api/client-capabilities', methods=['GET'])
 def client_capabilities():
     response = jsonify({
-        'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke'],
+        'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
         'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
-        'extension_connection_revocation': 1,
+        'extension_connection_revocation': 1, 'user_administration': 1,
         'tag_identity_version': TAG_IDENTITY_VERSION,
         'server_time': int(time.time() * 1000),
     })
@@ -10479,6 +10682,7 @@ def editable_download_state(download_id):
 
 @app.route('/api/mutations/<mutation_id>', methods=['GET'])
 def mutation_receipt(mutation_id):
+    release_user = None
     with _file_operation_lock:
         with db() as lookup:
             bulk = lookup.execute('SELECT * FROM bulk_clear_scopes WHERE actor_id = ? AND mutation_id = ?',
@@ -10535,6 +10739,12 @@ def mutation_receipt(mutation_id):
                     result = _authorized_connection_receipt(receipt, actor)
                     if result is None:
                         return jsonify({'error': 'Mutation unavailable'}), 404
+                user_receipt = result.get('mutation', {}).get('domain') == 'user-administration'
+                if user_receipt:
+                    result = _authorized_user_receipt(conn, receipt, actor)
+                    if result is None:
+                        return jsonify({'error': 'Mutation unavailable'}), 404
+                    release_user = _user_receipt_release_target(conn, result)
                 preference_receipt = result.get('mutation', {}).get('domain') == 'preferences' and receipt['target_id'] == 'installation'
                 playlist_receipt = result.get('mutation', {}).get('domain') == 'playlist'
                 submission_rejection = (result.get('mutation', {}).get('domain') == 'download-submission'
@@ -10550,7 +10760,7 @@ def mutation_receipt(mutation_id):
                         response.status_code = 404
                         response.headers['Cache-Control'] = 'no-store'
                         return response
-                if not pairing_receipt and not connection_receipt and not preference_receipt and not playlist_receipt and not submission_rejection and _tag_visible_row(conn, receipt['target_id'], actor) is None:
+                if not user_receipt and not pairing_receipt and not connection_receipt and not preference_receipt and not playlist_receipt and not submission_rejection and _tag_visible_row(conn, receipt['target_id'], actor) is None:
                     match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
                     final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
                     return jsonify({'error': 'Mutation unavailable', 'final': final}), 404
@@ -10572,6 +10782,8 @@ def mutation_receipt(mutation_id):
                 response = jsonify({'error': 'Mutation unavailable', 'final': final})
                 response.status_code = 404
         response.headers['Cache-Control'] = 'no-store'
+    if release_user is not None:
+        _release_playback_sessions_for_user(release_user)
     if receipt is not None and preference_receipt:
         try:
             _reconcile_preference_runtime()

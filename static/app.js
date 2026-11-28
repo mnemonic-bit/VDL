@@ -1803,13 +1803,14 @@ VDL.favoriteMutationMetrics = () => Object.freeze({ ...favoriteMutationMetrics }
 VDL.mutationMetrics = () => {
     const pairing = extensionPairing.metrics();
     const connections = extensionConnections.metrics();
-    return Object.freeze({ ...mutationMetrics, pending: mutationMetrics.pending + pairing.pending + connections.pending,
-        unconfirmed: mutationMetrics.unconfirmed + pairing.unconfirmed + connections.unconfirmed, conflicted: mutationMetrics.conflicted + pairing.conflicted + connections.conflicted });
+    const users = userAdministration.metrics();
+    return Object.freeze({ ...mutationMetrics, pending: mutationMetrics.pending + pairing.pending + connections.pending + users.pending,
+        unconfirmed: mutationMetrics.unconfirmed + pairing.unconfirmed + connections.unconfirmed + users.unconfirmed, conflicted: mutationMetrics.conflicted + pairing.conflicted + connections.conflicted + users.conflicted });
 };
 const tagState = VDL.createClientState();
 const tagMutations = VDL.createMutations({
     state: tagState,
-    additionalPendingCount: () => extensionPairing.pendingCount() + extensionConnections.pendingCount(),
+    additionalPendingCount: () => extensionPairing.pendingCount() + extensionConnections.pendingCount() + userAdministration.pendingCount(),
     transport: async ({ url, method, body }) => {
         if (method === 'POST' && url === '/api/playlists' || method === 'PUT' && /^\/api\/playlists\/[^/]+$/.test(url)) {
             const submission = [...playlistSubmissions.values()].find(entry => !entry.legacy && (method === 'POST' ? entry.kind === 'playlist.create' && !entry.mutationId : entry.key === decodeURIComponent(url.split('/')[3])));
@@ -1924,6 +1925,7 @@ function resetTagSession() {
     tagSessionEpoch += 1;
     extensionPairing.reset();
     extensionConnections.reset();
+    resetManagedUserSession();
     extensionPairingAllowed = false;
     const pairingDialog = document.getElementById('extensionPairingDialog');
     if (pairingDialog.open) pairingDialog.close();
@@ -2057,6 +2059,7 @@ async function loadTagCapabilities() {
         tagMutations.setCapabilities(tagCapabilities);
         extensionPairing.setCapabilities(tagCapabilities);
         extensionConnections.setCapabilities(tagCapabilities);
+        userAdministration.setCapabilities(tagCapabilities);
         extensionPairing.refresh();
         adoptServerUploads(collectionSnapshots.current);
         renderDroppedUploads();
@@ -2160,7 +2163,7 @@ tagState.subscribe(ids => {
 });
 
 window.addEventListener('beforeunload', event => {
-    if (![...droppedUploads.values()].some(upload => !upload.settled || upload.unknown || uploadIntent(upload)) && !playlistActions.size && !playlistSubmissions.size && !playlistRetainedDrafts.size && !(playlistEditorDraft && playlistEditorSnapshot() !== playlistEditorBaseline) && !preferenceDirty && !preferenceSubmission && !tagMutations.hasPending() && !extensionPairing.hasPending() && !extensionConnections.hasPending() && ![...tagDrafts.values()].some(value => value.trim()) && !renameDrafts.size && !compatibilityVisibility.size && !compatibilityRenames.size && !compatibilityCommands.size && !compatibilityRemovals.size && ![...bulkClears.values()].some(entry => !['confirmed', 'rejected'].includes(bulkClearEntry(entry).status)) && !downloadSubmission?.legacy && !urlInput.value.trim()) return;
+    if (![...droppedUploads.values()].some(upload => !upload.settled || upload.unknown || uploadIntent(upload)) && !playlistActions.size && !playlistSubmissions.size && !playlistRetainedDrafts.size && !(playlistEditorDraft && playlistEditorSnapshot() !== playlistEditorBaseline) && !preferenceDirty && !preferenceSubmission && !tagMutations.hasPending() && !extensionPairing.hasPending() && !extensionConnections.hasPending() && !userAdministration.hasPending() && !managedUserDraft && ![...tagDrafts.values()].some(value => value.trim()) && !renameDrafts.size && !compatibilityVisibility.size && !compatibilityRenames.size && !compatibilityCommands.size && !compatibilityRemovals.size && ![...bulkClears.values()].some(entry => !['confirmed', 'rejected'].includes(bulkClearEntry(entry).status)) && !downloadSubmission?.legacy && !urlInput.value.trim()) return;
     event.preventDefault();
     event.returnValue = '';
 });
@@ -6478,6 +6481,16 @@ function checkMissingTagTargets(previous, next) {
 }
 
 function recoverUnconfirmedTags() {
+    const users = userAdministration.snapshot();
+    if (users.supported) {
+        const pending = users.users.filter(user => user.intent).map(user => ({ id: String(user.id), intent: user.intent }));
+        if (users.creation) pending.push({ id: NEW_USER_ROW_ID, intent: users.creation });
+        for (const entry of pending) {
+            const key = entry.intent.id + '-user-administration';
+            if (entry.intent.status !== 'unconfirmed' || recoveredTagIntents.has(key)) continue;
+            recoveredTagIntents.add(key); userAdministration.recover(entry.id);
+        }
+    }
     for (const connection of extensionConnections.snapshot().connections) {
         if (connection.intent?.status !== 'unconfirmed' || !connection.supported || recoveredTagIntents.has(connection.intent.id + '-connection')) continue;
         recoveredTagIntents.add(connection.intent.id + '-connection');
@@ -9693,6 +9706,7 @@ currentDownloadsDrawer.addEventListener('click', ev => {
 let settingsOpenPromise = null;
 
 function openSettings() {
+    ++managedUserViewToken;
     const page = document.getElementById('settingsPage');
     document.getElementById('settingsBackButton').setAttribute('aria-label',
         attemptHistoryOpen ? 'Back to History' : 'Back to videos');
@@ -9726,6 +9740,7 @@ function openSettings() {
 }
 
 function closeSettings() {
+    ++managedUserViewToken;
     const page = document.getElementById('settingsPage');
     if (page.hidden) return;
     page.hidden = true;
@@ -9899,7 +9914,7 @@ function setExtensionPairingCopied(copied) {
 }
 
 const extensionPairing = VDL.createExtensionPairing({
-    additionalPendingCount: () => tagMutations.pending().length + extensionConnections.pendingCount(),
+    additionalPendingCount: () => tagMutations.pending().length + extensionConnections.pendingCount() + userAdministration.pendingCount(),
     transport: async ({ url, method, body }) => {
         const response = await apiFetch(url, { method,
             ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -10106,7 +10121,7 @@ function formatConnectionTime(value) {
 }
 
 const extensionConnections = VDL.createExtensionConnections({
-    additionalPendingCount: () => tagMutations.pending().length + extensionPairing.pendingCount(),
+    additionalPendingCount: () => tagMutations.pending().length + extensionPairing.pendingCount() + userAdministration.pendingCount(),
     transport: async ({ url, method, body }) => {
         const response = await apiFetch(url, { method,
             ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -10313,6 +10328,149 @@ let managedUserDraft = null;
 let managedRemoveUserId = null;
 const NEW_USER_ROW_ID = 'new';
 const USER_EDIT_LOCK_TITLE = 'Save or cancel the current user changes before editing another user';
+let managedUserGeneration = 0;
+let managedUserViewToken = 0;
+let managedUserRead = 0;
+const managedUserSubmissions = new Map();
+let managedUserCredentialAvailable = false;
+const userAdministration = VDL.createUserAdministration({
+    additionalPendingCount: () => tagMutations.pending().length + extensionPairing.pendingCount() + extensionConnections.pendingCount(),
+    transport: async ({ url, method, body }) => {
+        const response = await apiFetch(url, { method, ...(body === undefined ? {} : {
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }) });
+        return { status: response.status, body: await response.json().catch(() => null) };
+    },
+    onAuthLoss: () => { resetTagSession(); window.location.reload(); },
+    refresh: loadUsers,
+    onChange: () => { renderUsers(); renderUserAdministrationSummary(); },
+    onTargetUnavailable: clearUnavailableManagedUser,
+    onComplete: ({ kind, target, user, password, viewToken }) => {
+        const submitted = managedUserSubmissions.get(target);
+        managedUserSubmissions.delete(target);
+        if (user.removed) clearUnavailableManagedUser(user.id);
+        if (user.id === managedCurrentUserId && !user.removed) document.getElementById('currentUsername').textContent = user.username;
+        if (kind === 'user.create' && password) {
+            const dialog = document.getElementById('userCreatedDialog');
+            document.getElementById('userCreatedName').textContent = user.name || user.username;
+            document.getElementById('userCreatedPassword').value = password;
+            managedUserCredentialAvailable = true;
+            if (submitted?.generation === managedUserGeneration && viewToken === managedUserViewToken
+                    && !document.getElementById('settingsPage').hidden && managedUserEditId === null) {
+                dialog.showModal(); document.getElementById('userCreatedPassword').select();
+            }
+        }
+    },
+    onEvent: event => {
+        if (['rejected', 'conflicted'].includes(event.outcome) && managedUserEditId === null) {
+            const model = userAdministration.snapshot();
+            const pending = [...model.users.map(user => user.intent), model.creation].find(intent => intent?.id === event.intentId);
+            const submitted = pending && managedUserSubmissions.get(pending.targetId);
+            if (submitted?.draft) {
+                managedUserEditId = pending.targetId === 'user:new' ? NEW_USER_ROW_ID : pending.targetId.slice(5);
+                managedUserDraft = { ...submitted.draft }; ++managedUserGeneration;
+            }
+        }
+        for (const metrics of [mutationMetrics]) {
+            if (event.outcome === 'presented') { metrics.submissions++; metrics.latestLocalFeedbackMs = event.elapsedMs; }
+            if (event.outcome === 'confirmed') { metrics.acknowledgements++; metrics.latestAcknowledgementMs = event.elapsedMs; }
+            if (event.outcome === 'rejected') metrics.rejectedOutcomes++;
+            if (event.outcome === 'unconfirmed') metrics.unconfirmedOutcomes++;
+            if (event.outcome === 'conflicted') metrics.conflicts++;
+            if (event.outcome === 'reconciliation') metrics.reconciliationReads++;
+        }
+    },
+});
+VDL.userAdministrationMetrics = () => userAdministration.metrics();
+function clearUnavailableManagedUser(id) {
+    if (managedUserEditId === String(id)) { managedUserEditId = null; managedUserDraft = null; ++managedUserGeneration; }
+    managedUserSubmissions.delete(`user:${id}`);
+}
+function resetManagedUserSession() {
+    ++managedUserGeneration; ++managedUserViewToken; ++managedUserRead;
+    managedUserSubmissions.clear(); managedUsers = []; managedRoles = [];
+    managedUserEditId = null; managedUserDraft = null; managedRemoveUserId = null;
+    managedUserCredentialAvailable = false;
+    const password = document.getElementById('userCreatedPassword');
+    if (password) password.value = '';
+    for (const id of ['userCreatedName', 'userRemoveName']) { const label = document.getElementById(id); if (label) label.textContent = ''; }
+    for (const id of ['userCreatedDialog', 'userRemoveDialog']) {
+        const dialog = document.getElementById(id);
+        if (dialog?.open) { dialog.returnValue = ''; dialog.close(); }
+    }
+    userAdministration.reset();
+}
+function managedUserOperation(rowId) {
+    const model = userAdministration.snapshot();
+    return rowId === NEW_USER_ROW_ID ? model.creation : model.users.find(user => String(user.id) === rowId)?.intent;
+}
+function managedUserOperationMessage(intent) {
+    if (!intent) return '';
+    if (!['queued', 'sending'].includes(intent.status)) return intent.message;
+    const label = intent.kind === 'user.create' ? 'Creating user…' : intent.kind === 'user.remove' ? 'Removing user…'
+        : intent.kind === 'user.suspend' ? intent.value.suspended ? 'Suspending…' : 'Restoring…' : 'Saving user…';
+    const request = intent.kind === 'user.update' && intent.value.role ? ` Requested role: ${intent.value.role}.` : '';
+    return label + request + (intent.delayed ? ' Still waiting for server confirmation.' : '');
+}
+function managedUserFieldError(rowId, field) {
+    const error = managedUserOperation(rowId)?.fieldErrors?.[field];
+    return error ? ` aria-invalid="true" aria-describedby="user-error-${escapeAttr(rowId)}-${field}"` : '';
+}
+function managedUserFieldErrors(rowId) {
+    const errors = managedUserOperation(rowId)?.fieldErrors || {};
+    return Object.entries(errors).map(([field, error]) => `<span id="user-error-${escapeAttr(rowId)}-${escapeAttr(field)}" class="user-field-error">${escapeHtml(error)}</span>`).join('');
+}
+function managedUserStatus(rowId, summary = false) {
+    const intent = managedUserOperation(rowId);
+    if (!intent) return '<span class="user-operation-status"></span>';
+    const recovery = intent.status === 'unconfirmed';
+    const canResolve = ['rejected', 'conflicted'].includes(intent.status) || recovery && intent.canResolve;
+    return `<span class="user-operation-status">${escapeHtml(managedUserOperationMessage(intent))}${summary ? '' : managedUserFieldErrors(rowId)}</span>
+        <span class="user-operation-recovery">
+            ${recovery ? `<button type="button" data-user-recovery="check" data-user-target="${escapeAttr(rowId)}">Check change</button>` : ''}
+            ${recovery && userAdministration.snapshot().supported && !intent.replayExpired ? `<button type="button" data-user-recovery="replay" data-user-target="${escapeAttr(rowId)}">Recover original change</button>` : ''}
+            ${canResolve ? `<button type="button" data-user-recovery="resolve" data-user-target="${escapeAttr(rowId)}">Review current user</button>` : ''}
+        </span>`;
+}
+function renderUserAdministrationSummary() {
+    const summary = document.getElementById('userAdministrationSummary');
+    if (!summary) return;
+    const model = userAdministration.snapshot();
+    const entries = model.users.filter(user => user.intent).map(user => ({ id: String(user.id), label: user.username, intent: user.intent }));
+    if (model.creation) entries.push({ id: NEW_USER_ROW_ID, label: 'New user', intent: model.creation });
+    summary.hidden = !entries.length && !managedUserCredentialAvailable;
+    summary.innerHTML = entries.map(entry => `<div><strong>${escapeHtml(entry.label)}</strong> ${managedUserStatus(entry.id, true)}</div>`).join('')
+        + (managedUserCredentialAvailable ? '<button type="button" data-user-show-credential>Show initial password</button>' : '');
+    const announcement = document.getElementById('userAdministrationAnnouncement');
+    const text = entries.map(entry => `${entry.label}: ${managedUserOperationMessage(entry.intent)}`).join(' ') || model.message;
+    if (announcement && announcement.textContent !== text) announcement.textContent = text;
+}
+function handleUserRecovery(event) {
+    const button = event.target.closest('[data-user-recovery], [data-user-show-credential]');
+    if (!button) return;
+    if (button.hasAttribute('data-user-show-credential')) {
+        if (managedUserCredentialAvailable) document.getElementById('userCreatedDialog').showModal();
+        return;
+    }
+    const id = button.dataset.userTarget;
+    if (button.dataset.userRecovery === 'resolve') {
+        if (userAdministration.resolve(id)) {
+            const submitted = managedUserSubmissions.get(id === NEW_USER_ROW_ID ? 'user:new' : `user:${id}`);
+            if (managedUserEditId === null && submitted?.draft) {
+                managedUserEditId = id; managedUserDraft = { ...submitted.draft }; ++managedUserGeneration;
+            }
+            managedUserSubmissions.delete(id === NEW_USER_ROW_ID ? 'user:new' : `user:${id}`);
+            renderUsers(); renderUserAdministrationSummary();
+        }
+    } else userAdministration.recover(id, button.dataset.userRecovery === 'replay');
+}
+document.getElementById('userList')?.addEventListener('click', handleUserRecovery);
+document.getElementById('userAdministrationSummary')?.addEventListener('click', handleUserRecovery);
+document.getElementById('userCreatedDialog')?.addEventListener('close', () => {
+    document.getElementById('userCreatedPassword').value = '';
+    managedUserCredentialAvailable = false; renderUsers(); renderUserAdministrationSummary();
+});
+
 
 function userRoleOptions(selectedRole) {
     return managedRoles.map(role => (
@@ -10329,10 +10487,12 @@ function managedUserValues(row) {
 }
 
 function userEditActions(rowId, isNew) {
+    const pending = !!managedUserOperation(String(rowId)) || isNew && managedUserCredentialAvailable;
+    const saveTitle = isNew && managedUserCredentialAvailable ? 'View and close the previous initial password before creating another user' : 'Save';
     const saveAction = isNew ? '' : ` onclick="updateUser(${rowId})"`;
     const saveType = isNew ? 'submit' : 'button';
     const form = isNew ? ' form="addUserForm"' : '';
-    return `<button type="${saveType}"${form} class="user-action user-save"${saveAction} aria-label="Save" title="Save">
+    return `<button type="${saveType}"${form} class="user-action user-save"${pending ? ' disabled' : ''}${saveAction} aria-label="Save" title="${escapeAttr(saveTitle)}">
                 <svg aria-hidden="true"><use href="#i-check"/></svg>
             </button>
             <button type="button" class="user-action user-cancel" onclick="cancelUserEdit()" aria-label="Cancel" title="Cancel">
@@ -10342,7 +10502,7 @@ function userEditActions(rowId, isNew) {
 
 function userDefaultActions(user, locked) {
     const isCurrent = user.id === managedCurrentUserId;
-    const disabled = locked || isCurrent;
+    const disabled = locked || isCurrent || !!managedUserOperation(String(user.id));
     const suspendLabel = user.suspended ? 'Resume' : 'Suspend';
     const suspendIcon = user.suspended ? 'i-play' : 'i-pause';
     const disabledReason = isCurrent
@@ -10388,16 +10548,17 @@ function renderManagedUserRow(user) {
                 <td>
                     <div class="user-field-with-status">
                         <input class="user-login-input" type="text" maxlength="64" required value="${escapeAttr(values.username)}"
-                               aria-label="Login name for ${escapeAttr(user.username)}"${disabled}
+                               aria-label="Login name for ${escapeAttr(user.username)}"${disabled}${managedUserFieldError(rowId, 'username')}
                                oninput="userFieldChanged('${rowId}', 'username', this)" onkeydown="userFieldKeydown(event)">
                         ${currentLabel}
                     </div>
+                    ${managedUserStatus(rowId)}
                 </td>
                 <td><input class="user-name-input" type="text" maxlength="128" required value="${escapeAttr(values.name)}"
-                           aria-label="Name for ${escapeAttr(user.username)}"${disabled}
+                           aria-label="Name for ${escapeAttr(user.username)}"${disabled}${managedUserFieldError(rowId, 'name')}
                            oninput="userFieldChanged('${rowId}', 'name', this)" onkeydown="userFieldKeydown(event)"></td>
                 <td><div class="user-role-field"${roleTitle}>
-                    <select class="user-role-input" aria-label="Role for ${escapeAttr(user.username)}"${roleDisabled}
+                    <select class="user-role-input" aria-label="Role for ${escapeAttr(user.username)}"${roleDisabled}${managedUserFieldError(rowId, 'role')}
                             onchange="userFieldChanged('${rowId}', 'role', this)" onkeydown="userFieldKeydown(event)">${userRoleOptions(values.role)}</select>
                 </div></td>
                 <td class="user-actions">${editing ? userEditActions(rowId, false) : userDefaultActions(user, locked)}</td>
@@ -10407,7 +10568,8 @@ function renderManagedUserRow(user) {
 function renderNewUserRow() {
     const editing = managedUserEditId === NEW_USER_ROW_ID;
     const locked = managedUserEditId !== null && !editing;
-    const values = editing ? managedUserDraft : { username: '', name: '', role: 'normal' };
+    const submitted = managedUserSubmissions.get('user:new');
+    const values = editing ? managedUserDraft : submitted?.draft && managedUserOperation(NEW_USER_ROW_ID) ? submitted.draft : { username: '', name: '', role: 'normal' };
     const disabled = locked ? ' disabled' : '';
     const lockedClass = locked ? ' user-row-locked' : '';
     const lockedTitle = locked ? ` title="${USER_EDIT_LOCK_TITLE}"` : '';
@@ -10418,12 +10580,12 @@ function renderNewUserRow() {
     );
     return `<tr class="user-row user-row-new${editing ? ' user-row-editing' : ''}${lockedClass}" data-user-id="${NEW_USER_ROW_ID}"${lockedTitle}>
                 <td><input id="newUsername" form="addUserForm" class="user-login-input" type="text" maxlength="64" required
-                           value="${escapeAttr(values.username)}" placeholder="Login name" autocomplete="off" aria-label="New login name"${disabled}
-                           oninput="userFieldChanged('${NEW_USER_ROW_ID}', 'username', this)" onkeydown="userFieldKeydown(event)"></td>
+                           value="${escapeAttr(values.username)}" placeholder="Login name" autocomplete="off" aria-label="New login name"${disabled}${managedUserFieldError(NEW_USER_ROW_ID, 'username')}
+                           oninput="userFieldChanged('${NEW_USER_ROW_ID}', 'username', this)" onkeydown="userFieldKeydown(event)">${managedUserStatus(NEW_USER_ROW_ID)}</td>
                 <td><input id="newUserName" form="addUserForm" class="user-name-input" type="text" maxlength="128" required
-                           value="${escapeAttr(values.name)}" placeholder="Name" autocomplete="off" aria-label="New user name"${disabled}
+                           value="${escapeAttr(values.name)}" placeholder="Name" autocomplete="off" aria-label="New user name"${disabled}${managedUserFieldError(NEW_USER_ROW_ID, 'name')}
                            oninput="userFieldChanged('${NEW_USER_ROW_ID}', 'name', this)" onkeydown="userFieldKeydown(event)"></td>
-                <td><select id="newUserRole" form="addUserForm" class="user-role-input" aria-label="New user role"${disabled}
+                <td><select id="newUserRole" form="addUserForm" class="user-role-input" aria-label="New user role"${disabled}${managedUserFieldError(NEW_USER_ROW_ID, 'role')}
                             onchange="userFieldChanged('${NEW_USER_ROW_ID}', 'role', this)" onkeydown="userFieldKeydown(event)">${userRoleOptions(values.role)}</select></td>
                 <td class="user-actions">${actions}</td>
             </tr>`;
@@ -10432,18 +10594,50 @@ function renderNewUserRow() {
 function renderUsers(users = null) {
     const list = document.getElementById('userList');
     if (!list) return;
-    if (users !== null) managedUsers = users;
-    list.innerHTML = managedUsers.map(renderManagedUserRow).join('') + renderNewUserRow();
+    const model = userAdministration.snapshot();
+    managedRoles = model.roles; managedCurrentUserId = model.currentUserId;
+    managedUsers = users === null ? model.users.map(({ intent, checking, ...user }) => user) : users;
+    const active = document.activeElement;
+    const activeRow = active?.closest?.('[data-user-id]')?.dataset.userId;
+    const activeClass = ['user-login-input', 'user-name-input', 'user-role-input'].find(value => active?.classList?.contains(value));
+    const selection = activeClass && active.tagName === 'INPUT' ? [active.selectionStart, active.selectionEnd] : null;
+    const template = document.createElement('template');
+    template.innerHTML = managedUsers.map(renderManagedUserRow).join('') + renderNewUserRow();
+    const existing = new Map(Array.from(list.children, row => [row.dataset.userId, row]));
+    for (const next of Array.from(template.content.children)) {
+        const row = existing.get(next.dataset.userId); existing.delete(next.dataset.userId);
+        if (row && next.dataset.userId === managedUserEditId && row.classList.contains('user-row-editing')) {
+            row.querySelector('.user-actions').innerHTML = next.querySelector('.user-actions').innerHTML;
+            for (const selector of ['.user-login-input', '.user-name-input', '.user-role-input']) {
+                const control = row.querySelector(selector), updated = next.querySelector(selector);
+                for (const attr of ['aria-invalid', 'aria-describedby']) {
+                    if (updated.hasAttribute(attr)) control.setAttribute(attr, updated.getAttribute(attr)); else control.removeAttribute(attr);
+                }
+            }
+            const status = row.querySelector('.user-operation-status');
+            if (status) status.outerHTML = next.querySelector('.user-operation-status').outerHTML;
+            row.querySelector('.user-operation-recovery')?.remove();
+            const recovery = next.querySelector('.user-operation-recovery');
+            if (recovery) row.cells[0].appendChild(recovery);
+        } else if (row) { if (row.outerHTML !== next.outerHTML) row.replaceWith(next); }
+        else list.appendChild(next);
+    }
+    for (const row of existing.values()) row.remove();
+    if (activeClass && activeRow && !active.isConnected && document.activeElement === document.body) {
+        const control = list.querySelector(`[data-user-id="${activeRow}"] .${activeClass}`);
+        if (control && !control.disabled) { control.focus(); if (selection) control.setSelectionRange(...selection); }
+    }
 }
 
 function loadUsers() {
     if (!document.getElementById('userList')) return Promise.resolve();
-    return apiAction('/api/users').then(response => response.json()).then(data => {
-        managedRoles = data.roles || [];
-        managedCurrentUserId = data.current_user_id;
-        managedUserEditId = null;
-        managedUserDraft = null;
-        renderUsers(data.users || []);
+    userAdministration.setCapabilities(tagCapabilities);
+    const token = userAdministration.beginList();
+    const epoch = tagSessionEpoch, read = ++managedUserRead;
+    return apiFetch('/api/users').then(async response => ({ response, data: await response.json() })).then(({ response, data }) => {
+        if (epoch !== tagSessionEpoch || read !== managedUserRead) return;
+        if (response.status === 403) { resetTagSession(); window.location.reload(); return; }
+        if (response.ok) userAdministration.acceptList(token, data);
     }).catch(() => {});
 }
 
@@ -10460,6 +10654,7 @@ function focusManagedUserField(rowId, field) {
 }
 
 function userFieldChanged(rowId, field, control) {
+    ++managedUserGeneration;
     if (managedUserEditId !== null && managedUserEditId !== rowId) return;
     if (managedUserEditId === null) {
         managedUserEditId = rowId;
@@ -10479,6 +10674,7 @@ function userFieldKeydown(event) {
 }
 
 function startNewUser() {
+    ++managedUserGeneration;
     if (managedUserEditId !== null) return;
     const row = document.querySelector(`[data-user-id="${NEW_USER_ROW_ID}"]`);
     managedUserEditId = NEW_USER_ROW_ID;
@@ -10488,6 +10684,7 @@ function startNewUser() {
 }
 
 function cancelUserEdit() {
+    ++managedUserGeneration;
     managedUserEditId = null;
     managedUserDraft = null;
     renderUsers();
@@ -10502,73 +10699,41 @@ function generatedInitialPassword() {
     return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function showCreatedUserDialog(user, password) {
-    const dialog = document.getElementById('userCreatedDialog');
-    document.getElementById('userCreatedName').textContent = user.name || user.username;
-    const passwordInput = document.getElementById('userCreatedPassword');
-    passwordInput.value = password;
-    dialog.showModal();
-    passwordInput.select();
-}
 
+function submitManagedUser(kind, id, value) {
+    const target = kind === 'user.create' ? 'user:new' : `user:${id}`;
+    if (managedUserOperation(kind === 'user.create' ? NEW_USER_ROW_ID : String(id))) return;
+    userAdministration.setCapabilities(tagCapabilities);
+    const generation = managedUserGeneration, viewToken = managedUserViewToken;
+    managedUserSubmissions.set(target, { draft: managedUserDraft ? { ...managedUserDraft } : null, generation, viewToken });
+    const result = userAdministration.submit(kind, id, value, { viewToken });
+    if (!result.accepted) { managedUserSubmissions.delete(target); if (result.message) showActionError(result.message); return; }
+    // Submitting releases the single draft lock. A later editor owns its own
+    // generation, so an older acknowledgement cannot clear or focus it.
+    managedUserEditId = null; managedUserDraft = null;
+    renderUsers(); renderUserAdministrationSummary();
+}
 function addUser(event) {
     event.preventDefault();
-    if (managedUserEditId !== NEW_USER_ROW_ID) return;
+    if (managedUserEditId !== NEW_USER_ROW_ID || managedUserOperation(NEW_USER_ROW_ID)) return;
+    if (managedUserCredentialAvailable) { showActionError('View and close the previous initial password before creating another user. Your draft is retained.'); return; }
     let password;
-    try {
-        password = generatedInitialPassword();
-    } catch (error) {
-        showActionError(error.message);
-        return;
-    }
-    const body = {
-        username: managedUserDraft.username,
-        name: managedUserDraft.name,
-        password,
-        role: managedUserDraft.role,
-    };
-    apiAction('/api/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-    }).then(response => response.json()).then(user => {
-        showCreatedUserDialog(user, password);
-        return loadUsers();
-    }).catch(() => {});
+    try { password = generatedInitialPassword(); }
+    catch (error) { showActionError(error.message); return; }
+    submitManagedUser('user.create', null, { ...managedUserDraft, password });
 }
-
 function updateUser(userId) {
     if (managedUserEditId !== String(userId) || !managedUserDraft) return;
-    const body = {
-        username: managedUserDraft.username,
-        name: managedUserDraft.name,
-        role: managedUserDraft.role,
-    };
-    apiAction(`/api/users/${userId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-    }).then(response => response.json()).then(user => {
-        if (userId === managedCurrentUserId) {
-            document.getElementById('currentUsername').textContent = user.username;
-            if (!user.roles.includes('admin')) window.location.reload();
-        }
-        return loadUsers();
-    }).catch(() => {});
+    submitManagedUser('user.update', userId, { ...managedUserDraft });
 }
-
 function setUserSuspended(userId, suspended) {
-    apiAction(`/api/users/${userId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ suspended }),
-    }).then(loadUsers).catch(() => {});
+    submitManagedUser('user.suspend', userId, { suspended });
 }
 
 function removeUser(userId) {
     const user = managedUsers.find(candidate => candidate.id === userId);
     const dialog = document.getElementById('userRemoveDialog');
-    if (!user || !dialog || managedUserEditId !== null) return;
+    if (!user || !dialog || managedUserEditId !== null || managedUserOperation(String(userId))) return;
     managedRemoveUserId = userId;
     document.getElementById('userRemoveName').textContent = user.name || user.username;
     dialog.returnValue = '';
@@ -10581,8 +10746,7 @@ if (userRemoveDialog) {
         const userId = managedRemoveUserId;
         managedRemoveUserId = null;
         if (userRemoveDialog.returnValue !== 'remove' || userId === null) return;
-        apiAction(`/api/users/${userId}`, { method: 'DELETE' })
-            .then(loadUsers).catch(() => {});
+        submitManagedUser('user.remove', userId, {});
     });
 }
 

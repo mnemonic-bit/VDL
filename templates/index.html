@@ -661,7 +661,7 @@
                                         <th scope="col"><span class="visually-hidden">Actions</span></th>
                                     </tr>
                                 </thead>
-                                <tbody id="userList" aria-live="polite"></tbody>
+                                <tbody id="userList"></tbody>
                             </table>
                         </div>
                         <form id="addUserForm" onsubmit="addUser(event)"></form>
@@ -766,6 +766,8 @@
     </dialog>
 
     {% if is_admin %}
+    <div id="userAdministrationSummary" class="user-administration-summary" hidden></div>
+    <div id="userAdministrationAnnouncement" class="visually-hidden" role="status" aria-live="polite"></div>
     <dialog id="userRemoveDialog" class="user-dialog" aria-labelledby="userRemoveTitle" aria-modal="true">
         <form method="dialog" class="user-dialog-card">
             <h2 id="userRemoveTitle">Remove user?</h2>
@@ -1069,6 +1071,7 @@
     <script src="{{ url_for('static', filename='mutations.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='extension-pairing.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='extension-connections.js', v=ui_version) }}"></script>
+    <script src="{{ url_for('static', filename='user-administration.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='app.js', v=ui_version) }}"></script>
 </body>
 </html>

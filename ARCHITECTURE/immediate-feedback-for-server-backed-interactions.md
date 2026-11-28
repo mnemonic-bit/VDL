@@ -1,7 +1,7 @@
 # Architecture: immediate feedback for server-backed interactions
 
-**Status:** Foundation, tags, favorites, rename, preferences, playlist editor saves, playlist add/delete, download commands, new-download acceptance, uploads, entry removal, bulk clear, visibility changes, extension pairing, and connection revocation implemented; additional adapters remain proposed.\
-**Date:** 2026-11-15\
+**Status:** Foundation, tags, favorites, rename, preferences, playlist editor saves, playlist add/delete, download commands, new-download acceptance, uploads, entry removal, bulk clear, visibility changes, extension pairing, connection revocation, and user administration implemented; additional adapters remain proposed.\
+**Date:** 2026-11-24\
 **Requirements:** [Feature 0051](../FEATURES/feature-0051-immediate-feedback-for-server-backed-interactions.md)
 
 ## Purpose and document ownership
@@ -22,8 +22,8 @@ The implementation adds the shared modules, tag protocol, and independent
 `favorite.set`, `rename.set`, `preference.set`, `playlist.create`,
 `playlist.replace`, `playlist.add`, `playlist.delete`, `download.*`,
 `upload.register`, `upload.cancel`, `entry.remove`, `history.clear`,
-`library.clear`, `visibility.set`, `pairing.create`, `pairing.invalidate`, and
-`connection.revoke` adapters described below. Other actions still use handlers and collection snapshots in
+`library.clear`, `visibility.set`, `pairing.create`, `pairing.invalidate`,
+`connection.revoke`, and `user.*` adapters described below. Other actions still use handlers and collection snapshots in
 `static/app.js`, server routes and persistence in `vdl.py`, and SSE hints that
 trigger collection reads. The [rollout inventory](feature-0051-rollout.md) records
 which adapters remain staged. Existing
@@ -653,6 +653,37 @@ before explicit resolution, without reporting a confirmed revocation. Unsupporte
 servers get pending delivery feedback without receipt recovery or replay.
 Authentication reset clears private device presentation, pending state, and
 obsolete callbacks. Closing Settings preserves a compact recovery summary.
+
+### User administration transactions and secret handling
+
+Feature 0065 registers `user.create`, `user.update`, `user.suspend`, and
+`user.remove` in the per-account `user-administration` domain. Creation uses
+`user:new` locally until the canonical account ID is returned. The dedicated
+`static/user-administration.js` adapter uses the shared store and coordinator;
+`app.js` owns editor generations, dialog identities, focus, and presentation.
+Requested roles and suspension remain separate from confirmed account state.
+
+The users migration adds decimal-string revisions backed by SQLite counters.
+Triggers include legacy helpers and direct profile/role writes. Deleted IDs
+are retained separately so an old receipt or conditional request cannot target
+a replacement account. Current administrator authority and account invariants
+are checked inside the write transaction. Account changes, ownership cleanup,
+and actor-scoped receipts commit together. Removal retains media files and
+ownership labels while foreign keys remove private playlists and credentials.
+
+Password-bearing requests bind their immutable payload through an HMAC using
+a persistent server key. Receipts contain no passwords, password hashes, or
+secret-derived response fields. The client holds password material only in
+private transport storage for the unresolved attempt and, after creation, the
+initial-password dialog. Definite failure and authentication reset discard
+secret request material. Recovery reads return only authorized non-secret
+outcomes; explicit replay uses the original request identity and payload.
+
+Playback cleanup runs after the database lock is released. Recovery checks
+current suspension before clearing playback, so an old suspension receipt
+cannot interrupt an account restored by a later edit. Self-demotion and
+protocol password changes invalidate the current session before later client
+callbacks can restore administrative state.
 
 ## Bootstrap, compatibility, and deployment
 

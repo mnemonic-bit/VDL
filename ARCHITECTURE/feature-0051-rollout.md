@@ -8,7 +8,8 @@ The shared coordinator registers `tag.add`, `tag.remove`, `favorite.set`,
 `download.stop`, `download.retry`, `download.resume`, `download.submit`,
 `upload.register`, `upload.cancel`, `entry.remove`, `history.clear`,
 `library.clear`, `visibility.set`, `pairing.create`, `pairing.invalidate`, and
-`connection.revoke`.
+`connection.revoke`, `user.create`, `user.update`, `user.suspend`, and
+`user.remove`.
 An existing API call does not gain receipt recovery merely because the new
 scripts are loaded. Mutating requests are never retried by `apiFetch`'s GET
 contention recovery.
@@ -358,6 +359,31 @@ reset clears private connection state and fences obsolete callbacks. Revocation
 rejects future authentication with that credential; already accepted work
 retains its existing lifecycle. Validation evidence is recorded below.
 
+[Feature 0065: User administration](../FEATURES/feature-0065-immediate-feedback-for-user-administration.md)
+adds the per-account `user-administration` domain. Creation, profile changes,
+suspension/restoration, and confirmed removal show immediate local status while
+roles and suspension remain server-authoritative. Duplicate operations are
+guarded per account. Submitted editor generations are retained separately from
+newer typing, and canonical acknowledgements update only the affected account
+without SSE or a collection refresh. Closing Settings retains recovery access.
+
+Persistent revisions include legacy profile and role writers. Serialized writes
+recheck current administrator authority, target state, and self/last-admin
+guards. Account changes, ownership cleanup, and non-secret actor receipts commit
+together. Deleted account IDs cannot be reused. Removal preserves media and
+ownership labels while removing private playlists and credentials. Runtime
+playback cleanup runs outside the database lock and checks current suspension
+during recovery.
+
+Password-bearing attempts use persistent server-keyed fingerprints. Client
+secrets stay in private transport storage and the initial-password dialog,
+outside shared snapshots, diagnostics, recovery summaries, and browser storage.
+Unknown outcomes retain explicit receipt checks and deliberate frozen-attempt
+replay; creation replay returns the same account. Conflicts require review.
+Older servers keep pending feedback without replay. Authentication reset clears
+private account state, drafts, credentials, and obsolete callbacks. Protocol
+self-password changes and self-demotion invalidate the current session.
+
 ## Remaining action adapters
 
 The rows below are explicit migration work, not claims that the app-wide
@@ -366,12 +392,11 @@ remain in force. They need their own behavior and regression evidence before
 adopting automatic recovery.
 
 Each remaining row now has a proposed feature spec. These links allocate work;
-they do not mark any remaining adapter implemented. Features 0065–0067 inherit Feature
+they do not mark any remaining adapter implemented. Features 0066–0067 inherit Feature
 0051 and the shared requirements below.
 
 | Controls / production entry points in `static/app.js` | Existing mechanism | Required migration / recovery boundary | Feature spec |
 | --- | --- | --- | --- |
-| User creation/update/suspension/removal: `addUser`, `updateUser`, `setUserSuspended`, removal-dialog close handler | Local edit draft, server authorization and delete confirmation | Pending controls, duplicate guards, draft/epoch safety; pending role changes cannot authorize new actions. | [0065: User administration](../FEATURES/feature-0065-immediate-feedback-for-user-administration.md) |
 | Duplicate-index refresh button | Disabled initiating button, server acceptance, background status | Keep acceptance separate from indexing completion; no automatic replay of an unknown job request. | [0066: Duplicate-index refresh](../FEATURES/feature-0066-immediate-feedback-for-duplicate-index-refresh.md) |
 | Login/logout forms | Normal browser form navigation and server session guards | Logout clears the client authentication epoch and private drafts; old callbacks cannot revive them. | [0067: Authentication lifecycle](../FEATURES/feature-0067-authentication-epoch-and-form-lifecycle.md) |
 
@@ -1171,3 +1196,57 @@ replays a destructive request automatically or creates a replacement attempt
 for an unknown outcome. Credentials remain server-enforced; already accepted
 companion downloads retain their existing lifecycle. No assertion deadline or
 coverage threshold was relaxed.
+
+### User administration verification
+
+Feature 0065 was implemented against baseline `0232f39` for version `0.69.0`
+on 2026-11-24. The native checks used Python 3.12.14 with the repository's
+runtime requirements. The affected leaf area is `user-administration`;
+authentication, Settings, mutation coordination, client state, and database
+contracts were selected explicitly. Their directed expansion covers 39 areas.
+The expanded plan was previewed before implementation. The map includes the
+new server, controller, and browser regressions and passes `--check`.
+
+Focused and expanded results:
+
+- **passed:** the expanded Python selection ran 903 tests, and its Node
+  selection ran 364 tests. The full Node suite separately passed all 376 tests,
+  including 35 user-administration controller tests.
+- **passed:** after isolated reruns, the Chromium selection covers 737 cases in
+  50 spec files. Four isolated fixtures ran 725 passing cases, 11 failing cases,
+  and one skipped case. All 11 exact failing cases passed serially with the
+  original assertions unchanged, giving 736 exercised passing cases. Seven
+  failures concerned 50 ms feedback budgets; the others concerned two playing
+  media clocks, a transient probe state, and an upload-menu timeout. Concurrent
+  execution contributed load; the isolated results do not establish a cause
+  for every transient failure. The MP4-preview case skipped because native
+  ffmpeg was unavailable; Feature 0065 changes no media processing behavior.
+- **passed:** Firefox ran all 23 new user-administration cases and four existing
+  authentication cases, with no skips.
+
+The tests cover create/update/password/suspend/restore/remove, exact replay
+after lost responses, duplicate and competing requests, fingerprint mismatch,
+expiry, quotas, restart, precommit rollback, postcommit cleanup failure,
+permission-loss races, account switching, both themes, field errors, newer
+drafts, and retained initial passwords. Deletion and recovery checks preserve
+media files, release only the affected editor, and avoid database/playback lock
+inversion. Legacy fields and normal-session behavior remain compatible; new
+protocol envelopes exclude internal session metadata.
+
+```bash
+VDL_PYTHON=/path/to/python3.12 python3 tests/run-area.py user-administration authentication settings-ui mutation-core client-state-core database --layer python --layer node
+VDL_PYTHON=/path/to/python3.12 python3 tests/run-area.py user-administration authentication settings-ui mutation-core client-state-core database --layer browser
+VDL_TEST_BROWSER=firefox VDL_PYTHON=/path/to/python3.12 python3 tests/run-area.py user-administration --layer browser
+VDL_PYTHON=/path/to/python3.12 node --test tests/*.test.cjs
+python3 tests/run-area.py --check
+```
+
+Completion gate: **passed**. With Python 3.12.14,
+`TMPDIR=/dev/shm VDL_PYTHON=/path/to/python3.12 ./tests/run-all.sh --unit`
+exited with code 0: 989 tests ran, nine expected media tests skipped, and
+`vdl.py` line coverage was **93.2% (8254/8860; minimum 90.0%)**. An earlier
+concurrent run missed the unchanged 180-second background-queue deadline; the
+final complete gate passed without browser or focused-suite load. No assertion
+or coverage threshold was relaxed. Media and deployment behavior did not
+change, so their separate layers were not selected. The existing image copies
+the complete `static/` directory.

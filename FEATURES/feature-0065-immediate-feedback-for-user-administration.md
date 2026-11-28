@@ -1,8 +1,8 @@
 # Immediate feedback for user administration
 
 **Source:** Remaining Feature 0051 rollout item\
-**Status:** Proposed; not implemented\
-**Last refined:** 2026-11-08\
+**Status:** Implemented in version `0.69.0`\
+**Last refined:** 2026-11-24\
 **Extends:** [Feature 0051](feature-0051-immediate-feedback-for-server-backed-interactions.md), [Feature 0023, Authentication and users](feature-0023-require-authentication-and-manage-users.md)\
 **Rollout:** [Shared requirements and inventory](../ARCHITECTURE/feature-0051-rollout.md#shared-requirements-for-the-remaining-specs)
 
@@ -83,3 +83,21 @@ response cannot restore authority after demotion, suspension, or logout.
 5. Demotion, suspension, account switch, and logout fence old callbacks and
    private drafts. Verify secret handling, keyboard errors, both themes, and
    shared verification including authorization and account-cleanup regressions.
+
+## Implementation outcome
+
+The four account actions use the shared mutation coordinator with per-user
+revisions, canonical acknowledgements, and actor-scoped receipts. Settings
+shows immediate pending feedback while retaining confirmed authority, newer
+drafts, and recovery access. Unknown outcomes permit deliberate recovery of
+the original attempt. Passwords remain outside shared state and receipts;
+another creation cannot overwrite an unacknowledged initial password.
+
+Legacy response fields and session behavior remain compatible. Account removal
+preserves media and commits ownership cleanup with its receipt. Recovery checks
+current authority and suspension and releases playback outside database locks.
+
+The [rollout verification record](../ARCHITECTURE/feature-0051-rollout.md#user-administration-verification)
+records the expanded regressions, Chromium and Firefox results, and the passing
+Python 3.12 unit gate: 989 tests, nine expected media skips, and 93.2% `vdl.py`
+line coverage against the enforced 90% minimum.

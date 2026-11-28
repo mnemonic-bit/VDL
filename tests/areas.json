@@ -204,6 +204,10 @@
                 {
                     "area": "visibility",
                     "reason": "visibility rechecks session identity, current authorization, or account reset before disclosing or changing protected state."
+                },
+                {
+                    "area": "user-administration",
+                    "reason": "User administration rechecks current actor authority and invalidates affected sessions."
                 }
             ]
         },
@@ -345,6 +349,10 @@
                 {
                     "area": "visibility",
                     "reason": "visibility consumes canonical client snapshots or retains state across reconciliation and authentication reset."
+                },
+                {
+                    "area": "user-administration",
+                    "reason": "User administration callbacks and drafts must observe authentication reset fences."
                 }
             ]
         },
@@ -580,6 +588,10 @@
                 {
                     "area": "visibility",
                     "reason": "visibility reads or publishes persistent application state through the shared database connection, transaction, or migration contract."
+                },
+                {
+                    "area": "user-administration",
+                    "reason": "User administration migrations and receipt publication share the database transaction contract."
                 }
             ]
         },
@@ -1342,6 +1354,10 @@
                 {
                     "area": "visibility",
                     "reason": "visibility uses the common mutation admission, fingerprint, receipt, revision, quota, and ordering contract."
+                },
+                {
+                    "area": "user-administration",
+                    "reason": "User administration uses immutable attempts, actor receipts, quotas, and recovery."
                 }
             ]
         },
@@ -2012,6 +2028,40 @@
                 "browser": [
                     "tests/browser/upload-drop.spec.cjs",
                     "tests/browser/uploads-feedback.spec.cjs"
+                ],
+                "media": [],
+                "container": []
+            },
+            "expands_to": []
+        },
+        "user-administration": {
+            "summary": "Administrative account creation, edits, suspension, removal, revisions, receipts, and pending feedback.",
+            "source_hints": [
+                {
+                    "path": "vdl.py",
+                    "scope": "User administration helpers, revisions, routes, and receipt authorization"
+                },
+                {
+                    "path": "static/app.js",
+                    "scope": "Managed user drafts, pending controls, canonical acknowledgements, and recovery"
+                },
+                {
+                    "path": "static/user-administration.js",
+                    "scope": "User snapshots, private transport secrets, per-user operations, receipt recovery, and authentication fences"
+                }
+            ],
+            "tests": {
+                "python": [
+                    "tests/test_auth.py",
+                    "tests/test_user_mutations.py",
+                    "tests/test_user_mutation_security.py"
+                ],
+                "node": [
+                    "tests/user-mutations-client.test.cjs"
+                ],
+                "browser": [
+                    "tests/browser/auth.spec.cjs",
+                    "tests/browser/user-administration-feedback.spec.cjs"
                 ],
                 "media": [],
                 "container": []

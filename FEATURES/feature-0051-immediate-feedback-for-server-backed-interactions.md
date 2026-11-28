@@ -1,8 +1,8 @@
 # Immediate feedback for server-backed interactions
 
 **Source:** User-requested design specification\
-**Status:** Foundation, tags, and Features 0052–0064 favorites, rename, preferences, playlist editor saves, playlist add/delete, download commands, new-download acceptance, uploads, entry removal, bulk clear, visibility changes, extension pairing, and connection revocation implemented; remaining actions staged\
-**Last refined:** 2026-11-15\
+**Status:** Foundation, tags, and Features 0052–0065 favorites, rename, preferences, playlist editor saves, playlist add/delete, download commands, new-download acceptance, uploads, entry removal, bulk clear, visibility changes, extension pairing, connection revocation, and user administration implemented; remaining actions staged\
+**Last refined:** 2026-11-24\
 **Architecture:** [Module responsibilities and implementation design](../ARCHITECTURE/immediate-feedback-for-server-backed-interactions.md)\
 **Extends:** [Feature 0001, Tags](feature-0001-add-tags-to-entries.md)\
 **Applies to:** Tags, favorites, rename, settings, playlists, download controls,

@@ -3,6 +3,7 @@
     const VDL = root.VDL = root.VDL || {};
     const active = new Set(['queued', 'sending', 'unconfirmed', 'conflicted']);
     const validRevision = value => typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value);
+    const userAction = kind => kind.startsWith('user.');
     const connectionAction = kind => kind === 'connection.revoke';
     const pairingAction = kind => kind.startsWith('pairing.');
     const removalAction = kind => kind === 'entry.remove';
@@ -22,6 +23,7 @@
     const equalPreferences = (left, right) => VDL.preferenceFields.every(key => left[key] === right[key]);
     // Only these descriptors can select a domain or encode a mutation route.
     const actions = Object.freeze({
+        ...Object.fromEntries(['create', 'update', 'suspend', 'remove'].map(action => [`user.${action}`, Object.freeze({ domain: 'user-administration', revision: 'user_revision', noun: 'user change', method: action === 'create' ? 'POST' : action === 'remove' ? 'DELETE' : 'PATCH' })])),
         'connection.revoke': Object.freeze({ domain: 'extension-connection', revision: 'connection_revision', noun: 'connection revocation', method: 'DELETE' }),
         'pairing.create': Object.freeze({ domain: 'extension-pairing', revision: 'pairing_revision', noun: 'pairing creation', method: 'POST', route: '/api/extension/pairing-codes' }),
         'pairing.invalidate': Object.freeze({ domain: 'extension-pairing', revision: 'pairing_revision', noun: 'pairing invalidation', method: 'DELETE', route: '/api/extension/pairing-codes/current' }),
@@ -71,7 +73,7 @@
         }
         setCapabilities(options.capabilities || null);
         function supported(kind) {
-            return !!actions[kind] && (!connectionAction(kind) || capabilities?.extension_connection_revocation === 1) && (!pairingAction(kind) || capabilities?.extension_pairing === 1) && (!bulkAction(kind) || capabilities?.bulk_clear === 1) && (!removalAction(kind) || capabilities?.entry_removal === 1) && (!uploadAction(kind) || capabilities?.upload_recovery === 1) && capabilities?.mutation_protocol === 1 && (!kind.startsWith('tag.') || capabilities.tag_identity_version === VDL.tagIdentity.version) && capabilities.actions?.includes(kind);
+            return !!actions[kind] && (!userAction(kind) || capabilities?.user_administration === 1) && (!connectionAction(kind) || capabilities?.extension_connection_revocation === 1) && (!pairingAction(kind) || capabilities?.extension_pairing === 1) && (!bulkAction(kind) || capabilities?.bulk_clear === 1) && (!removalAction(kind) || capabilities?.entry_removal === 1) && (!uploadAction(kind) || capabilities?.upload_recovery === 1) && capabilities?.mutation_protocol === 1 && (!kind.startsWith('tag.') || capabilities.tag_identity_version === VDL.tagIdentity.version) && capabilities.actions?.includes(kind);
         }
         function emit(action, outcome, intent, startedAt) {
             if (!options.onEvent) return;
@@ -93,7 +95,7 @@
                 id: intent.id, targetId: intent.targetId, kind: intent.kind, key: intent.key,
                 value: intent.value, status: intent.status, message: intent.message || '',
                 delayed: !!intent.delayed, viewToken: intent.viewToken || null,
-                ...(connectionAction(intent.kind) ? { canResolve: !!intent.safeToResolve, replayExpired: !!intent.expiredAbsence || !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
+                ...((userAction(intent.kind) || connectionAction(intent.kind)) ? { canResolve: !!intent.safeToResolve, replayExpired: !!intent.expiredAbsence || !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
                 ...(intent.kind === 'visibility.set' ? { canResolve: !!intent.safeToResolve || !!intent.attempt && BigInt(state.writer.confirmed(intent.targetId)?.visibility_revision || '0') > BigInt(intent.attempt.body.expected_revision), replayExpired: !!intent.expiredAbsence || !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
                 ...(intent.bulkResult ? { bulkResult: intent.bulkResult } : {}),
                 ...(intent.acceptedJob ? { acceptedJob: intent.acceptedJob } : {}),
@@ -146,6 +148,7 @@
             return true;
         }
         function snapshot(body, intent) {
+            if (userAction(intent.kind)) return { id: intent.targetId, user_revision: body.user?.revision ?? '0', user: body.user };
             if (connectionAction(intent.kind)) return { id: intent.targetId, connection_revision: body.connection.revision, connection: body.connection };
             if (pairingAction(intent.kind)) return { id: intent.targetId, pairing_revision: body.pairing.revision, pairing: body.pairing };
             if (bulkAction(intent.kind)) return { id: intent.targetId, bulk_revision: body.revision, bulk_scope: body.scope_id };
@@ -174,6 +177,13 @@
         }
         function validResult(body, intent, committed) {
             const mutation = body?.mutation;
+            if (userAction(intent.kind)) return !!mutation && mutation.id === intent.attempt.body.client_mutation_id
+                && mutation.domain === 'user-administration' && validRevision(mutation.revision)
+                && (body.user === null ? !committed && intent.kind === 'user.create' && mutation.revision === '0'
+                    : VDL.validManagedUser(body.user) && BigInt(body.user.revision) >= BigInt(mutation.revision)
+                        && (intent.kind === 'user.create' || String(body.user.id) === intent.targetId.slice(5)))
+                && (committed ? mutation.outcome === 'committed' && (intent.kind === 'user.remove' ? body.user?.removed === true : !body.user?.removed)
+                    : ['rejected', 'conflicted'].includes(mutation.outcome));
             if (connectionAction(intent.kind)) return !!mutation && mutation.id === intent.attempt.body.client_mutation_id
                 && mutation.domain === 'extension-connection' && VDL.validConnectionState(body.connection)
                 && body.connection.id === intent.targetId
@@ -317,7 +327,7 @@
             if (!reply || typeof reply.status !== 'number') { markUnknown(intent); return; }
             if (!authorizedReply(reply, intent)) return;
             const body = reply.body;
-            if ((connectionAction(intent.kind) || intent.kind === 'visibility.set' || pairingAction(intent.kind)) && reply.status === 429 && body?.code === 'mutation_limit' && typeof body.error === 'string') {
+            if ((userAction(intent.kind) || connectionAction(intent.kind) || intent.kind === 'visibility.set' || pairingAction(intent.kind)) && reply.status === 429 && body?.code === 'mutation_limit' && typeof body.error === 'string') {
                 state.writer.transaction(() => {
                     clearTimers(intent);
                     release(intent);
@@ -391,10 +401,11 @@
                 const status = body.mutation.outcome;
                 state.writer.transaction(() => {
                     state.acceptDownload(snapshot(body, intent));
-                    const fieldErrors = playlistAction(intent.kind) && body.field_errors && typeof body.field_errors === 'object'
+                    const fieldErrors = userAction(intent.kind) && body.field_errors && typeof body.field_errors === 'object'
+                        ? Object.fromEntries(Object.entries(body.field_errors).filter(([key, value]) => ['username', 'name', 'role', 'password'].includes(key) && typeof value === 'string')) : playlistAction(intent.kind) && body.field_errors && typeof body.field_errors === 'object'
                         ? Object.fromEntries(Object.entries(body.field_errors).filter(([key, value]) => ['name', 'download_ids', 'download_id'].includes(key) && typeof value === 'string')) : intent.kind === 'preference.set' && body.field_errors && typeof body.field_errors === 'object'
                         ? Object.fromEntries(Object.entries(body.field_errors).filter(([key, value]) => VDL.preferenceFields.includes(key) && typeof value === 'string')) : undefined;
-                    update(intent, { status, fieldErrors, message: connectionAction(intent.kind) ? `${status === 'conflicted' ? 'Connection changed. Review its current identity before revoking again.' : 'Revocation refused. ' + (typeof body.error === 'string' ? body.error : 'Review this connection before trying again.')}` : pairingAction(intent.kind) ? `Pairing request ${status === 'conflicted' ? 'changed. Review the current pairing before submitting again.' : 'refused. ' + (typeof body.error === 'string' ? body.error : 'Review the current pairing before trying again.')}` : bulkAction(intent.kind) ? `Clear request ${status === 'conflicted' ? 'changed. Review a new preview before confirming again.' : 'refused. ' + (typeof body.error === 'string' ? body.error : 'Review current eligibility before trying again.')}` : removalAction(intent.kind) ? `${status === 'conflicted' ? 'Entry changed. Review the current entry before removing it.' : 'Removal refused. ' + (typeof body.error === 'string' ? body.error : 'Review current eligibility before trying again.')}` : uploadAction(intent.kind) ? `Upload request refused. ${typeof body.error === 'string' ? body.error : 'Review its status before trying again.'}` : submissionAction(intent.kind) ? `Download request refused. ${typeof body.error === 'string' ? body.error : 'Review the retained input before submitting again.'}` : commandAction(intent.kind) ? `${status === 'conflicted' ? 'Download changed. Review its current attempt before submitting another command.' : 'Request refused. ' + (typeof body.error === 'string' ? body.error : 'Review the current eligibility before trying again.')}` : playlistAction(intent.kind) ? status === 'conflicted' ? 'Playlist changed elsewhere. Review the current version before submitting a new request.' : `Could not ${intent.kind === 'playlist.add' ? 'add to' : intent.kind === 'playlist.delete' ? 'delete' : 'save'} playlist. ${typeof body.error === 'string' ? body.error : 'Review the current state before submitting again.'}` : intent.kind === 'preference.set'
+                    update(intent, { status, fieldErrors, message: userAction(intent.kind) ? `${status === 'conflicted' ? 'User changed elsewhere. Review the current account before saving again.' : 'User change refused. ' + (typeof body.error === 'string' ? body.error : 'Correct the retained draft and submit again.')}` : connectionAction(intent.kind) ? `${status === 'conflicted' ? 'Connection changed. Review its current identity before revoking again.' : 'Revocation refused. ' + (typeof body.error === 'string' ? body.error : 'Review this connection before trying again.')}` : pairingAction(intent.kind) ? `Pairing request ${status === 'conflicted' ? 'changed. Review the current pairing before submitting again.' : 'refused. ' + (typeof body.error === 'string' ? body.error : 'Review the current pairing before trying again.')}` : bulkAction(intent.kind) ? `Clear request ${status === 'conflicted' ? 'changed. Review a new preview before confirming again.' : 'refused. ' + (typeof body.error === 'string' ? body.error : 'Review current eligibility before trying again.')}` : removalAction(intent.kind) ? `${status === 'conflicted' ? 'Entry changed. Review the current entry before removing it.' : 'Removal refused. ' + (typeof body.error === 'string' ? body.error : 'Review current eligibility before trying again.')}` : uploadAction(intent.kind) ? `Upload request refused. ${typeof body.error === 'string' ? body.error : 'Review its status before trying again.'}` : submissionAction(intent.kind) ? `Download request refused. ${typeof body.error === 'string' ? body.error : 'Review the retained input before submitting again.'}` : commandAction(intent.kind) ? `${status === 'conflicted' ? 'Download changed. Review its current attempt before submitting another command.' : 'Request refused. ' + (typeof body.error === 'string' ? body.error : 'Review the current eligibility before trying again.')}` : playlistAction(intent.kind) ? status === 'conflicted' ? 'Playlist changed elsewhere. Review the current version before submitting a new request.' : `Could not ${intent.kind === 'playlist.add' ? 'add to' : intent.kind === 'playlist.delete' ? 'delete' : 'save'} playlist. ${typeof body.error === 'string' ? body.error : 'Review the current state before submitting again.'}` : intent.kind === 'preference.set'
                         ? status === 'conflicted' ? 'Settings changed elsewhere. Review the current values, then save your draft explicitly.'
                             : `Could not save settings. ${typeof body.error === 'string' ? body.error : 'Correct the retained draft and save again.'}`
                         : status === 'conflicted' ? `${descriptor(intent).noun} changed elsewhere. Check the current state, then retry or dismiss.` : intent.kind === 'rename.set' ? `Could not rename. ${typeof body.error === 'string' ? body.error : 'Correct the name or retry.'}` : `Could not save ${descriptor(intent).noun}. Retry or dismiss it.` });
@@ -410,7 +421,7 @@
         }
         function markUnknown(intent) {
             clearTimers(intent);
-            update(intent, { status: 'unconfirmed', message: connectionAction(intent.kind) ? 'Revocation not confirmed. Check the original request; this connection may still be active.' : pairingAction(intent.kind) ? intent.kind === 'pairing.create' ? 'Pairing request not confirmed. Check the original request before creating another code.' : 'Pairing invalidation not confirmed. The code may still be usable; check the original request.' : intent.kind === 'visibility.set' ? 'Visibility change not confirmed. Requested and last confirmed visibility are retained; check the original request.' : bulkAction(intent.kind) ? 'Clear request not confirmed. Check its status before recovering the original clear.' : removalAction(intent.kind) ? 'Removal not confirmed. Check its status before recovering the original removal.' : uploadAction(intent.kind) ? 'Upload request not confirmed. Check upload status before recovering the original request.' : submissionAction(intent.kind) ? 'Download request not confirmed. Check its status before recovering the original request.' : commandAction(intent.kind) ? 'Request not confirmed. Check its status before replaying.' : intent.kind === 'playlist.add' ? 'Add not confirmed. Check its status before replaying.' : intent.kind === 'playlist.delete' ? 'Delete not confirmed. Check its status before replaying.' : intent.kind === 'rename.set' ? 'Rename not confirmed. Check its status before replaying.' : 'Save not confirmed. Check its status before retrying.', delayed: true });
+            update(intent, { status: 'unconfirmed', message: userAction(intent.kind) ? 'Change not confirmed. Check the original request before submitting another change.' : connectionAction(intent.kind) ? 'Revocation not confirmed. Check the original request; this connection may still be active.' : pairingAction(intent.kind) ? intent.kind === 'pairing.create' ? 'Pairing request not confirmed. Check the original request before creating another code.' : 'Pairing invalidation not confirmed. The code may still be usable; check the original request.' : intent.kind === 'visibility.set' ? 'Visibility change not confirmed. Requested and last confirmed visibility are retained; check the original request.' : bulkAction(intent.kind) ? 'Clear request not confirmed. Check its status before recovering the original clear.' : removalAction(intent.kind) ? 'Removal not confirmed. Check its status before recovering the original removal.' : uploadAction(intent.kind) ? 'Upload request not confirmed. Check upload status before recovering the original request.' : submissionAction(intent.kind) ? 'Download request not confirmed. Check its status before recovering the original request.' : commandAction(intent.kind) ? 'Request not confirmed. Check its status before replaying.' : intent.kind === 'playlist.add' ? 'Add not confirmed. Check its status before replaying.' : intent.kind === 'playlist.delete' ? 'Delete not confirmed. Check its status before replaying.' : intent.kind === 'rename.set' ? 'Rename not confirmed. Check its status before replaying.' : 'Save not confirmed. Check its status before retrying.', delayed: true });
             emit(intent.kind, 'unconfirmed', intent, intent.sentAt);
         }
         async function transmit(intent, capturedEpoch) {
@@ -443,9 +454,9 @@
             if (!/^\d+-[a-f0-9]{32}$/.test(mutationId)) throw new Error('Invalid mutation identifier source');
             if (intent.kind === 'playlist.add') intent.basePlaylist = clone(confirmed.playlist);
             intent.attempt = Object.freeze({
-                url: connectionAction(intent.kind) ? `/api/extension/connections/${encodeURIComponent(targetId)}` : pairingAction(intent.kind) ? descriptor(intent).route : bulkAction(intent.kind) ? descriptor(intent).route : uploadAction(intent.kind) ? intent.kind === 'upload.register' ? '/api/upload' : `/api/upload/${encodeURIComponent(targetId)}/cancel` : submissionAction(intent.kind) ? '/api/download' : playlistAction(intent.kind) ? intent.kind === 'playlist.create' ? '/api/playlists' : `/api/playlists/${encodeURIComponent(targetId.slice(9))}${intent.kind === 'playlist.add' ? '/items' : ''}` : intent.kind === 'preference.set' ? '/api/preferences' : `/api/${descriptor(intent).route}/${encodeURIComponent(targetId)}`,
+                url: userAction(intent.kind) ? intent.kind === 'user.create' ? '/api/users' : `/api/users/${encodeURIComponent(targetId.slice(5))}` : connectionAction(intent.kind) ? `/api/extension/connections/${encodeURIComponent(targetId)}` : pairingAction(intent.kind) ? descriptor(intent).route : bulkAction(intent.kind) ? descriptor(intent).route : uploadAction(intent.kind) ? intent.kind === 'upload.register' ? '/api/upload' : `/api/upload/${encodeURIComponent(targetId)}/cancel` : submissionAction(intent.kind) ? '/api/download' : playlistAction(intent.kind) ? intent.kind === 'playlist.create' ? '/api/playlists' : `/api/playlists/${encodeURIComponent(targetId.slice(9))}${intent.kind === 'playlist.add' ? '/items' : ''}` : intent.kind === 'preference.set' ? '/api/preferences' : `/api/${descriptor(intent).route}/${encodeURIComponent(targetId)}`,
                 method: descriptor(intent).method,
-                body: immutable(connectionAction(intent.kind) ? { generation: intent.value.generation, client_mutation_id: mutationId, expected_revision: confirmed.connection_revision } : pairingAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.pairing_revision } : bulkAction(intent.kind) ? { scope_id: intent.value.scope_id, expected_revision: intent.value.revision, client_mutation_id: mutationId } : removalAction(intent.kind) ? { scope: intent.value.scope, client_mutation_id: mutationId, expected_revision: confirmed.removal_revision } : uploadAction(intent.kind) ? { ...intent.value, ...(intent.kind === 'upload.register' ? { id: targetId } : {}), client_mutation_id: mutationId } : submissionAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId } : commandAction(intent.kind) ? { client_mutation_id: mutationId, expected_revision: confirmed.command_revision, expected_attempt_id: intent.value.attempt_id } : playlistAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, ...(intent.kind === 'playlist.create' ? {} : { expected_revision: intent.kind === 'playlist.replace' ? intent.expectedRevision : confirmed.playlist_revision }) } : { [descriptor(intent).field]: intent.value, client_mutation_id: mutationId, expected_revision: confirmed[descriptor(intent).revision] }),
+                body: immutable(userAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.user_revision } : connectionAction(intent.kind) ? { generation: intent.value.generation, client_mutation_id: mutationId, expected_revision: confirmed.connection_revision } : pairingAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.pairing_revision } : bulkAction(intent.kind) ? { scope_id: intent.value.scope_id, expected_revision: intent.value.revision, client_mutation_id: mutationId } : removalAction(intent.kind) ? { scope: intent.value.scope, client_mutation_id: mutationId, expected_revision: confirmed.removal_revision } : uploadAction(intent.kind) ? { ...intent.value, ...(intent.kind === 'upload.register' ? { id: targetId } : {}), client_mutation_id: mutationId } : submissionAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId } : commandAction(intent.kind) ? { client_mutation_id: mutationId, expected_revision: confirmed.command_revision, expected_attempt_id: intent.value.attempt_id } : playlistAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, ...(intent.kind === 'playlist.create' ? {} : { expected_revision: intent.kind === 'playlist.replace' ? intent.expectedRevision : confirmed.playlist_revision }) } : { [descriptor(intent).field]: intent.value, client_mutation_id: mutationId, expected_revision: confirmed[descriptor(intent).revision] }),
             });
             intent.sentAt = now();
             update(intent, { status: 'sending' });
@@ -476,6 +487,17 @@
             } finally { if (timer !== undefined) cancel(timer); }
         }
         async function checkState(intent, capturedEpoch) {
+            if (userAction(intent.kind)) {
+                emit(intent.kind, 'reconciliation', intent, now());
+                const reply = await read({ url: '/api/users', method: 'GET' });
+                if (capturedEpoch !== epoch || !intents.has(intent.id) || !authorizedReply(reply, intent)) return false;
+                if (reply.status !== 200 || !Array.isArray(reply.body?.users) || reply.body.users.some(user => !VDL.validManagedUser(user))) return false;
+                if (intent.kind === 'user.create') return !!intent.expiredAbsence;
+                const user = reply.body.users.find(value => String(value.id) === intent.targetId.slice(5));
+                if (!user) { if (intent.expiredAbsence) options.onUserCurrentState?.({ target: intent.targetId, absent: true }); return !!intent.expiredAbsence; }
+                options.onUserCurrentState?.({ target: intent.targetId, absent: false });
+                return state.acceptDownload({ id: intent.targetId, user_revision: user.revision, user });
+            }
             if (connectionAction(intent.kind)) {
                 emit(intent.kind, 'reconciliation', intent, now());
                 const reply = await read({ url: `/api/extension/connections/${encodeURIComponent(intent.targetId)}`, method: 'GET' });
@@ -571,7 +593,13 @@
             try {
                 if (input.kind === 'visibility.set' && !['public', 'private'].includes(input.value)) throw new Error('Visibility must be public or private.');
                 if (input.kind === 'favorite.set' && typeof input.value !== 'boolean') throw new Error('Favorite must be true or false.');
-                if (connectionAction(input.kind)) {
+                if (userAction(input.kind)) {
+                    if (!targetId.startsWith('user:') || !input.value || typeof input.value !== 'object'
+                            || Object.keys(input.value).some(key => !['username', 'name', 'role', 'suspended'].includes(key))
+                            || ['username', 'name', 'role'].some(key => input.value[key] !== undefined && typeof input.value[key] !== 'string')
+                            || input.value.suspended !== undefined && typeof input.value.suspended !== 'boolean') throw new Error('Capture valid user fields before submitting.');
+                    tag = { key: 'user-administration', name: immutable(clone(input.value)) };
+                } else if (connectionAction(input.kind)) {
                     if (!input.value || Object.keys(input.value).length !== 1 || !/^[a-f0-9]{32}$/.test(input.value.generation) || model.connection?.generation !== input.value.generation || model.connection.status !== 'connected') throw new Error('Review the current connection before revoking it.');
                     tag = { key: 'extension-connection', name: immutable(clone(input.value)) };
                 } else if (pairingAction(input.kind)) {
@@ -615,6 +643,8 @@
             catch (error) { return { accepted: false, reason: 'validation', message: error.message }; }
             const domainKey = queueKey({ kind: input.kind, targetId });
             let queue = queues.get(domainKey) || [];
+            if (userAction(input.kind) && Array.from(intents.values()).some(intent => intent.targetId === targetId && userAction(intent.kind)))
+                return { accepted: false, reason: 'unresolved', message: 'Resolve the original user change before submitting another.' };
             if (connectionAction(input.kind)) {
                 const existing = Array.from(intents.values()).find(intent => intent.targetId === targetId && connectionAction(intent.kind));
                 if (existing) return { accepted: false, reason: 'unresolved', message: 'Resolve the original revocation before submitting another.' };
@@ -700,7 +730,7 @@
                     break;
                 }
             }
-            const satisfied = input.kind === 'visibility.set' ? model.visibility === input.value : connectionAction(input.kind) || pairingAction(input.kind) || bulkAction(input.kind) || removalAction(input.kind) || uploadAction(input.kind) || submissionAction(input.kind) || commandAction(input.kind) || playlistAction(input.kind) ? false : input.kind === 'preference.set' ? equalPreferences(model.values, tag.name) : input.kind === 'rename.set' ? tag.name === String(model.display_filename || model.filename || '').split('/').pop().split('\\').pop() : input.kind === 'favorite.set' ? model.favorite === input.value : (input.kind === 'tag.add') === model.tag_items.some(item => item.key === tag.key);
+            const satisfied = input.kind === 'visibility.set' ? model.visibility === input.value : userAction(input.kind) || connectionAction(input.kind) || pairingAction(input.kind) || bulkAction(input.kind) || removalAction(input.kind) || uploadAction(input.kind) || submissionAction(input.kind) || commandAction(input.kind) || playlistAction(input.kind) ? false : input.kind === 'preference.set' ? equalPreferences(model.values, tag.name) : input.kind === 'rename.set' ? tag.name === String(model.display_filename || model.filename || '').split('/').pop().split('\\').pop() : input.kind === 'favorite.set' ? model.favorite === input.value : (input.kind === 'tag.add') === model.tag_items.some(item => item.key === tag.key);
             if (satisfied) return { accepted: true, intentId: null, settled: true };
             const unresolved = Array.from(intents.values()).filter(intent => intent.status !== 'confirmed' && intent.status !== 'resolved');
             if (unresolved.filter(intent => queueKey(intent) === domainKey).length >= 32 || unresolved.length + Math.max(0, options.additionalPendingCount?.() || 0) >= 128) return { accepted: false, reason: 'limit', message: 'Too many pending edits. Resolve existing edits before adding more.' };
@@ -723,7 +753,7 @@
             const attempt = intent.attempt;
             const work = (async () => {
                 try {
-                    if (connectionAction(intent.kind) || pairingAction(intent.kind) || intent.kind === 'visibility.set' || bulkAction(intent.kind) || removalAction(intent.kind) || uploadAction(intent.kind) || submissionAction(intent.kind) || commandAction(intent.kind)) emit(intent.kind, 'reconciliation', intent, now());
+                    if (userAction(intent.kind) || connectionAction(intent.kind) || pairingAction(intent.kind) || intent.kind === 'visibility.set' || bulkAction(intent.kind) || removalAction(intent.kind) || uploadAction(intent.kind) || submissionAction(intent.kind) || commandAction(intent.kind)) emit(intent.kind, 'reconciliation', intent, now());
                     const reply = await read({ url: `/api/mutations/${encodeURIComponent(intent.attempt.body.client_mutation_id)}`, method: 'GET' });
                     if (capturedEpoch !== epoch || intent.attempt !== attempt || !intents.has(id) || !state.isAvailable(intent.targetId)) return false;
                     if (!authorizedReply(reply, intent, true)) return false;
@@ -741,13 +771,13 @@
                             intent.safeToResolve = checked;
                             update(intent, { message: checked ? 'Clear outcome unavailable after expiry. Current authorized state checked; review it before explicitly using the current state. This does not confirm the clear.' : 'Clear outcome unavailable after expiry. Could not check the current authorized state. Check again before resolving this request.' });
                         }
-                    } else if ((connectionAction(intent.kind) || intent.kind === 'visibility.set' || pairingAction(intent.kind)) && reply.body.final === true) {
+                    } else if ((userAction(intent.kind) || connectionAction(intent.kind) || intent.kind === 'visibility.set' || pairingAction(intent.kind)) && reply.body.final === true) {
                         intent.expiredAbsence = true;
                         intent.safeToResolve = false;
                         const checked = await checkState(intent, capturedEpoch);
                         if (checked && capturedEpoch === epoch && intents.has(id)) {
                             intent.safeToResolve = true;
-                            update(intent, { message: connectionAction(intent.kind) ? 'Revocation not confirmed. Current authorized connection status checked after expiry. Review it before using the current state.' : pairingAction(intent.kind) ? 'Pairing request not confirmed. Current authorized pairing checked after expiry. Review it before using the current state.' : 'Visibility change not confirmed. Current authorized visibility checked after expiry. Review it before using the current state.' });
+                            update(intent, { message: userAction(intent.kind) ? 'Change not confirmed. The expired request cannot execute again; review the current account before resolving.' : connectionAction(intent.kind) ? 'Revocation not confirmed. Current authorized connection status checked after expiry. Review it before using the current state.' : pairingAction(intent.kind) ? 'Pairing request not confirmed. Current authorized pairing checked after expiry. Review it before using the current state.' : 'Visibility change not confirmed. Current authorized visibility checked after expiry. Review it before using the current state.' });
                         }
                     } else if (removalAction(intent.kind) && reply.body.final === true) {
                         intent.expiredAbsence = true;
@@ -762,7 +792,7 @@
                     }
                     if (capturedEpoch !== epoch || intent.attempt !== attempt || !intents.has(id) || !state.isAvailable(intent.targetId)) return false;
                     const current = state.writer.confirmed(intent.targetId);
-                    if (!connectionAction(intent.kind) && !bulkAction(intent.kind) && !removalAction(intent.kind) && !uploadAction(intent.kind) && !commandAction(intent.kind) && !['rename.set', 'playlist.create', 'download.submit'].includes(intent.kind) && current && BigInt(current[descriptor(intent).revision]) > BigInt(intent.attempt.body.expected_revision)) intent.safeToResolve = true;
+                    if (!userAction(intent.kind) && !connectionAction(intent.kind) && !bulkAction(intent.kind) && !removalAction(intent.kind) && !uploadAction(intent.kind) && !commandAction(intent.kind) && !['rename.set', 'playlist.create', 'download.submit'].includes(intent.kind) && current && BigInt(current[descriptor(intent).revision]) > BigInt(intent.attempt.body.expected_revision)) intent.safeToResolve = true;
                     if (recoveryOptions.replay && !reply.body?.final && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) <= 86400000) {
                         update(intent, { status: 'sending', message: connectionAction(intent.kind) ? 'Checking the original revocation…' : bulkAction(intent.kind) ? 'Checking the original clear…' : removalAction(intent.kind) ? 'Checking the original removal…' : submissionAction(intent.kind) || commandAction(intent.kind) ? 'Checking the original request…' : 'Checking the original save…', delayed: false });
                         armWait(intent);
@@ -780,7 +810,7 @@
             if (!intent || intent.status === 'sending') return false;
             if (intent.status === 'unconfirmed') {
                 const current = state.writer.confirmed(intent.targetId);
-                if (!intent.safeToResolve && !(!connectionAction(intent.kind) && !bulkAction(intent.kind) && !removalAction(intent.kind) && !uploadAction(intent.kind) && !commandAction(intent.kind) && !['rename.set', 'playlist.create', 'download.submit'].includes(intent.kind) && current && BigInt(current[descriptor(intent).revision]) > BigInt(intent.attempt.body.expected_revision))) return false;
+                if (!intent.safeToResolve && !(!userAction(intent.kind) && !connectionAction(intent.kind) && !bulkAction(intent.kind) && !removalAction(intent.kind) && !uploadAction(intent.kind) && !commandAction(intent.kind) && !['rename.set', 'playlist.create', 'download.submit'].includes(intent.kind) && current && BigInt(current[descriptor(intent).revision]) > BigInt(intent.attempt.body.expected_revision))) return false;
             }
             if (bulkAction(intent.kind) && intent.status === 'unconfirmed' && options.canResolveBulkState && options.canResolveBulkState(intent.id) !== true) {
                 intent.safeToResolve = false;
@@ -796,7 +826,7 @@
         function retry(id) {
             const intent = intents.get(id);
             if (!intent || !['rejected', 'conflicted'].includes(intent.status) || intent.checking) return { accepted: false, reason: 'unconfirmed' };
-            if (connectionAction(intent.kind) || pairingAction(intent.kind) || bulkAction(intent.kind) || removalAction(intent.kind) || uploadAction(intent.kind) || submissionAction(intent.kind) || commandAction(intent.kind) || ['preference.set', 'visibility.set'].includes(intent.kind) || playlistAction(intent.kind)) return { accepted: false, reason: 'review_required', message: commandAction(intent.kind) ? 'Review the current download attempt before submitting a new command.' : 'Review current settings, then save the draft explicitly.' };
+            if (userAction(intent.kind) || connectionAction(intent.kind) || pairingAction(intent.kind) || bulkAction(intent.kind) || removalAction(intent.kind) || uploadAction(intent.kind) || submissionAction(intent.kind) || commandAction(intent.kind) || ['preference.set', 'visibility.set'].includes(intent.kind) || playlistAction(intent.kind)) return { accepted: false, reason: 'review_required', message: commandAction(intent.kind) ? 'Review the current download attempt before submitting a new command.' : 'Review current settings, then save the draft explicitly.' };
             const wasConflict = intent.status === 'conflicted';
             function enqueue() {
                 state.writer.transaction(() => {
