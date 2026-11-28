@@ -3351,7 +3351,7 @@ def db_clear_library():
         return rows, files_deleted
 
 
-def db_list_downloads(user_id=None, is_admin=False, statuses=None):
+def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_first=False):
     with db() as conn:
         conn.execute("BEGIN")
         actor = {'id': user_id, 'roles': ['admin'] if is_admin else []}
@@ -3373,6 +3373,9 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None):
             )
             values.extend(statuses)
         visibility_sql = "WHERE " + " AND ".join(conditions) + " " if conditions else ""
+        # Preserve insertion order when two downloads have the same timestamp.
+        order_sql = ("ORDER BY downloads.created_at ASC, downloads.rowid ASC" if oldest_first
+                     else "ORDER BY downloads.created_at DESC")
         rows = conn.execute(
             "SELECT downloads.id, url, status, progress, "
             "downloads.created_at, "
@@ -3387,7 +3390,7 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None):
             "FROM downloads "
             "LEFT JOIN users ON users.id = downloads.owner_user_id "
             + visibility_sql
-            + "ORDER BY downloads.created_at DESC",
+            + order_sql,
             values,
         ).fetchall()
         downloads = [dict(r) for r in rows]
@@ -9741,6 +9744,7 @@ def get_current_downloads():
         _public_download_entry(entry) for entry in db_list_downloads(
             g.current_user['id'], is_admin='admin' in g.current_user['roles'],
             statuses=('starting', 'downloading', 'paused', 'cancelled', 'interrupted'),
+            oldest_first=True,
         )
     ])
 

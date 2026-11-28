@@ -454,9 +454,9 @@ with Python 3.12 and Node.js 24.8.0. The Python 3.12 unit gate passes with
 deterministic gate must pass and its workflow URL and commit SHA must be
 recorded before closure.
 
-Issue 83 tracks the newest-first order in Current Downloads. The drawer must
-display active and resumable downloads oldest first, with new downloads added
-below earlier entries.
+Issue 83 was fixed locally in version `0.69.1`. Current Downloads now displays
+active and resumable downloads oldest first. The browser regression passed in
+Chromium and Firefox.
 
 Issue 84 tracks queued rows that omit a title already fetched by the Download
 dialog. The Current Downloads API reproduces the missing title while the row

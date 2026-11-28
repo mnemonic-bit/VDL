@@ -60,6 +60,20 @@ class HistoryApiTest(AppCase):
         self.assertEqual(row["downloaded_bytes"], 125)
         self.assertEqual(row["total_bytes"], 1000)
 
+    def test_current_downloads_orders_oldest_first_with_insertion_order_for_ties(self):
+        first = self.insert("current-z")
+        second = self.insert("current-a")
+        third = self.insert("current-m")
+        with vdl.db() as conn:
+            conn.executemany(
+                "UPDATE downloads SET created_at = ?, status = ? WHERE id = ?",
+                [(1, "downloading", first), (1, "cancelled", second), (2, "starting", third)],
+            )
+
+        response = self.client.get("/api/current-downloads")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row["id"] for row in response.get_json()], [first, second, third])
+
     def test_clear_preview_and_clear_target_finished_and_error_rows(self):
         paths = []
         for index, status in enumerate(("finished", "error")):

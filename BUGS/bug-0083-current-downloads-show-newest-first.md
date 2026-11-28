@@ -2,8 +2,9 @@
 
 **Severity:** Low
 
-**Status:** Open. Source reviewed at commit `67f3c77` (version `0.69.0`) on
-2026-11-28. Browser reproduction is `not_run`.
+**Status:** Fixed locally in version `0.69.1`. Chromium reproduced the bug on
+the baseline. The browser regression passed in Chromium and Firefox after the
+fix.
 
 ### Actual behavior
 
@@ -26,11 +27,20 @@ downloads still in the drawer. Active and resumable downloads share this order.
 
 ### Source evidence
 
-[`GET /api/current-downloads`](../vdl.py#L9738) returns rows from
-[`db_list_downloads`](../vdl.py#L3354), which sorts by
+On version `0.69.0`, `GET /api/current-downloads` returned rows from
+`db_list_downloads`, which sorted by
 `downloads.created_at DESC`. [`renderDownloadCollections`](../static/app.js#L6588)
-filters the collection for Current Downloads and passes the rows to the drawer
+filtered the collection for Current Downloads and passed the rows to the drawer
 in their existing order.
+
+### Fix
+
+`GET /api/current-downloads` orders rows by creation time ascending and uses
+SQLite row ID to preserve insertion order when timestamps match. The drawer
+uses that order on page load and after live updates. The
+[API regression](../tests/test_history_api.py) covers equal timestamps. The
+[browser regression](../tests/browser/live-updates.spec.cjs) covers insertion,
+status updates, page reload, and completion.
 
 ### Acceptance criteria
 

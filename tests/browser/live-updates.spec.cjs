@@ -3,6 +3,44 @@ const { reset, seed, refresh, openCurrent, closeCurrent } = require('./support.c
 
 test.beforeEach(async ({ page }) => reset(page));
 
+test('Current Downloads keeps submission order through live updates and reload', async ({ page }) => {
+    const first = 'fifo-z';
+    const second = 'fifo-y';
+    const third = 'fifo-x';
+    const rows = page.locator('#activeList [data-row-id]');
+    const secondStatus = page.locator(`#activeList [data-row-id="${second}"] .download-worker-status`);
+    const expectOrder = (...ids) => expect.poll(
+        () => rows.evaluateAll(elements => elements.map(element => element.dataset.rowId)),
+    ).toEqual(ids);
+
+    await seed(page, { id: first, url: 'https://fixture.invalid/first', status: 'downloading' });
+    await seed(page, { id: second, url: 'https://fixture.invalid/second', status: 'downloading' });
+    await openCurrent(page);
+    await expectOrder(first, second);
+
+    await seed(page, { id: third, url: 'https://fixture.invalid/third', status: 'downloading' });
+    await expectOrder(first, second, third);
+
+    await seed(page, { id: second, status: 'paused' });
+    await expect(secondStatus).toHaveText('Paused');
+    await expectOrder(first, second, third);
+
+    await seed(page, { id: second, status: 'cancelled' });
+    await expect(secondStatus).toHaveText('Cancelled');
+    await expectOrder(first, second, third);
+    await page.reload();
+    await openCurrent(page);
+    await expect(secondStatus).toHaveText('Cancelled');
+    await expectOrder(first, second, third);
+
+    await seed(page, { id: second, status: 'downloading' });
+    await expect(secondStatus).toHaveText('Downloading');
+    await expectOrder(first, second, third);
+
+    await seed(page, { id: first, status: 'finished', progress: '100%' });
+    await expectOrder(second, third);
+});
+
 test('SSE reconciliation renders Current metadata and moves finished rows to History', async ({ page }) => {
     await seed(page, {
         id: 'live0001', status: 'downloading', progress: '25.0%',
