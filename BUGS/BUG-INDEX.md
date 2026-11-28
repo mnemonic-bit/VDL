@@ -493,9 +493,8 @@ can proceed while another request checks media. The workflow preserves
 Playwright diagnostics for future failures. The original CI trigger and the
 cause of the reported production delays remain open.
 
-Issue 92 tracks playback controls that reappear when **Repeat current
-video** restarts the video. Replay must preserve control visibility and the
-scheduled auto-hide time.
+Issue 92 was fixed locally in version `0.70.2`. **Repeat current video**
+preserves control visibility and the scheduled auto-hide time during replay.
 
 Issue 93 tracks browser input that queues during Library snapshot processing.
 A controlled refresh delayed the Current Downloads close click and Library

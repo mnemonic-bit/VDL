@@ -6920,6 +6920,7 @@ let playerPreparation = null;
 const playerMediaWaiting = new WeakSet();
 const playerMediaTimes = new WeakMap();
 const playerMediaProgressing = new WeakSet();
+let playerRepeatRestart = null;
 
 // Each media load owns its preference snapshot and original-timeline bounds.
 // Keeping this on the element also preserves the incoming clock across a fade.
@@ -7111,6 +7112,7 @@ function commitPlayerSeek(value, drag = null) {
         }
     }
     if (nearest === null) { syncPlayerControls(); return; }
+    playerRepeatRestart = null;
     if (playerPreparation?.fade) finishPlayerFade();
     try { video.currentTime = nearest; } catch (_error) { /* Keep the actual media clock on failure. */ }
     syncPlayerControls();
@@ -7294,6 +7296,8 @@ function initializePlayerControls() {
                     if (video.id !== 'playerVideo') return;
                     updatePlayerBuffering(video, name);
                     syncPlayerControls();
+                    if (name === 'error') playerRepeatRestart = null;
+                    else if (playerRepeatRestarting(video)) return;
                     if (['play', 'playing', 'pause', 'ended', 'waiting', 'error', 'seeked', 'canplay'].includes(name)
                             || (name === 'stalled' && !playerMediaProgressing.has(video))) showPlayerControls();
                 });
@@ -7368,6 +7372,11 @@ function playerEffectiveEnd(video) {
 
 function repeatingPlayerVideo(video) {
     return playerRepeatCurrent && video.id === 'playerVideo';
+}
+
+function playerRepeatRestarting(video) {
+    // Natural EOF can deliver pause before the ended handler starts the restart.
+    return playerRepeatRestart === video || (video.ended && repeatingPlayerVideo(video));
 }
 
 function togglePlayerRepeat() {
@@ -7675,6 +7684,7 @@ function completePlayerItem(video, natural = false) {
     }
     if (video.id !== 'playerVideo') return;
     if (repeatingPlayerVideo(video)) {
+        playerRepeatRestart = video;
         if (state) {
             state.finished = false;
             state.tail = false;
@@ -8298,6 +8308,7 @@ function hidePlayerControls({ force = false } = {}) {
     const controls = playerControl('playerControls');
     const speed = playerControl('playerSpeed');
     const fullscreen = playerInFullscreen();
+    const restarting = playerRepeatRestarting(video);
     const stopped = video.paused || video.ended;
     const mediaNeedsControls = stopped ? !fullscreen
         : playerMediaWaiting.has(video) || (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
@@ -8308,8 +8319,11 @@ function hidePlayerControls({ force = false } = {}) {
     // Closing a native picker on its current value emits no change event.
     // Engines without :open retain the focused-selector accessibility fallback.
     try { choosingRate = speed.matches(':open'); } catch (_error) { /* Older selector engine. */ }
-    if (!force && playerIsOpen() && (mediaNeedsControls || video.seeking || hoveringControl
-            || !playerControl('playerTransition').hidden || playerSeekDrag || playerSliderInteraction
+    const transition = playerControl('playerTransition');
+    const transitionNeedsControls = !transition.hidden
+        && !(restarting && transition.classList.contains('player-buffering'));
+    if (!force && playerIsOpen() && ((!restarting && (mediaNeedsControls || video.seeking))
+            || hoveringControl || transitionNeedsControls || playerSeekDrag || playerSliderInteraction
             || (!playerPointerFocus && container.querySelector(
                 '.player-chrome :focus, #playerControls :focus, #playlistQueue :focus'))
             || choosingRate)) {
@@ -8400,7 +8414,9 @@ function showPlayerTransition(message, actions = [], focusAction = null, { buffe
     });
     transition.hidden = !message && actions.length === 0;
     syncPlayerControls();
-    if (!transition.hidden) showPlayerControls();
+    if (!transition.hidden && !(buffering && playerRepeatRestarting(playerControl('playerVideo')))) {
+        showPlayerControls();
+    }
     if (focusAction && actionIds[focusAction]) {
         const epoch = endlessPlayback.epoch;
         const generation = endlessPlayback.loadGeneration;
@@ -8437,6 +8453,7 @@ function applyOriginalPlayerSize(generation) {
 }
 
 function clearPlayerMediaCallbacks() {
+    playerRepeatRestart = null;
     clearPlaybackWatchdog();
     if (playerMediaCleanup) playerMediaCleanup();
     playerMediaCleanup = null;
@@ -9473,13 +9490,15 @@ for (const video of document.querySelectorAll('#playerMediaStage video')) {
         // advances. Actual forward progress also proves that waiting ended.
         if (video.currentTime > previousTime && !video.seeking && !video.paused) {
             const resumed = !playerMediaProgressing.has(video);
+            const restarted = playerRepeatRestart === video;
+            if (restarted) playerRepeatRestart = null;
             playerMediaProgressing.add(video);
             playerMediaWaiting.delete(video);
             if (video.id === 'playerVideo' && playerIsOpen()) {
                 if (playerControl('playerTransition').classList.contains('player-buffering')) {
                     showPlayerTransition('', []);
                 }
-                if (resumed) showPlayerControls();
+                if (resumed && !restarted) showPlayerControls();
             }
         }
         playerMediaTimes.set(video, video.currentTime);
@@ -9582,6 +9601,7 @@ document.getElementById('playerBackdrop').addEventListener(
 function togglePlayerPlayback() {
     if (playerRecoveryActive()) return;
     const video = document.getElementById('playerVideo');
+    playerRepeatRestart = null;
     const preparation = playerPreparation;
     if (!video.paused && !video.ended) {
         if (preparation?.fade) {

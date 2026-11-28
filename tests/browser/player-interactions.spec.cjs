@@ -524,6 +524,71 @@ test('repeat restarts the same real video, disabling restores EOF, and reopening
     await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.ended)).toBe(true);
 });
 
+async function openVideoNearRepeat(page) {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await addVideo(page);
+    await page.clock.install();
+    await openVideo(page);
+    await page.locator('#playerRepeat').click();
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+
+    const video = page.locator('#playerVideo');
+    await video.evaluate(async node => {
+        const seeked = new Promise(resolve => node.addEventListener('seeked', resolve, { once: true }));
+        node.currentTime = node.duration - 2;
+        await seeked;
+    });
+    // Give the setup seek time to resume before starting the pointer's idle interval.
+    await expect.poll(() => video.evaluate(node => playerMediaProgressing.has(node))).toBe(true);
+    await video.hover();
+    return { video, container: page.locator('#playerContainer') };
+}
+
+async function waitForRepeatedVideo(video) {
+    await expect.poll(() => video.evaluate(node => node.currentTime < 2 && !node.paused
+        && !node.seeking && playerMediaProgressing.has(node))).toBe(true);
+}
+
+test('repeat keeps idle controls hidden until the pointer moves', async ({ page }) => {
+    const { video, container } = await openVideoNearRepeat(page);
+    const source = video.locator('source');
+    const original = await source.getAttribute('src');
+    await page.clock.fastForward(3000);
+    await expect(container).not.toHaveClass(/player-controls-visible/);
+    await container.evaluate(node => {
+        // Track a reveal even if the controls are hidden again before the next assertion.
+        window.__controlsRevealedOnRepeat = false;
+        const observer = new MutationObserver(changes => {
+            if (node.classList.contains('player-controls-visible')
+                || changes.some(change => change.oldValue?.split(' ').includes('player-controls-visible'))) {
+                window.__controlsRevealedOnRepeat = true;
+            }
+        });
+        observer.observe(node, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+    });
+
+    await waitForRepeatedVideo(video);
+    await expect(source).toHaveAttribute('src', original);
+    expect(await page.evaluate(() => window.__controlsRevealedOnRepeat)).toBe(false);
+    await expect(page.locator('#playerControls')).toBeHidden();
+
+    const { x, y, width, height } = await video.boundingBox();
+    await page.mouse.move(x + width * 0.6, y + height * 0.6);
+    await expect(page.locator('#playerControls')).toBeVisible();
+});
+
+test('repeat preserves the three-second idle deadline for visible controls', async ({ page }) => {
+    const { video, container } = await openVideoNearRepeat(page);
+    await page.clock.fastForward(1000);
+    await expect(container).toHaveClass(/player-controls-visible/);
+
+    await waitForRepeatedVideo(video);
+    await page.clock.fastForward(1999);
+    await expect(container).toHaveClass(/player-controls-visible/);
+    await page.clock.fastForward(1);
+    await expect(container).not.toHaveClass(/player-controls-visible/);
+});
+
 for (const mode of ['sequential', 'shuffle', 'shuffle_clips']) {
     test(`repeat keeps ${mode} mode and resumes its normal advancement when disabled`, async ({ page }) => {
         test.setTimeout(15_000);

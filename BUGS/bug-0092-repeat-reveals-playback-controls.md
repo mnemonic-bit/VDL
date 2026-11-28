@@ -2,8 +2,8 @@
 
 **Severity:** Low
 
-**Status:** Open. User report reviewed against commit `9836f0a` (version
-`0.70.1`).
+**Status:** Fixed locally in version `0.70.2`. The original report reviewed
+commit `9836f0a` (version `0.70.1`).
 
 ### Actual behavior
 
@@ -39,15 +39,28 @@ of the previous pass.
 ### Baseline source findings
 
 `completePlayerItem()` pauses, seeks, and resumes the video for repeat
-playback. The media event handlers clear playback progress on a seek and
-call `showPlayerControls()` when forward progress resumes. That function
-makes the controls visible and schedules a fresh three-second auto-hide
-timer. This path can account for the reported visibility change and can
-restart a pending timer. [Repeat path](../static/app.js#L7665)
-[Media progress handler](../static/app.js#L9470)
-[Seek handler](../static/app.js#L9540)
-[Auto-hide timer](../static/app.js#L8346)
+playback. The media event handlers reveal the controls during the restart
+and again when forward progress resumes. Each reveal schedules a fresh
+three-second auto-hide timer.
+
+### Implementation
+
+The player tracks the repeat restart through the first forward progress.
+Automatic media events preserve control visibility and the pending auto-hide
+deadline during that transition. Pointer movement can still reveal the
+controls. Buffering and playback errors retain their status feedback.
 
 ### Verification
 
-- `not_run` — Browser reproduction and timing measurements remain pending.
+- `failed` on the baseline. Chromium recorded a control reveal at replay
+  and found the controls still visible at the original idle deadline.
+- `passed` in Chromium and Firefox. Two browser regressions verify hidden
+  controls through replay, pointer reveal after replay, and the original
+  three-second idle deadline.
+  [Player interaction regressions](../tests/browser/player-interactions.spec.cjs)
+- `passed` — The focused browser union ran 320 Chromium cases across
+  playback, crossfade, skip-video-edges, shuffle-clips, playlists, and
+  startup-version.
+- `passed` — `python3 tests/run-area.py --check` validated the test-area map.
+- `passed` — `./tests/run-all.sh --unit` ran 1,005 cases with nine skips and
+  93.1% `vdl.py` line coverage on Python 3.12.
