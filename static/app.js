@@ -6835,6 +6835,7 @@ const _VIDEO_MIME = {
 };
 
 const PLAYER_CONTROLS_IDLE_MS = 3000;
+const PLAYER_CONTROL_TARGET = ':is(button, input, select, a, [role="slider"])';
 const PLAYER_HANDOFF_TIMEOUT_MS = 20_000;
 const PLAYBACK_KEEPALIVE_MS = 5 * 60 * 1000;
 const PLAYLIST_PROGRESS_SAVE_MS = 10 * 1000;
@@ -6894,6 +6895,7 @@ let playerFullscreenRequest = 0;
 let playerRepeatCurrent = false;
 // Pointer activation leaves buttons focused without an ongoing interaction.
 let playerPointerFocus = false;
+let playerPointerType = null;
 
 function playerControl(id) { return document.getElementById(id); }
 function playerIsOpen() { return playerControl('playerBackdrop').classList.contains('open'); }
@@ -7210,7 +7212,8 @@ function initializePlayerControls() {
             });
         }
         listen(container, 'pointermove', handlePlayerPointerMove);
-        listen(container, 'pointerdown', () => {
+        listen(container, 'pointerdown', event => {
+            playerPointerType = event.pointerType;
             playerPointerFocus = true;
             showPlayerControls();
         });
@@ -8246,20 +8249,24 @@ function hidePlayerControls({ force = false } = {}) {
     const container = playerControl('playerContainer') || document.querySelector('.player-box');
     const controls = playerControl('playerControls');
     const speed = playerControl('playerSpeed');
+    const fullscreen = playerInFullscreen();
+    const stopped = video.paused || video.ended;
+    const mediaNeedsControls = stopped ? !fullscreen
+        : playerMediaWaiting.has(video) || (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+            && !(video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && playerMediaProgressing.has(video)));
+    const hoveringControl = fullscreen && playerPointerType === 'mouse' && container.querySelector(
+        `:is(.player-chrome, #playerControls) ${PLAYER_CONTROL_TARGET}:hover`);
     let choosingRate = document.activeElement === speed;
     // Closing a native picker on its current value emits no change event.
     // Engines without :open retain the focused-selector accessibility fallback.
     try { choosingRate = speed.matches(':open'); } catch (_error) { /* Older selector engine. */ }
-    if (!force && playerIsOpen() && (video.paused || video.ended || video.seeking
-            || (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
-                && !(video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && playerMediaProgressing.has(video)))
-            || playerMediaWaiting.has(video)
+    if (!force && playerIsOpen() && (mediaNeedsControls || video.seeking || hoveringControl
             || !playerControl('playerTransition').hidden || playerSeekDrag || playerSliderInteraction
             || (!playerPointerFocus && container.querySelector(
                 '.player-chrome :focus, #playerControls :focus, #playlistQueue :focus'))
             || choosingRate)) {
-        // Native picker cancellation can consume every closing input event.
-        if (choosingRate) playerControlsTimer = setTimeout(hidePlayerControls, PLAYER_CONTROLS_IDLE_MS);
+        // A native picker can close or a hovered control can disappear without pointer movement.
+        if (choosingRate || hoveringControl) playerControlsTimer = setTimeout(hidePlayerControls, PLAYER_CONTROLS_IDLE_MS);
         return;
     }
     container.classList.remove('player-controls-visible');
@@ -8272,13 +8279,15 @@ function hidePlayerControls({ force = false } = {}) {
 
 function handlePlayerPointerMove(event) {
     const container = playerControl('playerContainer');
+    if (event.pointerType) playerPointerType = event.pointerType;
     // The last four pixels are toolbar padding, outside every control's hit
     // area. Share this path with mousemove so its compatibility event cannot
     // immediately reveal bars that pointermove just hid.
     const bounds = container.getBoundingClientRect();
-    if (playerInFullscreen() && event.pointerType !== 'touch'
+    const video = playerControl('playerVideo');
+    if (playerInFullscreen() && !video.paused && !video.ended && event.pointerType !== 'touch'
             && event.clientY >= bounds.bottom - 4 && event.clientY < bounds.bottom
-            && !event.target.closest('button, input, select, a, [role="slider"]')) {
+            && !event.target.closest(PLAYER_CONTROL_TARGET)) {
         hidePlayerControls();
         return;
     }
@@ -8773,6 +8782,7 @@ function closePlayer() {
     playerSliderInteraction = false;
     playerRepeatCurrent = false;
     playerPointerFocus = false;
+    playerPointerType = null;
     playerControl('playerMute').closest('.player-volume-control').classList.remove('volume-adjusting', 'volume-touch-open', 'volume-keyboard-open');
     hidePlayerControls({ force: true });
     showPlayerTransition('', []);

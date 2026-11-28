@@ -73,6 +73,81 @@ test('stationary header and pointer-focused controls do not pin the idle bars', 
     await expect(container).not.toHaveClass(/player-controls-visible/, { timeout: 3800 });
 });
 
+async function openFullscreenVideo(page) {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.clock.install();
+    await addVideo(page, 'interaction-one', 'fit-16-9');
+    await openVideo(page);
+    const container = page.locator('#playerContainer');
+    await container.focus();
+    await page.keyboard.press('f');
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+    await container.focus();
+    return container;
+}
+
+for (const paused of [false, true]) {
+    test(`fullscreen button and timeline stay usable on hover while ${paused ? 'paused' : 'playing'}`, async ({ page }) => {
+        const container = await openFullscreenVideo(page);
+        const video = page.locator('#playerVideo');
+        if (paused) {
+            await page.locator('#playerPlayPause').click();
+            await expect.poll(() => video.evaluate(node => node.paused)).toBe(true);
+        } else {
+            await expect.poll(() => video.evaluate(node => playerMediaProgressing.has(node))).toBe(true);
+        }
+
+        const repeat = page.getByRole('button', { name: 'Repeat current video', exact: true });
+        await repeat.hover();
+        await page.clock.fastForward(4000);
+        await expect(container).toHaveClass(/player-controls-visible/);
+        const button = await repeat.boundingBox();
+        await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+        await expect(repeat).toHaveAttribute('aria-pressed', 'true');
+
+        await video.hover();
+        await page.clock.fastForward(2500);
+        await expect(container).toHaveClass(/player-controls-visible/);
+        await page.clock.fastForward(700);
+        await expect(container).not.toHaveClass(/player-controls-visible/);
+
+        await page.mouse.move(410, 300);
+        await expect(container).toHaveClass(/player-controls-visible/);
+        await repeat.click();
+        await expect(repeat).toHaveAttribute('aria-pressed', 'false');
+
+        const timeline = await page.locator('#playerSeek').boundingBox();
+        const seekX = timeline.x + timeline.width * 0.4;
+        const seekY = timeline.y + timeline.height / 2;
+        await page.mouse.move(seekX, seekY);
+        await page.clock.fastForward(4000);
+        await expect(container).toHaveClass(/player-controls-visible/);
+        await page.mouse.click(seekX, seekY);
+        await expect.poll(() => video.evaluate(node => node.currentTime / node.duration)).toBeGreaterThan(0.35);
+        await expect.poll(() => video.evaluate(node => node.seeking)).toBe(false);
+        expect(await video.evaluate(node => node.paused)).toBe(paused);
+    });
+}
+
+test('fullscreen controls hide after playback ends and reveal on pointer movement', async ({ page }) => {
+    const container = await openFullscreenVideo(page);
+    const video = page.locator('#playerVideo');
+    await video.evaluate(node => { node.currentTime = node.duration - 0.1; });
+    await expect.poll(() => video.evaluate(node => node.ended)).toBe(true);
+    await page.locator('#playerRepeat').hover();
+    await video.hover();
+    await page.clock.fastForward(2500);
+    await expect(container).toHaveClass(/player-controls-visible/);
+    await page.clock.fastForward(700);
+    await expect(container).not.toHaveClass(/player-controls-visible/);
+    expect(await page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+
+    await page.mouse.move(410, 300);
+    await expect(container).toHaveClass(/player-controls-visible/);
+    await page.locator('#playerPlayPause').click();
+    await expect.poll(() => video.evaluate(node => node.paused)).toBe(false);
+});
+
 const idleScenarios = ['no-preference', 'reduce'].flatMap(reducedMotion =>
     [false, true].map(fullscreen => ({ reducedMotion, fullscreen })));
 for (const reducedMotion of ['no-preference', 'reduce']) {
@@ -220,12 +295,7 @@ for (const { reducedMotion, fullscreen } of idleScenarios) {
 
 test('fullscreen edge preserves keyboard focus, slider drags and the open speed picker', async ({ page }) => {
     test.setTimeout(20_000);
-    await addVideo(page, 'interaction-one', 'fit-16-9');
-    await openVideo(page);
-    const container = page.locator('#playerContainer');
-    await container.focus();
-    await page.keyboard.press('f');
-    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+    const container = await openFullscreenVideo(page);
     const { bottom } = await container.evaluate(node => ({ bottom: node.getBoundingClientRect().bottom }));
     await page.locator('#playerMute').focus();
     await page.mouse.move(300, bottom - 1);
@@ -235,6 +305,9 @@ test('fullscreen edge preserves keyboard focus, slider drags and the open speed 
     await expect(page.locator('#playerVolume')).toBeFocused();
     await page.keyboard.press('ArrowLeft');
     await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.volume)).toBeLessThan(1);
+    await page.locator('#playerVideo').hover();
+    await page.clock.fastForward(4000);
+    await expect(container).toHaveClass(/player-controls-visible/);
 
     for (const id of ['playerSeek', 'playerVolume']) {
         await page.locator('#playerVideo').hover();
@@ -246,6 +319,9 @@ test('fullscreen edge preserves keyboard focus, slider drags and the open speed 
         const bounds = await slider.boundingBox();
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
         await page.mouse.down();
+        await page.mouse.move(bounds.x + bounds.width / 2, bottom / 2);
+        await page.clock.fastForward(4000);
+        await expect(container).toHaveClass(/player-controls-visible/);
         await page.mouse.move(bounds.x + bounds.width / 2, bottom - 1);
         await expect(container).toHaveClass(/player-controls-visible/);
         if (id === 'playerVolume') await expect(slider).toBeVisible();
@@ -359,6 +435,7 @@ test('repeat restarts the same real video, disabling restores EOF, and reopening
     await addVideo(page, 'interaction-two');
     await openVideo(page);
     const repeat = page.getByRole('button', { name: 'Repeat current video', exact: true });
+    await expect(repeat.locator('svg use')).toHaveAttribute('href', '#i-infinity');
     await expect(repeat).toHaveAttribute('aria-pressed', 'false');
     const offBackground = await repeat.evaluate(button => getComputedStyle(button).backgroundColor);
     await repeat.click();

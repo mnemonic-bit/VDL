@@ -466,9 +466,10 @@ Issue 85 was fixed locally in version `0.69.3`. The Download dialog closes on
 local admission. Current Downloads shows each pending request and its recovery
 controls. The Chromium and Firefox regressions passed.
 
-Issue 86 tracks fullscreen controls that disappear under the pointer during
-playback and stay visible when playback is paused or ended. It also specifies
-an infinity icon for the Repeat current video button.
+Issue 86 was fixed locally in version `0.69.4`. Fullscreen controls stay visible
+while the mouse hovers over a control and hide after three seconds of idle
+time away from the controls while playing, paused, or ended. Repeat current
+video uses an infinity icon. The Chromium and Firefox regressions passed.
 
 Issue 87 tracks the `F` shortcut revealing hidden controls when entering
 fullscreen. Hidden controls must stay hidden. Visible controls must stay

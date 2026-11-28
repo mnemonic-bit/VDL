@@ -2,8 +2,8 @@
 
 **Severity:** Medium
 
-**Status:** Open. User-reported symptoms reviewed against commit `67f3c77`
-(version `0.69.0`).
+**Status:** Fixed locally in version `0.69.4`. The original report reviewed
+the user-reported symptoms against commit `67f3c77` (version `0.69.0`).
 
 ### Actual behavior
 
@@ -26,7 +26,7 @@ is a horizontal figure eight (`∞`) to represent indefinite repeat.
    controls stay visible.
 5. Inspect the **Repeat current video** button while the controls are visible.
 
-### Source findings
+### Baseline source findings
 
 `showPlayerControls` starts a three-second timer. `hidePlayerControls`
 checks for active slider interaction and keyboard focus, and returns early
@@ -60,10 +60,34 @@ already exposes the name **Repeat current video** and an `aria-pressed` state.
   name, pressed state, and current-video repeat behavior are preserved.
   [Bug 0070](bug-0070-player-controls-stay-visible-and-lack-direct-playback-actions.md)
 
+### Implementation
+
+Fullscreen idle hiding checks whether the mouse is over an interactive
+control. Moving from a control back onto the video starts a fresh three-second
+idle interval, including when the video is paused or ended. The fullscreen
+bottom edge still hides the controls immediately during ordinary playback.
+Dragging a slider, focusing a control with the keyboard, or opening the speed
+picker keeps the controls visible. Buffering and recovery retain their existing
+visibility guards.
+
+The Repeat current video button uses a horizontal figure eight. Its accessible
+name, pressed state, and current-video repeat behavior are preserved.
+
 ### Verification
 
-- `passed` — Source review confirmed the idle conditions and icon described
-  above.
-- `not_run` — The reproduction steps were not run in a browser while filing
-  this report. Use `tests/browser/player-interactions.spec.cjs` for the
-  fullscreen hover, idle, and repeat regression checks.
+- `failed` on the baseline — Chromium hid the controls during stationary
+  mouse hover and kept them visible after the idle deadline when paused or
+  ended. The repeat button referenced the old icon.
+- `passed` — Five targeted Chromium regressions covered hover and first-click
+  use while playing and paused, idle hiding after playback ends, fullscreen
+  drag and keyboard focus, and the repeat button's icon and behavior.
+  [Player interaction regressions](../tests/browser/player-interactions.spec.cjs)
+- `passed` — The focused Chromium selection for `playback`, `shuffle-clips`,
+  and `crossfade` ran 208 browser cases.
+- `passed` — Firefox ran the player interaction spec in groups with 24 cases
+  passed and one Chromium-only case skipped.
+- `passed` — The repeat icon was visually reviewed at toolbar size in
+  Chromium in both themes. The off and on states use distinct colors.
+- `passed` — `python3 tests/run-area.py --check` validated the area map.
+- `passed` — `./tests/run-all.sh --unit` ran 991 cases with nine skips and
+  93.2% `vdl.py` line coverage on Python 3.12.
