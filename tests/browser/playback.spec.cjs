@@ -367,6 +367,7 @@ test('split button remembers explicit Shuffle and Play All starts across reloads
 
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('one');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await page.locator('#endlessPlaybackButton').click();
     await expect.poll(() => requests.length).toBe(4);
@@ -378,6 +379,7 @@ test('remembered mode controls main-button availability without switching modes'
     await refresh(page);
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('zzzzmissing');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(0);
 
     const main = page.locator('#endlessPlaybackButton');
@@ -396,11 +398,13 @@ test('remembered mode controls main-button availability without switching modes'
     await expect(main).toBeEnabled();
     await page.keyboard.press('Escape');
     await page.locator('#historySearchInput').fill('video');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await choosePlaybackMode(page, 'Play All');
     await expectMainPlaybackMode(page, 'Play All', 'play');
     await page.keyboard.press('Escape');
     await page.locator('#historySearchInput').fill('zzzzmissing');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(main).toBeDisabled();
     await expect(toggle).toBeEnabled();
 });
@@ -496,6 +500,7 @@ test('Shuffle ignores History search and hands off randomly in the same player',
     await refresh(page);
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('no title matches this');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(0);
 
     let createBody = null;
@@ -661,6 +666,7 @@ test('Shuffle Clips stays available outside the visible filter and survives bloc
     });
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('no matching videos');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(0);
     await expect(page.locator('#endlessPlaybackButton')).toBeDisabled();
     await page.getByRole('button', { name: 'Choose playback mode' }).click();

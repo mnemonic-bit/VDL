@@ -143,7 +143,8 @@ test('stopping during registration retains the row until acknowledgement and can
     try {
         await dropVideos(page, ['stop.mp4', 'sibling.mp4']);
         await openCurrent(page);
-        const row = page.locator('#activeList .history-item', { hasText: 'stop.mp4' });
+        await expect.poll(() => stoppedId).toBeTruthy();
+        const row = page.locator(`#activeList [data-row-id="${stoppedId}"]`);
         await row.getByRole('button', { name: 'Stop', exact: true }).click();
         await expect(row).toContainText('Stopping upload');
         await expect(row).not.toContainText('Upload stopped');
@@ -153,7 +154,7 @@ test('stopping during registration retains the row until acknowledgement and can
             response.url().endsWith(`/api/upload/${stoppedId}/cancel`));
         release();
         expect((await cancelled).status()).toBe(200);
-        await expect(row).toContainText('Upload stopped');
+        await expect(row.locator('.download-worker-status')).toHaveText('Cancelled');
         await row.locator('.kebab-btn').click();
         await row.getByRole('button', { name: 'Delete', exact: true }).click();
         await expect(row).toHaveCount(0);

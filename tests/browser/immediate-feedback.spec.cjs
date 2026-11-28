@@ -274,6 +274,7 @@ test('a tag edit pins its filtered card until the editor closes', async ({ page 
     await refresh(page);
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('OnlyTag');
+    await page.locator('#historySearchInput').press('Enter');
     const row = page.locator('[data-row-id="pin-target"]');
     const orderBefore = await page.locator('#historyList [data-row-id]').evaluateAll(rows => rows.map(row => row.dataset.rowId));
     await row.locator('.kebab-btn').click();

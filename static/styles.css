@@ -242,7 +242,7 @@ body.settings-open { max-width: 1180px; }
     visibility: visible;
 }
 .header-search-clear {
-    display: inline-flex;
+    display: none;
     align-items: center;
     justify-content: center;
     flex: none;
@@ -254,9 +254,8 @@ body.settings-open { max-width: 1180px; }
     border: 0;
     border-radius: 50%;
 }
-.header-search-clear[hidden] { display: none; }
-.header-search.expanded .header-search-clear[hidden] {
-    display: inline-flex;
+.header-search.expanded .header-search-clear { display: inline-flex; }
+.header-search-input:placeholder-shown + .header-search-clear {
     visibility: hidden;
     pointer-events: none;
 }

@@ -433,6 +433,9 @@ test('newer independent progress follows accepted membership order and cannot re
     h.state.acceptPlaylist(reordered);
     assert.deepEqual(plain(h.state.selectPlaylist(h.key).progress), original.progress);
     assert.equal(h.state.selectPlaylist(h.key).resume_position, 0);
+    assert.equal(h.state.acceptPlaylist(original), true);
+    assert.deepEqual(plain(h.state.selectPlaylist(h.key).progress), original.progress);
+    assert.equal(h.state.selectPlaylist(h.key).resume_position, 0);
     const removed = h.snapshot(3, 'Removed', ['one']);
     h.state.acceptPlaylist(removed);
     assert.equal(h.state.selectPlaylist(h.key).progress, null);

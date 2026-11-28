@@ -2,8 +2,14 @@
     'use strict';
     const VDL = root.VDL = root.VDL || {};
     const copy = value => JSON.parse(JSON.stringify(value));
+    function copyDownload(download) {
+        if (typeof download.formats !== 'string') return copy(download);
+        // The stored format list is already serialized and strings are immutable.
+        const { formats, ...fields } = download;
+        return { ...copy(fields), formats };
+    }
     function freeze(value) {
-        if (value && typeof value === 'object') {
+        if (value && typeof value === 'object' && !Object.isFrozen(value)) {
             Object.values(value).forEach(freeze);
             Object.freeze(value);
         }
@@ -109,7 +115,7 @@
                 if (snapshot.bulk_scope !== old.bulk_scope && context.bulkPreview !== true) return false;
                 if (snapshot.bulk_scope === old.bulk_scope && BigInt(snapshot.bulk_revision) < BigInt(old.bulk_revision)) return false;
             }
-            const next = { ...(old || {}), ...copy(snapshot), id };
+            const next = { ...(old || {}), ...copyDownload(snapshot), id };
             if (old && revision(old.user_revision)) {
                 if (!revision(snapshot.user_revision) || BigInt(snapshot.user_revision) < BigInt(old.user_revision)) {
                     next.user_revision = old.user_revision; next.user = old.user;
@@ -234,7 +240,7 @@
                     if (next.playlist.progress && !visible.has(next.playlist.progress.download_id)) next.playlist.progress = null;
                 }
             }
-            if (next.playlist) {
+            if (next.playlist && next.playlist !== old?.playlist) {
                 const knownProgress = old?.playlist?.progress;
                 const receivedProgress = next.playlist.progress;
                 const knownSequence = knownProgress?.write_sequence;
@@ -250,7 +256,7 @@
                 if (position === -1) next.playlist.progress = null;
                 next.playlist.resume_position = Math.max(0, position);
             }
-            downloads.set(id, next);
+            downloads.set(id, freeze(next));
             notify(id);
             return true;
         }
@@ -322,7 +328,7 @@
                 rows.sort((a, b) => a.name.localeCompare(b.name));
             }
             const effective = rows.filter(tag => tag.effective).map(tag => ({ key: tag.key, name: tag.name }));
-            return freeze(copy({ ...download, connection_intents: connectionIntents, pairing_intents: pairingIntents, bulk_intents: bulkIntents, removal_intents: removalIntents, upload_intents: uploadIntents, submission_intents: submissionIntents, command_intents: commandIntents, playlist_intents: playlistIntents, pending_rename_filename: pendingRenameFilename, rename_intents: renameIntents, preference_intents: preferenceIntents, favorite, favorite_intents: favoriteIntents, visibility_intents: visibilityIntents, tags: effective.map(tag => tag.name), tag_items: effective, tag_chips: rows }));
+            return freeze({ ...download, connection_intents: connectionIntents, pairing_intents: pairingIntents, bulk_intents: bulkIntents, removal_intents: removalIntents, upload_intents: uploadIntents, submission_intents: submissionIntents, command_intents: commandIntents, playlist_intents: playlistIntents, pending_rename_filename: pendingRenameFilename, rename_intents: renameIntents, preference_intents: preferenceIntents, favorite, favorite_intents: favoriteIntents, visibility_intents: visibilityIntents, tags: effective.map(tag => tag.name), tag_items: effective, tag_chips: rows });
         }
         function fence(id, terminal = false) {
             id = String(id);
@@ -403,7 +409,7 @@
                     legacySecurity.set(id, ++generation);
                     return acceptDownload({ ...current, visibility: snapshot.visibility }, { epoch, generation });
                 },
-                confirmed(id) { const value = downloads.get(String(id)); return value ? freeze(copy(value)) : null; },
+                confirmed(id) { return downloads.get(String(id)) || null; },
                 forgetUserCreation() {
                     downloads.delete('user:new'); fences.delete('user:new'); notify('user:new');
                 },

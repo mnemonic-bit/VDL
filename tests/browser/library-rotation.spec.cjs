@@ -70,6 +70,15 @@ async function cardIds(page) {
     return page.locator('#historyList [data-row-id]').evaluateAll(cards => cards.map(card => card.dataset.rowId));
 }
 
+async function submitRotationSearch(page, query) {
+    await page.evaluate(value => {
+        historySearchInput.value = value;
+        historySearchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        historySearchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }, query);
+    await expect.poll(() => page.evaluate(() => libraryAppliedFilter)).toBe(query);
+}
+
 test('rotation Settings save hours, retain disabled duration, and appear in search', async ({ page }) => {
     await seed(page, { id: 'rotation-settings', status: 'finished' });
     await openSettings(page);
@@ -111,16 +120,10 @@ test('rotation retains server order across favorites, search, reload, and waitin
     // A programmatic search must start after the active favorite interaction.
     await first.locator('.history-preview-wrap [data-favorite-action]').evaluate(button => button.blur());
     await page.mouse.move(0, 0);
-    await page.evaluate(() => {
-        historySearchInput.value = 'Matching';
-        historySearchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await submitRotationSearch(page, 'Matching');
     const matches = snapshot.items.filter(item => item.title === 'Matching video').map(item => item.id);
     await expect.poll(() => cardIds(page)).toEqual(matches);
-    await page.evaluate(() => {
-        historySearchInput.value = '';
-        historySearchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await submitRotationSearch(page, '');
     await seed(page, { id: 'rotation-new-arrival', status: 'finished' });
     await refresh(page);
     await expect.poll(() => cardIds(page)).toEqual(expected);
@@ -164,10 +167,7 @@ test('renewal resets video pagination once, keeps search, and preserves nodes du
     await page.request.post('/__test__/preferences', { data: { history_page_size: '5' } });
     await page.evaluate(() => loadPreferences());
     await enableRotation(page);
-    await page.evaluate(() => {
-        historySearchInput.value = 'Matching';
-        historySearchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await submitRotationSearch(page, 'Matching');
     await page.locator('#pagerNext').click();
     await expect(page.locator('#pagerInfo')).toContainText('Page 2 of 3');
     await page.evaluate(() => { window.__rotationCard = document.querySelector('#historyList [data-row-id]'); });
@@ -421,10 +421,7 @@ test('an empty rotation still explains waiting videos alongside a personal playl
     await expect(page.locator('#playlistShelf')).toBeVisible();
     await expect(page.locator('#historyEmptyTitle')).toBeVisible();
     await expect(page.locator('#historyEmptyTitle')).toHaveText('No videos in the current rotation.');
-    await page.evaluate(() => {
-        historySearchInput.value = 'Waiting';
-        historySearchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await submitRotationSearch(page, 'Waiting');
     await expect(page.locator('.playlist-card', { hasText: 'Waiting playlist' })).toBeVisible();
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(0);
 });

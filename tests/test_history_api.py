@@ -6,6 +6,29 @@ from tests.support.app_case import AppCase
 
 
 class HistoryApiTest(AppCase):
+    def test_library_search_reports_matching_ids_without_replacing_catalog_membership(self):
+        match = self.insert("search-match")
+        other = self.insert("search-other")
+        self.finished_file(match, name="search-match.mp4")
+        self.finished_file(other, name="search-other.mp4")
+        vdl.db_update_download(match, title="Straße film")
+        vdl.db_update_download(other, title="Another film")
+
+        response = self.client.get("/api/library", query_string={
+            "include_order": "true", "filter": "STRASSE",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        snapshot = response.get_json()
+        self.assertEqual({item["id"] for item in snapshot["items"]}, {match, other})
+        self.assertEqual(snapshot["matching_ids"], [match])
+
+        invalid = self.client.get("/api/library", query_string={
+            "include_order": "true", "filter": "duration:>",
+        })
+        self.assertEqual(invalid.status_code, 200)
+        self.assertEqual(invalid.get_json()["matching_ids"], [])
+
     def test_favorites_are_persisted_without_changing_date_order(self):
         older_id = self.insert("older001")
         newer_id = self.insert("newer001")

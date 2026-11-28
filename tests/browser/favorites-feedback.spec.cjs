@@ -297,6 +297,7 @@ test('an unstarred filtered card stays in place until focus leaves the interacti
     await refresh(page);
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('star:yes');
+    await page.locator('#historySearchInput').press('Enter');
     const row = card(page, 'favorite-filter-target');
     const order = await ids(page);
     const gate = gateFavorite(page, 'favorite-filter-target');

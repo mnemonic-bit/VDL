@@ -12,6 +12,7 @@ async function openHistory(page) {
 async function filterHistory(page, value) {
     if (!(await page.locator('#attemptSearchInput').isVisible())) await page.locator('#attemptSearchToggle').click();
     await page.locator('#attemptSearchInput').fill(value);
+    await page.locator('#attemptSearchInput').press('Enter');
 }
 
 test('Videos are the untabbed default; History owns Duplicates and restores Library search', async ({ page }) => {
@@ -22,6 +23,7 @@ test('Videos are the untabbed default; History owns Duplicates and restores Libr
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('Blue');
+    await page.locator('#historySearchInput').press('Enter');
     await openHistory(page);
     await expect(page.locator('#tab-history')).toBeHidden();
     await expect(page.locator('.attempt-row')).toHaveCount(2);

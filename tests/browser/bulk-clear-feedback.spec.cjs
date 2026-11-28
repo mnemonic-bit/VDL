@@ -725,6 +725,7 @@ test('history resolve rechecks a filter changed after its authorized expired-sta
     await seed(page, { id: 'bulk-expired-new-history-view', title: 'Newly failed attempt', status: 'error', progress: 'Fixture error' });
     await page.locator('#attemptSearchToggle').click();
     await page.locator('#attemptSearchInput').fill('status:error');
+    await page.locator('#attemptSearchInput').press('Enter');
     await expect(page.locator('.attempt-row')).toHaveCount(1);
     await expect(page.locator('.attempt-row')).toContainText('Newly failed attempt');
     await action(page, 'history', 'resolve').click();

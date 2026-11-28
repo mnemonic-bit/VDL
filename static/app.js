@@ -42,22 +42,30 @@ let libraryLoaded = false;
 let currentLoaded = false;
 let requestedFavoriteSort = false;
 
-function coordinateRefresh(key, load) {
+function coordinateRefresh(key, load, { cancellable = false } = {}) {
     let state = collectionRefreshes.get(key);
     if (!state) {
-        state = { dirty: false, promise: null };
+        state = { dirty: false, promise: null, controller: cancellable ? new AbortController() : null };
         collectionRefreshes.set(key, state);
     }
     state.dirty = true;
     if (state.promise) return state.promise;
+    const signal = state.controller?.signal;
     state.promise = (async () => {
         do {
             state.dirty = false;
-            await load();
-            if (state.dirty) await new Promise(resolve => setTimeout(resolve, 150));
-        } while (state.dirty);
+            await load(signal);
+            if (state.dirty && !signal?.aborted) {
+                await new Promise(resolve => setTimeout(resolve, 150));
+            }
+        } while (state.dirty && !signal?.aborted);
     })().finally(() => { state.promise = null; });
     return state.promise;
+}
+
+function supersedeCollectionRefresh(key) {
+    collectionRefreshes.get(key)?.controller?.abort();
+    collectionRefreshes.delete(key);
 }
 
 function updateCollectionError(key, message = '') {
@@ -76,10 +84,10 @@ function updateCollectionError(key, message = '') {
     updateHistoryEmptyState();
 }
 
-async function readCollection(url, { ordered = false } = {}) {
+async function readCollection(url, { ordered = false, signal } = {}) {
     for (let retry = 0; ; retry++) {
         try {
-            const response = await apiFetch(url);
+            const response = await apiFetch(url, { signal });
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
                 throw Object.assign(new Error(data.error || response.statusText || `Request failed (${response.status})`), {
@@ -931,12 +939,13 @@ function adoptServerUploads(entries) {
     }
 }
 
-function uploadCollectionData() {
-    const byId = new Map(collectionSnapshots.current.concat(collectionSnapshots.library).map(info => [String(info.id), info]));
+function uploadCollectionData(entries = collectionSnapshots.current.concat(collectionSnapshots.library), { currentOnly = false } = {}) {
+    const byId = new Map(entries.map(info => [String(info.id), info]));
     const announcements = [];
     for (const [id, upload] of droppedUploads) {
         if (!uploadIsCurrent(upload)) continue;
         const server = byId.get(id);
+        if (currentOnly && !server && !CURRENT_TAB_STATUSES.has(upload.info.status)) continue;
         if (upload.protocol && server?.upload && VDL.validUploadState(server.upload)) acceptUploadReply(upload, { id, upload: server.upload, ...(server.status === 'finished' ? { download: server } : {}) }, { settle: false });
         if (!upload.protocol && server && ['finished', 'cancelled', 'error'].includes(server.status)) {
             upload.phase = ({ finished: 'published', cancelled: 'cancelled', error: 'failed' })[server.status];
@@ -1737,6 +1746,10 @@ function resetOptions(state = 'empty') {
 
 let availableTags = [];
 let searchTerms = [];
+let librarySubmittedFilter = '';
+let libraryAppliedFilter = '';
+let librarySearchMatches = null;
+const SEARCH_IDLE_MS = 2500;
 const editingTagIds = new Set();
 const tagDrafts = new Map();
 const pendingTagCommits = new Map();
@@ -1901,8 +1914,8 @@ const tagMutations = VDL.createMutations({
     },
     currentBulkView: scope => {
         const record = bulkClears.get(scope);
-        if (record) record.currentReadView = { epoch: tagSessionEpoch, attempts: attemptRequest, library: libraryRequestEpoch, attemptSnapshot: attemptSnapshotVersion, librarySnapshot: librarySnapshotVersion, page: attemptPage, filter: document.getElementById('attemptSearchInput').value };
-        return { page: attemptPage, filter: document.getElementById('attemptSearchInput').value };
+        if (record) record.currentReadView = { epoch: tagSessionEpoch, attempts: attemptRequest, library: libraryRequestEpoch, attemptSnapshot: attemptSnapshotVersion, librarySnapshot: librarySnapshotVersion, page: attemptPage, filter: attemptSubmittedFilter };
+        return { page: attemptPage, filter: attemptSubmittedFilter };
     },
     onBulkCurrentState: ({ scope, intentId, snapshot }) => {
         const record = bulkClears.get(scope);
@@ -1925,6 +1938,13 @@ const tagMutations = VDL.createMutations({
 
 function resetTagSession() {
     tagSessionEpoch += 1;
+    librarySearchSubmission.reset();
+    historySearchSubmission.reset();
+    supersedeCollectionRefresh('library');
+    supersedeCollectionRefresh('attempts');
+    librarySubmittedFilter = libraryAppliedFilter = attemptSubmittedFilter = '';
+    librarySearchMatches = null;
+    searchTerms = [];
     extensionPairing.reset();
     extensionConnections.reset();
     resetManagedUserSession();
@@ -2121,7 +2141,7 @@ tagState.subscribe(ids => {
     ids = ids.filter(id => !id.startsWith('bulk:'));
     if (!ids.length) return;
     for (const id of ids) {
-        if (tagState.selectDownload(id) !== null) continue;
+        if (tagState.isAvailable(id)) continue;
         unavailableTagIds.add(String(id));
         const upload = droppedUploads.get(String(id));
         if (upload) { upload.timers.forEach(clearTimeout); droppedUploads.delete(String(id)); activeUploadRequests.get(String(id))?.abort(); activeUploadRequests.delete(String(id)); renderUploadRecovery(); }
@@ -2150,9 +2170,13 @@ tagState.subscribe(ids => {
     if (acceptingTagSnapshots) {
         for (const id of ids) {
             const notice = commandNotices.get(id);
-            if (notice && (tagState.selectDownload(id)?.current_attempt_id !== notice.attemptId || tagState.selectDownload(id)?.status !== notice.workerStatus)) commandNotices.delete(id);
+            if (!notice) continue;
+            const confirmed = tagState.writer.confirmed(id);
+            if (confirmed?.current_attempt_id !== notice.attemptId || confirmed?.status !== notice.workerStatus) commandNotices.delete(id);
         }
     }
+    // The collection renderer updates controls after publishing the snapshot.
+    if (acceptingTagSnapshots === 'library' || acceptingTagSnapshots === 'current-progress') return;
     refreshDownloadCommandPresentations();
     refreshVisibilityPresentations();
     if (acceptingTagSnapshots || tagRenderScheduled) return;
@@ -2392,23 +2416,82 @@ function updateDurationSearchFeedback() {
     document.getElementById('historySearch').classList.toggle('invalid', invalid);
 }
 
-function applyHistorySearch() {
+function createSearchSubmission(input, submit) {
+    let draft = input.value;
+    let timer;
+    function schedule(delay = SEARCH_IDLE_MS) {
+        draft = input.value;
+        clearTimeout(timer);
+        timer = setTimeout(() => submit(draft), delay);
+    }
+    input.addEventListener('input', event => {
+        if (event.isComposing) {
+            draft = input.value;
+            clearTimeout(timer);
+        } else {
+            schedule();
+        }
+    });
+    input.addEventListener('compositionend', () => schedule());
+    return {
+        schedule,
+        reset() {
+            clearTimeout(timer);
+            input.value = draft = '';
+        },
+    };
+}
+
+function submitLibrarySearch(filter, { sortFavorites = true } = {}) {
+    if (filter === librarySubmittedFilter && collectionRefreshes.get('library')?.promise) {
+        return collectionRefreshes.get('library').promise;
+    }
     closeAllMenus();
-    const input = document.getElementById('historySearchInput');
-    document.getElementById('historySearchClear').hidden = !input.value;
-    searchTerms = parseSearchTerms(input.value);
-    updateDurationSearchFeedback();
-    historyPage = 0;
-    historyEndlessVisibleCount = HISTORY_ENDLESS_BATCH_SIZE;
-    // Apply the query to retained data immediately while a live refresh runs.
-    renderDownloadCollections({ sortFavorites: true });
-    fetchHistory({ sortFavorites: true });
+    librarySubmittedFilter = filter;
+    invalidateLibraryOrder();
+    supersedeCollectionRefresh('library');
+    requestedFavoriteSort ||= sortFavorites;
+    return fetchDownloadCollection('library');
+}
+
+function applyLibrarySearchSnapshot(filter, snapshot, items) {
+    if (filter !== libraryAppliedFilter) {
+        libraryAppliedFilter = filter;
+        searchTerms = parseSearchTerms(filter);
+        historyPage = 0;
+        historyEndlessVisibleCount = HISTORY_ENDLESS_BATCH_SIZE;
+    }
+    if (Array.isArray(snapshot.matching_ids)) {
+        librarySearchMatches = {
+            ids: new Set(snapshot.matching_ids.map(String)),
+            items: new Map(items.map(info => [String(info.id), info])),
+        };
+    } else {
+        librarySearchMatches = null;
+    }
+}
+
+function matchesLibrarySearch(info) {
+    if (!librarySearchMatches) return matchesSearchFilter(info);
+    const id = String(info.id);
+    const item = librarySearchMatches.items.get(id);
+    const tags = info.tags || [];
+    const snapshotTags = item?.tags || [];
+    // Recheck entries whose searchable values include newer local edits.
+    if (!item || item.favorite !== info.favorite
+            || confirmedDisplayFilename(item) !== confirmedDisplayFilename(info)
+            || snapshotTags.length !== tags.length
+            || tags.some((tag, index) => tag !== snapshotTags[index])) {
+        return matchesSearchFilter(info);
+    }
+    return librarySearchMatches.ids.has(id);
 }
 
 const historySearch = document.getElementById('historySearch');
 const historySearchToggle = document.getElementById('historySearchToggle');
 const historySearchInput = document.getElementById('historySearchInput');
 const historySearchClear = document.getElementById('historySearchClear');
+const librarySearchSubmission = createSearchSubmission(historySearchInput, submitLibrarySearch);
 
 function closeAccountMenu(restoreFocus = false) {
     const menu = document.getElementById('accountMenu');
@@ -2577,17 +2660,22 @@ historySearchToggle.addEventListener('click', () => {
     historySearchInput.focus();
 });
 historySearchInput.addEventListener('focus', () => setHistorySearchExpanded(true));
-historySearchInput.addEventListener('input', applyHistorySearch);
 historySearchClear.addEventListener('click', () => {
     historySearchInput.value = '';
-    applyHistorySearch();
+    librarySearchSubmission.schedule(0);
     historySearchInput.focus();
 });
 historySearchInput.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+        event.preventDefault();
+        librarySearchSubmission.schedule(0);
+        return;
+    }
     if (event.key !== 'Escape') return;
     event.preventDefault();
     historySearchInput.value = '';
-    applyHistorySearch();
+    librarySearchSubmission.schedule(0);
     setHistorySearchExpanded(false);
     historySearchToggle.focus();
 });
@@ -2742,8 +2830,8 @@ function tagRemove(id, tag) {
     renderDownloadCollections();
 }
 
-function bindTagEditors() {
-    document.querySelectorAll('.tag-display-row').forEach(row => {
+function bindTagEditors(root = document) {
+    root.querySelectorAll('.tag-display-row').forEach(row => {
         if (row.dataset.tagDisplayBound) return;
         row.dataset.tagDisplayBound = '1';
         row.addEventListener('click', event => {
@@ -2758,7 +2846,7 @@ function bindTagEditors() {
             }
         });
     });
-    document.querySelectorAll('.tag-editor-shell, .tag-display-wrap').forEach(shell => {
+    root.querySelectorAll('.tag-editor-shell, .tag-display-wrap').forEach(shell => {
         if (shell.dataset.tagEditorBound) return;
         shell.dataset.tagEditorBound = '1';
         const id = shell.dataset.tagId;
@@ -3217,19 +3305,20 @@ function downloadCommandStatusHtml(id, attemptId = null) {
 function downloadCommandStatusSlot(id, attemptId = null) {
     return `<div class="download-command-status" data-download-command-status="${escapeAttr(id)}"${attemptId === null ? '' : ` data-command-attempt="${escapeAttr(attemptId)}"`} role="status" aria-live="off" aria-atomic="true">${downloadCommandStatusHtml(id, attemptId)}</div>`;
 }
-function refreshDownloadCommandPresentations() {
-    const entries = tagMutations.pending().filter(entry => entry.kind.startsWith('download.') && entry.kind !== 'download.submit').concat([...compatibilityCommands.values()]);
-    for (const entry of entries) if (entry.status === 'sending' && entry.delayed) announceDownloadCommand(entry, downloadCommandText(entry));
-    for (const node of document.querySelectorAll('[data-download-command-status]')) {
+function refreshDownloadCommandPresentations(root = document) {
+    for (const node of root.querySelectorAll('[data-download-command-status]')) {
         const html = downloadCommandStatusHtml(node.dataset.downloadCommandStatus, node.dataset.commandAttempt || null);
         if (node.innerHTML !== html) node.innerHTML = html;
     }
-    for (const button of document.querySelectorAll('[data-download-command]')) {
+    for (const button of root.querySelectorAll('[data-download-command]')) {
         const pending = downloadCommandIntents(button.dataset.downloadId);
         const canQueueStop = button.dataset.downloadCommand === 'stop' && pending.every(entry => entry.kind === 'download.pause' && ['queued', 'sending', 'unconfirmed'].includes(entry.status));
         button.disabled = pending.length > 0 && !canQueueStop;
         button.setAttribute('aria-busy', String(pending.some(entry => entry.kind === `download.${button.dataset.downloadCommand}` && ['queued', 'sending'].includes(entry.status))));
     }
+    if (root !== document) return;
+    const entries = tagMutations.pending().filter(entry => entry.kind.startsWith('download.') && entry.kind !== 'download.submit').concat([...compatibilityCommands.values()]);
+    for (const entry of entries) if (entry.status === 'sending' && entry.delayed) announceDownloadCommand(entry, downloadCommandText(entry));
     for (const button of document.querySelectorAll('[data-attempt-action="resume"], [data-attempt-action="retry"]')) {
         const info = attemptRows.get(button.dataset.attemptId)?.info;
         if (info) { button.disabled = false; button.setAttribute('aria-disabled', String(downloadCommandIntents(info.download_id).length > 0)); }
@@ -3364,25 +3453,12 @@ function removalStatusHtml(id) {
 function removalStatusSlot(id) {
     return `<div class="download-command-status entry-removal-status" data-removal-status="${escapeAttr(id)}" aria-live="off">${removalStatusHtml(id)}</div>`;
 }
-function refreshRemovalPresentations() {
-    const entries = tagMutations.pending()
-        .filter(entry => entry.kind === 'entry.remove' && entry.status !== 'confirmed')
-        .concat([...compatibilityRemovals.values()]);
-    const visibleEntries = entries.filter(entry => !hidesLibraryRemoval(entry));
-    for (const [id] of removalPositions) if (!removalIntent(id)) removalPositions.delete(id);
-    for (const node of document.querySelectorAll('[data-removal-status]')) {
+function refreshRemovalPresentations(root = document) {
+    for (const node of root.querySelectorAll('[data-removal-status]')) {
         const html = removalStatusHtml(node.dataset.removalStatus);
         if (node.innerHTML !== html) node.innerHTML = html;
     }
-    for (const entry of visibleEntries) {
-        const message = removalText(entry);
-        if (removalAnnouncements.get(entry.id) !== message) {
-            removalAnnouncements.set(entry.id, message);
-            announceTagStatus(message);
-        }
-    }
-    for (const id of removalAnnouncements.keys()) if (!visibleEntries.some(entry => entry.id === id)) removalAnnouncements.delete(id);
-    for (const row of document.querySelectorAll('[data-row-id]')) {
+    for (const row of root.querySelectorAll('[data-row-id]')) {
         const blocked = removalBlocksWrites(row.dataset.rowId);
         row.classList.toggle('entry-removal-pending', blocked);
         row.setAttribute('aria-busy', String(blocked));
@@ -3396,6 +3472,20 @@ function refreshRemovalPresentations() {
             }
         }
     }
+    if (root !== document) return;
+    const entries = tagMutations.pending()
+        .filter(entry => entry.kind === 'entry.remove' && entry.status !== 'confirmed')
+        .concat([...compatibilityRemovals.values()]);
+    const visibleEntries = entries.filter(entry => !hidesLibraryRemoval(entry));
+    for (const [id] of removalPositions) if (!removalIntent(id)) removalPositions.delete(id);
+    for (const entry of visibleEntries) {
+        const message = removalText(entry);
+        if (removalAnnouncements.get(entry.id) !== message) {
+            removalAnnouncements.set(entry.id, message);
+            announceTagStatus(message);
+        }
+    }
+    for (const id of removalAnnouncements.keys()) if (!visibleEntries.some(entry => entry.id === id)) removalAnnouncements.delete(id);
     for (const button of document.querySelectorAll('[data-attempt-action="resume"], [data-attempt-action="retry"]')) {
         const info = attemptRows.get(button.dataset.attemptId)?.info;
         if (info) button.setAttribute('aria-disabled', String(removalBlocksWrites(info.download_id) || downloadCommandIntents(info.download_id).length > 0));
@@ -3977,6 +4067,7 @@ document.addEventListener('click', event => {
                 collectionSnapshots.library = JSON.parse(JSON.stringify(current.items));
                 allLibraryEntries = JSON.parse(JSON.stringify(current.catalog || current.items));
                 libraryOrder = JSON.parse(JSON.stringify(current.order));
+                librarySearchMatches = null;
                 libraryLoaded = true;
                 renderLibraryRotationStatus();
             }
@@ -3991,6 +4082,7 @@ let openMenuId = null;
 let openInfoId = null;
 let historyFetchDeferred = false;
 let historyFavoriteSortDeferred = false;
+let currentProgressDeferred = false;
 const heldRowActionPointers = new Set();
 
 function historyRefreshBlocked() {
@@ -3998,12 +4090,16 @@ function historyRefreshBlocked() {
 }
 
 function resumeDeferredHistoryFetch() {
-    if (historyRefreshBlocked() || !historyFetchDeferred) return;
+    if (historyRefreshBlocked()) return;
+    // Let the click following pointerup finish before reconciling its row.
+    if (currentProgressDeferred) {
+        currentProgressDeferred = false;
+        setTimeout(renderCurrentProgress, 0);
+    }
+    if (!historyFetchDeferred) return;
     historyFetchDeferred = false;
     const sortFavorites = historyFavoriteSortDeferred;
     historyFavoriteSortDeferred = false;
-    // Schedule the refresh so the click following pointerup can finish before
-    // reconciliation moves or replaces the pressed control.
     scheduleFetch({ sortFavorites });
 }
 
@@ -5821,6 +5917,7 @@ let attemptHistoryOpen = false;
 let attemptPage = 1;
 let attemptRequest = 0;
 let attemptSnapshotVersion = 0;
+let attemptSubmittedFilter = '';
 let libraryScrollPosition = 0;
 let attemptScrollPosition = 0;
 const attemptRows = new Map();
@@ -5899,27 +5996,29 @@ function attemptRowHtml(info) {
 
 let attemptIntent = '';
 function fetchAttemptHistory() {
-    const intent = JSON.stringify([attemptPage, document.getElementById('attemptSearchInput').value, libraryView]);
+    const intent = JSON.stringify([attemptPage, attemptSubmittedFilter, libraryView]);
     if (intent !== attemptIntent) {
         ++attemptRequest;
         attemptIntent = intent;
     }
-    return coordinateRefresh('attempts', loadAttemptHistory);
+    return coordinateRefresh('attempts', loadAttemptHistory, { cancellable: true });
 }
 
-async function loadAttemptHistory() {
-    if (!attemptHistoryOpen || libraryView === 'duplicates') return;
+async function loadAttemptHistory(signal) {
+    if (!attemptHistoryOpen || libraryView !== 'history') return;
     const generation = attemptRequest;
     const epoch = tagSessionEpoch;
-    const filter = document.getElementById('attemptSearchInput').value;
+    const filter = attemptSubmittedFilter;
+    const isCurrent = () => !signal.aborted && epoch === tagSessionEpoch
+        && generation === attemptRequest && attemptHistoryOpen && libraryView === 'history';
     try {
-        const response = await apiFetch(`/api/history?${new URLSearchParams({ filter, page: attemptPage, page_size: 20 })}`);
+        const response = await apiFetch(`/api/history?${new URLSearchParams({ filter, page: attemptPage, page_size: 20 })}`, { signal });
         if (!response.ok) throw new Error('Could not load download history.');
         const data = await response.json();
-        if (epoch !== tagSessionEpoch || generation !== attemptRequest || !attemptHistoryOpen) return;
+        if (!isCurrent()) return;
         renderAttemptHistorySnapshot(data, filter);
     } catch (_error) {
-        if (epoch === tagSessionEpoch && generation === attemptRequest) document.getElementById('attemptHistoryStatus').textContent = 'Could not load download history. Try again.';
+        if (isCurrent()) document.getElementById('attemptHistoryStatus').textContent = 'Could not load download history. Try again.';
     }
 }
 
@@ -5991,29 +6090,37 @@ function expandAttemptSearch(expanded) {
     attemptSearch.classList.toggle('expanded', expanded);
     document.getElementById('attemptSearchToggle').setAttribute('aria-expanded', String(expanded));
 }
-function applyAttemptFilter() {
+function submitAttemptFilter(filter) {
+    if (filter === attemptSubmittedFilter && attemptPage === 1 && collectionRefreshes.get('attempts')?.promise) return;
+    attemptSubmittedFilter = filter;
     attemptPage = 1;
-    document.getElementById('attemptSearchClear').hidden = !attemptSearchInput.value;
+    supersedeCollectionRefresh('attempts');
     fetchAttemptHistory();
 }
+const historySearchSubmission = createSearchSubmission(attemptSearchInput, submitAttemptFilter);
 document.getElementById('attemptSearchToggle').addEventListener('click', () => {
     const expanded = !attemptSearch.classList.contains('expanded');
     expandAttemptSearch(expanded);
     if (expanded) attemptSearchInput.focus();
 });
-attemptSearchInput.addEventListener('input', applyAttemptFilter);
 attemptSearchInput.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+        event.preventDefault();
+        historySearchSubmission.schedule(0);
+        return;
+    }
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
     attemptSearchInput.value = '';
-    applyAttemptFilter();
+    historySearchSubmission.schedule(0);
     expandAttemptSearch(false);
     document.getElementById('attemptSearchToggle').focus();
 });
 document.getElementById('attemptSearchClear').addEventListener('click', () => {
     attemptSearchInput.value = '';
-    applyAttemptFilter();
+    historySearchSubmission.schedule(0);
     attemptSearchInput.focus();
 });
 document.getElementById('attemptPagePrev').addEventListener('click', () => { attemptPage--; fetchAttemptHistory(); });
@@ -6270,11 +6377,8 @@ async function loadDuplicates() {
 
 async function showDuplicateHistoryItem(id) {
     closeAttemptHistory();
-    const input = document.getElementById('historySearchInput');
-    input.value = '';
-    document.getElementById('historySearchClear').hidden = true;
-    searchTerms = [];
-    await fetchHistory();
+    librarySearchSubmission.reset();
+    await submitLibrarySearch('', { sortFavorites: false });
     const index = historyOrderIds.indexOf(String(id));
     if (index < 0) return;
     if (endlessHistoryEnabled()) {
@@ -6558,10 +6662,44 @@ function recoverUnconfirmedTags() {
     }
 }
 
+function yieldForLibraryInput() {
+    return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+function mergeDownloadRows(rows, start, context, scope, frameBudget = Infinity) {
+    const deadline = performance.now() + frameBudget;
+    let index = start;
+    acceptingTagSnapshots = scope;
+    try {
+        tagState.writer.transaction(() => {
+            for (; index < rows.length; index++) {
+                const info = rows[index];
+                const id = String(info.id);
+                if (info.can_manage_upload === false && droppedUploads.get(id)?.registered) {
+                    tagMutations.fence(id);
+                } else {
+                    tagState.acceptDownload(info.upload && VDL.validUploadState(info.upload)
+                        ? { ...info, upload_revision: info.upload.revision } : info, context);
+                }
+                if (performance.now() >= deadline) {
+                    index++;
+                    break;
+                }
+            }
+        });
+    } finally {
+        acceptingTagSnapshots = false;
+    }
+    return index;
+}
+
 function fetchDownloadCollection(key) {
-    return coordinateRefresh(key, async () => {
+    return coordinateRefresh(key, async signal => {
         const requestEpoch = libraryRequestEpoch;
         const authEpoch = tagSessionEpoch;
+        const isCurrent = () => !signal?.aborted && authEpoch === tagSessionEpoch
+            && (key !== 'library' || requestEpoch === libraryRequestEpoch);
+        const filter = librarySubmittedFilter;
         const tagContext = tagState.capture();
         const acknowledged = key === 'current' ? [...downloadSubmissions.values()].filter(record => record.accepted) : [];
         tagMutationMetrics.reconciliationReads++;
@@ -6570,26 +6708,55 @@ function fetchDownloadCollection(key) {
         visibilityMutationMetrics.reconciliationReads++;
         mutationMetrics.reconciliationReads++;
         try {
-            const snapshot = await readCollection(key === 'library'
-                ? '/api/library?include_order=true' : '/api/current-downloads', { ordered: key === 'library' });
-            if (authEpoch !== tagSessionEpoch || (key === 'library' && requestEpoch !== libraryRequestEpoch)) return;
-            const previousEntries = collectionSnapshots[key];
+            const params = new URLSearchParams({ include_order: 'true' });
+            if (filter) params.set('filter', filter);
+            const url = key === 'library' ? `/api/library?${params}` : '/api/current-downloads';
+            const snapshot = await readCollection(url, { ordered: key === 'library', signal });
+            if (!isCurrent()) return;
             const data = key === 'library' ? snapshot.items : snapshot;
+            let complete = data;
+            const orderChanged = key === 'library' && (libraryOrder.kind !== snapshot.order.kind
+                || libraryOrder.generation_id !== snapshot.order.generation_id);
+            const rotationDeferred = () => orderChanged && (historyRefreshBlocked()
+                || renameDrafts.size || renameEditPositions.size || editingTagIds.size
+                || favoriteEditPositions.size || removalPositions.size);
             if (key === 'library') {
-                const changed = libraryOrder.kind !== snapshot.order.kind
-                    || libraryOrder.generation_id !== snapshot.order.generation_id;
-                if (changed && (historyRefreshBlocked() || renameDrafts.size || renameEditPositions.size || editingTagIds.size || favoriteEditPositions.size || removalPositions.size)) {
+                if (rotationDeferred()) {
                     historyFetchDeferred = true;
                     return;
                 }
-                const complete = snapshot.order.kind === 'rotation'
-                    ? await readCollection('/api/library-catalog') : data;
-                if (authEpoch !== tagSessionEpoch || requestEpoch !== libraryRequestEpoch) return;
-                if (changed && (historyRefreshBlocked() || renameDrafts.size || renameEditPositions.size || editingTagIds.size || favoriteEditPositions.size || removalPositions.size)) {
-                    historyFetchDeferred = true;
-                    return;
+                complete = snapshot.order.kind === 'rotation'
+                    ? await readCollection('/api/library-catalog', { signal }) : data;
+            }
+            // Parsing, state adoption, and rendering can each use much of a
+            // frame on a large catalog. Give queued input a turn between them.
+            const largeLibrary = key === 'library' && Math.max(complete.length, data.length) > 250;
+            if (largeLibrary) await yieldForLibraryInput();
+            if (!isCurrent()) return;
+            if (rotationDeferred()) {
+                historyFetchDeferred = true;
+                return;
+            }
+            const previousEntries = collectionSnapshots[key];
+            const currentIds = key === 'current' ? new Set(data.map(info => String(info.id))) : null;
+            const removedCurrent = currentIds && previousEntries.some(info => !currentIds.has(String(info.id)));
+            const currentProgress = currentIds && !removedCurrent && previousEntries.length === data.length
+                && data.every(info => CURRENT_TAB_STATUSES.has(info.status) && tagState.isAvailable(info.id)
+                    && !(info.can_manage_upload === false && droppedUploads.get(String(info.id))?.registered));
+            const scope = currentProgress ? 'current-progress' : key;
+            for (const rows of complete === data ? [data] : [data, complete]) {
+                for (let start = 0; start < rows.length;) {
+                    start = mergeDownloadRows(rows, start, tagContext, scope, largeLibrary ? 8 : Infinity);
+                    if (largeLibrary) await yieldForLibraryInput();
+                    if (!isCurrent()) return;
                 }
-                if (changed) {
+            }
+            if (rotationDeferred()) {
+                historyFetchDeferred = true;
+                return;
+            }
+            if (key === 'library') {
+                if (orderChanged) {
                     historyPage = 0;
                     historyEndlessVisibleCount = HISTORY_ENDLESS_BATCH_SIZE;
                     historyOrderIds = [];
@@ -6598,44 +6765,51 @@ function fetchDownloadCollection(key) {
                 libraryOrder = snapshot.order;
                 allLibraryEntries = complete;
                 renderLibraryRotationStatus();
+                applyLibrarySearchSnapshot(filter, snapshot, data);
             }
-            const removedCurrent = key === 'current' && collectionSnapshots.current.some(
-                previous => !data.some(info => info.id === previous.id));
-            acceptingTagSnapshots = true;
-            try {
-                for (const info of data) {
-                    if (info.can_manage_upload === false && droppedUploads.get(String(info.id))?.registered) {
-                        tagMutations.fence(String(info.id));
-                        continue;
-                    }
-                    tagState.acceptDownload(info.upload && VDL.validUploadState(info.upload) ? { ...info, upload_revision: info.upload.revision } : info, tagContext);
-                }
-                if (key === 'library') for (const info of allLibraryEntries) tagState.acceptDownload(info, tagContext);
-            } finally { acceptingTagSnapshots = false; }
             collectionSnapshots[key] = data;
+            adoptServerUploads(data);
             // A Current read started after acknowledgement can retire a saved
             // placeholder even if the worker already finished or failed.
             for (const record of acknowledged) record.currentRefreshed = true;
             if (key === 'library') librarySnapshotVersion++;
-            adoptServerUploads(data);
             checkMissingTagTargets(previousEntries, data);
             if (key === 'library') libraryLoaded = true;
             else currentLoaded = true;
             updateCollectionError(key);
             const sortFavorites = key === 'library' && requestedFavoriteSort;
             if (sortFavorites) requestedFavoriteSort = false;
-            renderDownloadCollections({ sortFavorites });
+            if (currentProgress) renderCurrentProgress();
+            else renderDownloadCollections({ sortFavorites });
             if (removedCurrent) {
                 fetchDownloadCollection('library');
                 fetchPlaylists();
             }
         } catch (error) {
-            if (authEpoch !== tagSessionEpoch || error.name === 'AbortError' || (key === 'library' && requestEpoch !== libraryRequestEpoch)) return;
+            if (!isCurrent() || error.name === 'AbortError') return;
             const name = key === 'library' ? 'Library' : 'Current Downloads';
             updateCollectionError(key, `Could not refresh ${name}. ${error.message || 'Try again shortly.'}`);
             if (key === 'current') document.getElementById('currentEmpty').textContent = collectionErrors.get(key);
         }
-    });
+    }, { cancellable: key === 'library' });
+}
+
+function renderCurrentProgress() {
+    if (historyRefreshBlocked()) {
+        currentProgressDeferred = true;
+        return;
+    }
+    const active = uploadCollectionData(collectionSnapshots.current, { currentOnly: true })
+        .filter(info => !unavailableTagIds.has(String(info.id)) && !tagState.isFenced(String(info.id)))
+        .map(projectTagEntry)
+        .filter(info => CURRENT_TAB_STATUSES.has(info.status));
+    updateProgressIndicators(active);
+    renderCurrentDownloadRows(active);
+    const list = document.getElementById('activeList');
+    bindTagEditors(list);
+    refreshDownloadCommandPresentations(list);
+    refreshRemovalPresentations(list);
+    renderUploadRecovery();
 }
 
 function renderDownloadCollections({ sortFavorites = false } = {}) {
@@ -6687,7 +6861,7 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
     }
     historyOrderIds = historyEntries.map(info => String(info.id));
     refreshAvailableTags(historyEntries);
-    const done = historyEntries.filter(info => matchesSearchFilter(info) || editingTagIds.has(String(info.id)) || renameEditPositions.has(String(info.id)) || favoriteEditPositions.has(String(info.id)) || retainedPositions.has(String(info.id)));
+    const done = historyEntries.filter(info => matchesLibrarySearch(info) || editingTagIds.has(String(info.id)) || renameEditPositions.has(String(info.id)) || favoriteEditPositions.has(String(info.id)) || retainedPositions.has(String(info.id)));
     for (const [id, position] of new Map([...tagEditPositions, ...renameEditPositions, ...favoriteEditPositions, ...retainedPositions])) {
         const index = done.findIndex(info => String(info.id) === id);
         if (index < 0 || position < 0) continue;
@@ -9156,7 +9330,7 @@ function startEndlessPlayback(id = null, label = '', extension = '', mode = 'seq
         : historyPageSize;
     const body = ['shuffle', 'shuffle_clips'].includes(mode) ? { mode } : {
         mode: 'sequential',
-        filter: historySearchInput.value,
+        filter: libraryAppliedFilter,
         ordering: historyOrdering,
         page_size: playbackPageSize,
         page: endlessHistoryEnabled()

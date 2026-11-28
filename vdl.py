@@ -3761,6 +3761,14 @@ def _history_search_key(value):
     return str(value or '').lower()
 
 
+def _library_search_key(value):
+    text = str(value or '')
+    try:
+        return _validated_tag_name(text)[1]
+    except ValueError:
+        return text.lower()
+
+
 def _parse_duration_filter(terms):
     """Keep duration comparisons separate from text and repeated OR groups."""
     conditions = []
@@ -3818,14 +3826,17 @@ def _history_quality_height(value):
 
 def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
     terms = _parse_history_filter(normalized_filter)
-    if not terms:
-        return True
-
     if duration_conditions is None:
         try:
             duration_conditions = _parse_duration_filter(terms)
         except ValueError:
             return False
+    return _matches_history_terms(entry, terms, duration_conditions, _history_search_key)
+
+
+def _matches_history_terms(entry, terms, duration_conditions, search_key):
+    if not terms:
+        return True
     if duration_conditions:
         duration = entry.get('duration_seconds')
         if (isinstance(duration, bool)
@@ -3839,11 +3850,9 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
             }[operator]:
                 return False
 
-    title = _history_search_key(entry.get('title'))
-    display_filename = _history_search_key(_display_filename(entry))
-    tags = {
-        _history_search_key(tag) for tag in entry.get('tags', [])
-    }
+    title = search_key(entry.get('title'))
+    display_filename = search_key(_display_filename(entry))
+    tags = {search_key(tag) for tag in entry.get('tags', [])}
     user_terms = []
     quality_terms = []
     starred_terms = []
@@ -3851,7 +3860,7 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
     playlist_terms = []
     content_terms = []
     for term in terms:
-        key = _history_search_key(term)
+        key = search_key(term)
         if key.startswith('duration:'):
             continue
         elif key.startswith('user:'):
@@ -3872,7 +3881,7 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
             content_terms.append(term)
 
     if user_terms:
-        downloaded_by = _history_search_key(entry.get('downloaded_by'))
+        downloaded_by = search_key(entry.get('downloaded_by'))
         if not any(term and term == downloaded_by for term in user_terms):
             return False
     if quality_terms:
@@ -3899,7 +3908,7 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
             view_count = 0
         if not any(
                 (value == 'new' and view_count == 0)
-                or (value.isdigit() and view_count >= int(value))
+                or (value.isascii() and value.isdigit() and view_count >= int(value))
                 for value in view_terms):
             return False
     # Playback selection contains only videos, so the browser's playlist-only
@@ -3909,10 +3918,8 @@ def _matches_history_filter(entry, normalized_filter, duration_conditions=None):
     if not content_terms:
         return True
     return any(
-        (_history_search_key(term) in title)
-        or (_history_search_key(term) in display_filename)
-        or (_history_search_key(term) in tags)
-        for term in content_terms
+        key in title or key in display_filename or key in tags
+        for key in map(search_key, content_terms)
     )
 
 
@@ -9895,6 +9902,18 @@ def _library_response_items(entries):
     ]
 
 
+def _library_matching_ids(entries, terms):
+    try:
+        duration_conditions = _parse_duration_filter(terms)
+    except ValueError:
+        # Keep the Library snapshot usable while the search shows inline feedback.
+        return []
+    return [
+        entry['id'] for entry in entries
+        if _matches_history_terms(entry, terms, duration_conditions, _library_search_key)
+    ]
+
+
 @app.route('/api/library-catalog', methods=['GET'])
 def get_library_catalog():
     """Playlist editing and member search include videos awaiting rotation."""
@@ -9908,6 +9927,9 @@ def get_library():
     user_id = g.current_user['id']
     is_admin = 'admin' in g.current_user['roles']
     include_order = request.args.get('include_order') == 'true'
+    filter_value = request.args.get('filter') if include_order else None
+    if filter_value is not None and len(filter_value) > PLAYBACK_SESSION_MAX_FILTER_LENGTH:
+        return jsonify({'error': f'Filter must be at most {PLAYBACK_SESSION_MAX_FILTER_LENGTH} characters'}), 400
     while True:
         with _rotation_lock:
             order, positions = _current_library_rotation()
@@ -9917,7 +9939,10 @@ def get_library():
             user_id, is_admin, '', None, order, positions,
         )
         items = _library_response_items(entries)
-        response = jsonify({'items': items, 'order': order} if include_order else items)
+        snapshot = {'items': items, 'order': order}
+        if filter_value is not None:
+            snapshot['matching_ids'] = _library_matching_ids(entries, _parse_history_filter(filter_value))
+        response = jsonify(snapshot if include_order else items)
         # Eligibility and cache checks can outlast a settings save or deadline.
         # Recheck the deck after building the response without tying up renewal.
         with _rotation_lock:

@@ -18,6 +18,7 @@ test('inline tag editor commits, discards drafts, and removes with Backspace', a
     const input = row.locator('.tag-entry-input');
     await input.fill('Music Videos');
     await input.press('Enter');
+    await input.press('Enter');
     await expect(row.locator('.tag-chip')).toContainText('Music Videos');
     await expect(row.locator('.tag-entry-input')).toHaveValue('');
 
@@ -141,6 +142,7 @@ test('Header search uses ANY matching without hiding Current downloads', async (
     const input = search.locator('input');
     await search.locator('#historySearchToggle').click();
     await input.fill('"Music Videos" Tutorial');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(2);
     await expect(page.locator('[data-row-id="history-both"]')).toBeVisible();
     await expect(page.locator('[data-row-id="history-tutorial"]')).toBeVisible();
@@ -189,16 +191,19 @@ test('History search matches title fragments, tags, and quoted phrases', async (
     await search.locator('#historySearchToggle').click();
 
     await input.fill('alpin "Music Videos"');
+    await input.press('Enter');
     await expect(input).toHaveValue('alpin "Music Videos"');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(2);
     await expect(page.locator('[data-row-id="history-hybrid"]')).toBeVisible();
     await expect(page.locator('[data-row-id="history-other"]')).toBeVisible();
 
     await input.fill('"exact title I am"');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await expect(page.locator('[data-row-id="history-phrase"]')).toBeVisible();
 
     await input.fill('sun');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await expect(page.locator('[data-row-id="history-hybrid"]')).toBeVisible();
 });
@@ -232,20 +237,24 @@ test('History search filters by downloader with the user qualifier', async ({ pa
     await page.locator('#historySearchToggle').click();
 
     await input.fill('user:"alice smith"');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(2);
     await expect(page.locator('[data-row-id="alice-tutorial"]')).toBeVisible();
     await expect(page.locator('[data-row-id="alice-news"]')).toBeVisible();
 
     await input.fill('USER:"ALICE SMITH" tutorial');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(1);
     await expect(page.locator('[data-row-id="alice-tutorial"]')).toBeVisible();
 
     await input.fill('user:"Alice Smith" user:bob');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(3);
     await expect(page.locator('[data-row-id="alice-news"]')).toBeVisible();
     await expect(page.locator('[data-row-id="bob-tutorial"]')).toBeVisible();
 
     await input.fill('user:');
+    await input.press('Enter');
     await expect(page.locator('#historyList [data-row-id]')).toHaveCount(0);
     await expect(page.locator('#historyEmptyTitle')).toHaveText('No matching downloads');
 });
@@ -290,30 +299,38 @@ test('History search filters by minimum quality, favorite state, and views', asy
     await page.locator('#historySearchToggle').click();
 
     await input.fill('quality:4k');
+    await input.press('Enter');
     await expect(cards).toHaveCount(2);
     await expect(page.locator('[data-row-id="filter-8k"]')).toBeVisible();
     await expect(page.locator('[data-row-id="filter-4k"]')).toBeVisible();
 
     await input.fill('quality:720');
+    await input.press('Enter');
     await expect(cards).toHaveCount(3);
     await input.fill('quality:720p');
+    await input.press('Enter');
     await expect(cards).toHaveCount(3);
 
     await input.fill('star:yes');
+    await input.press('Enter');
     await expect(cards).toHaveCount(1);
     await expect(page.locator('[data-row-id="filter-4k"]')).toBeVisible();
     await input.fill('starred:no');
+    await input.press('Enter');
     await expect(cards).toHaveCount(3);
 
     await input.fill('views:new');
+    await input.press('Enter');
     await expect(cards).toHaveCount(2);
     await expect(page.locator('[data-row-id="filter-8k"]')).toBeVisible();
     await expect(page.locator('[data-row-id="filter-480"]')).toBeVisible();
     await input.fill('views:10');
+    await input.press('Enter');
     await expect(cards).toHaveCount(1);
     await expect(page.locator('[data-row-id="filter-4k"]')).toBeVisible();
 
     await input.fill('quality:4k star:yes views:10 mountain');
+    await input.press('Enter');
     await expect(cards).toHaveCount(1);
     await expect(page.locator('[data-row-id="filter-4k"]')).toBeVisible();
 });
@@ -347,31 +364,37 @@ test('History search filters playlists by their member videos', async ({ page })
     await expect(page.locator('.playlist-card', { hasText: 'Empty' })).toHaveCount(0);
 
     await input.fill('mountain');
+    await input.press('Enter');
     await expect(cards).toHaveCount(1);
     await expect(page.locator('.playlist-card')).toHaveCount(1);
     await expect(page.locator('.playlist-card', { hasText: 'Weekend' })).toBeVisible();
 
     await input.fill('playlists:yes');
+    await input.press('Enter');
     await expect(cards).toHaveCount(0);
     await expect(page.locator('.playlist-card', { hasText: 'Weekend' })).toBeVisible();
     await expect(page.locator('.playlist-card', { hasText: 'Commute' })).toBeVisible();
     await expect(page.locator('.playlist-card', { hasText: 'Empty' })).toHaveCount(0);
 
     await input.fill('playlist:yes quality:4k mountain');
+    await input.press('Enter');
     await expect(cards).toHaveCount(0);
     await expect(page.locator('.playlist-card')).toHaveCount(1);
     await expect(page.locator('.playlist-card', { hasText: 'Weekend' })).toBeVisible();
 
     await input.fill('playlist:yes quality:8k');
+    await input.press('Enter');
     await expect(cards).toHaveCount(0);
     await expect(page.locator('.playlist-card')).toHaveCount(0);
 
     await input.fill('playlists:no quality:4k');
+    await input.press('Enter');
     await expect(cards).toHaveCount(1);
     await expect(page.locator('[data-row-id="playlist-member"]')).toBeVisible();
     await expect(page.locator('.playlist-card')).toHaveCount(0);
 
     await input.fill('playlist:maybe');
+    await input.press('Enter');
     await expect(cards).toHaveCount(0);
     await expect(page.locator('.playlist-card')).toHaveCount(0);
 });
@@ -417,6 +440,7 @@ test('Header search expands from the leftmost magnifier', async ({ page }) => {
     });
 
     await input.fill('alpine');
+    await input.press('Enter');
     await expect(clear).toBeVisible();
     await clear.click();
     await expect(input).toHaveValue('');

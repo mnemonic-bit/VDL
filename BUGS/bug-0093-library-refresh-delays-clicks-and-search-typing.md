@@ -2,8 +2,8 @@
 
 **Severity:** High
 
-**Status:** Open. Reproduced in Chromium against commit `9836f0a` (version
-`0.70.1`).
+**Status:** Fixed locally in version `0.70.3`. Reproduced in Chromium
+against commit `9836f0a` (version `0.70.1`).
 
 ### Actual behavior
 
@@ -117,9 +117,34 @@ server-side Library costs. [SSE routing](../static/app.js#L11315)
   without projecting or rendering Library and Playlists. Verify that a
   download completing still updates the affected collections.
 
+### Implementation
+
+Library and History Search submit after 2.5 seconds of inactivity or
+asynchronously on Enter. An SSE refresh uses the submitted query. The input
+retains its draft and caret while results arrive, and a newer submission
+supersedes an older response.
+
+Library refresh applies large snapshots in batches and yields to browser
+input between batches. The client state store reuses immutable format
+strings and confirmed records across projections. Progress refreshes for
+existing Current Downloads update the drawer, header, and favicon.
+Completion still refreshes Library and Playlists.
+
 ### Verification status
 
 - `failed` — The baseline browser probes reproduced delayed input during
   snapshot processing. Request tracing also confirmed that typing and Enter
   do not follow the required submission behavior.
-- `not_run` — Fix verification and permanent browser regression coverage.
+- `passed` — Six permanent regression cases in Chromium and Firefox cover
+  idle and Enter submission, stale-response ordering, responsive input,
+  batched presentation, and completion. With 2,000 Library rows, drawer
+  closure took 24 ms in Chromium and 63 ms in Firefox. Search typing reached
+  the next paint in 55 ms and 40 ms, respectively.
+  [Browser regression cases](../tests/browser/library-refresh-input.spec.cjs)
+- `passed` — The focused Python and Node test-area union passed 745 and 353
+  tests, respectively. The test-area map check passed.
+- `passed` — The Chromium test-area union exercised 756 cases across four
+  shards. Cases affected by missing media fixtures or timing limits passed
+  after their fixtures were restored and they were rerun in isolation.
+- `passed` — `./tests/run-all.sh --unit` ran 1,006 cases with nine skips and
+  93.1% `vdl.py` line coverage on Python 3.12 in the isolated run.

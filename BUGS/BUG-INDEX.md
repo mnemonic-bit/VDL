@@ -496,10 +496,11 @@ cause of the reported production delays remain open.
 Issue 92 was fixed locally in version `0.70.2`. **Repeat current video**
 preserves control visibility and the scheduled auto-hide time during replay.
 
-Issue 93 tracks browser input that queues during Library snapshot processing.
-A controlled refresh delayed the Current Downloads close click and Library
-Search typing by about ten seconds. Search must separate text entry from
-query submission and result rendering.
+Issue 93 was fixed locally in version `0.70.3`. Large Library refreshes yield between
+merge batches, and Current Downloads progress updates the drawer independently.
+Both Search fields submit after 2.5 seconds of inactivity or on Enter.
+The local Chromium and Firefox fixtures measured drawer closure and Search
+typing within 100 ms during a 2,000-row refresh.
 
 ## Bug reports
 

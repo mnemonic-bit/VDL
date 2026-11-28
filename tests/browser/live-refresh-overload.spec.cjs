@@ -258,8 +258,9 @@ test('delayed History refreshes retain a newer page and filter intent', async ({
         await page.locator('#attemptSearchToggle').click();
         await page.locator('#attemptSearchInput').fill('never-matches-this-fixture');
         expect(requests.length).toBe(2);
-        second.resolve();
+        await page.locator('#attemptSearchInput').press('Enter');
         await expect.poll(() => requests.length).toBe(3);
+        second.resolve();
         expect(requests[2].get('page')).toBe('1');
         expect(requests[2].get('filter')).toBe('never-matches-this-fixture');
         await expect(page.locator('#attemptHistoryStatus')).toHaveText('No attempts match this filter.');

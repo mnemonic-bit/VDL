@@ -525,6 +525,7 @@ test('changing the filter keeps a pending Library removal hidden and preserves i
         await expect.poll(() => held.requests.length).toBe(1);
         await page.locator('#historySearchToggle').click();
         await page.locator('#historySearchInput').fill('remove-filter-neighbor');
+        await page.locator('#historySearchInput').press('Enter');
         await refresh(page);
         await expect(summary(page)).toBeEmpty();
         expect(await page.evaluate(id => tagState.selectDownload(id) !== null, id)).toBe(true);

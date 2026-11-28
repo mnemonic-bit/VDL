@@ -1147,6 +1147,7 @@
                     "tests/browser/attempt-history.spec.cjs",
                     "tests/browser/history-actions.spec.cjs",
                     "tests/browser/history-pagination.spec.cjs",
+                    "tests/browser/library-refresh-input.spec.cjs",
                     "tests/browser/library-thumbnails.spec.cjs",
                     "tests/browser/tags.spec.cjs",
                     "tests/browser/clipboard.spec.cjs"
@@ -1287,6 +1288,7 @@
                 "browser": [
                     "tests/browser/live-updates.spec.cjs",
                     "tests/browser/live-refresh-overload.spec.cjs",
+                    "tests/browser/library-refresh-input.spec.cjs",
                     "tests/browser/asset-demand.spec.cjs",
                     "tests/browser/library-storage.spec.cjs",
                     "tests/browser/database-busy.spec.cjs"

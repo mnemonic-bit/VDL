@@ -369,6 +369,7 @@ test('filtered absence does not resolve an unknown visibility change', async ({ 
     await row.getByRole('button', { name: 'Close info', exact: true }).click();
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('visibility-filter-neighbor');
+    await page.locator('#historySearchInput').press('Enter');
     await refresh(page);
     await expect(summary(page)).toContainText('Visibility change not confirmed');
     expect(await page.evaluate(id => tagMutations.pending().some(intent => intent.targetId === id && intent.kind === 'visibility.set'), id)).toBe(true);

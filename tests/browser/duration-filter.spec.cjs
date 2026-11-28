@@ -8,6 +8,7 @@ async function search(page, query) {
     const input = page.locator('#historySearchInput');
     if (!(await input.isVisible())) await page.locator('#historySearchToggle').click();
     await input.fill(query);
+    await input.press('Enter');
     return input;
 }
 
@@ -74,6 +75,7 @@ test('invalid duration input keeps focus and shows accessible feedback until cor
     await expect(page.locator('#historySearchHint')).toContainText('duration:<10m');
 
     await input.fill('duration:>');
+    await input.press('Enter');
     await expect(input).toHaveValue('duration:>');
     await expect(input).toBeFocused();
     await expect(input).toHaveAttribute('aria-invalid', 'true');
@@ -85,6 +87,7 @@ test('invalid duration input keeps focus and shows accessible feedback until cor
     await expect(page.locator('#actionError')).toBeHidden();
 
     await input.fill('duration:>=5m3s duration:<=10m0s');
+    await input.press('Enter');
     await expect(input).toBeFocused();
     await expect(input).toHaveAttribute('aria-invalid', 'false');
     await expect(page.locator('#historySearchError')).toBeHidden();
@@ -92,6 +95,7 @@ test('invalid duration input keeps focus and shows accessible feedback until cor
     await expect(page.locator('#endlessPlaybackButton')).toBeEnabled();
 
     await input.fill('duration:bad');
+    await input.press('Enter');
     await expect(page.locator('#historySearchError')).toBeVisible();
     await page.locator('#historySearchClear').click();
     await expect(input).toHaveValue('');
@@ -228,6 +232,7 @@ test('returning from a keyboard-opened row menu applies invalid search without s
     await input.focus();
     await expect(page.locator('#menu-menu-duration')).toBeVisible();
     await input.fill('duration:>');
+    await input.press('Enter');
 
     await expect(input).toBeFocused();
     await expect(input).toHaveAttribute('aria-invalid', 'true');
@@ -263,6 +268,7 @@ test.describe('duration search in Turkish browser locale', () => {
         await expectVideoIds(page, ['turkish-middle', 'turkish-high']);
 
         await input.fill('DURATION:>5M3S DURATION:<10M');
+        await input.press('Enter');
         await expectVideoIds(page, ['turkish-middle']);
         await expect(input).toHaveAttribute('aria-invalid', 'false');
         await expect(page.locator('#historySearchError')).toBeHidden();

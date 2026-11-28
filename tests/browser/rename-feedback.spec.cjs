@@ -255,11 +255,13 @@ test('confirmed display filenames supersede submitted names in Info, search, His
     await row.getByRole('button', { name: 'Close info', exact: true }).click();
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('"Café on the river"');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(row).toBeVisible();
     await savedCopy(finalDisplay);
     await openHistory();
     await page.locator('#attemptSearchToggle').click();
     await page.locator('#attemptSearchInput').fill('"Café on the river"');
+    await page.locator('#attemptSearchInput').press('Enter');
     await expect(attempt).toHaveCount(1);
     await expect(attempt.locator('.attempt-result')).toContainText(finalDisplay);
     await expect(attempt.locator('.attempt-title strong')).toHaveText('Source Title');

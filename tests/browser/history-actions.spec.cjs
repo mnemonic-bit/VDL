@@ -692,6 +692,7 @@ test('favorite sorting runs on reload and filtering without moving a clicked car
 
     await page.locator('#historySearchToggle').click();
     await page.locator('#historySearchInput').fill('video');
+    await page.locator('#historySearchInput').press('Enter');
     await expect(cards.first()).toHaveAttribute('data-row-id', 'favorite-old');
 
     await selectedStar.click();
