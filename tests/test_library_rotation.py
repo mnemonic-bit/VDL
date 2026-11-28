@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
@@ -323,6 +324,76 @@ class LibraryRotationTest(AppCase):
         with mock.patch.object(vdl, '_playable_library_entry', side_effect=check):
             self.enable()
             self.library()
+
+    def test_library_reads_can_finish_while_another_checks_media(self):
+        self.finished_file('available')
+        other_client = self.authenticated_client()
+        checks = (
+            (os.path, 'realpath'),
+            (vdl, '_playable_library_entry'),
+            (vdl, '_asset_readiness_many'),
+        )
+
+        for rotation_enabled in (False, True):
+            expected = self.enable() if rotation_enabled else self.library()
+            for owner, phase in checks:
+                with self.subTest(rotation_enabled=rotation_enabled, phase=phase):
+                    entered = threading.Event()
+                    release = threading.Event()
+                    original = getattr(owner, phase)
+
+                    def check(*args, **kwargs):
+                        is_media_check = phase != 'realpath' or args[0] == self.download_dir
+                        if is_media_check and not entered.is_set():
+                            entered.set()
+                            self.assertTrue(release.wait(5), 'media check was not released')
+                        return original(*args, **kwargs)
+
+                    with (mock.patch.object(owner, phase, side_effect=check),
+                          ThreadPoolExecutor(max_workers=2) as executor):
+                        waiting = executor.submit(self.library)
+                        try:
+                            self.assertTrue(entered.wait(5), 'Library did not check media')
+                            ready = executor.submit(other_client.get, '/api/library?include_order=true')
+                            response = ready.result(2)
+                            self.assertEqual(response.status_code, 200, response.get_json())
+                            self.assertEqual(response.get_json(), expected)
+                            self.assertFalse(waiting.done())
+                        finally:
+                            release.set()
+                        self.assertEqual(waiting.result(5), expected)
+
+    def test_library_retries_when_rotation_changes_during_asset_checks(self):
+        self.finished_file('first', 'first.mp4')
+        before = self.enable()
+        self.finished_file('new', 'new.mp4')
+        other_client = self.authenticated_client()
+        entered = threading.Event()
+        release = threading.Event()
+        original = vdl._asset_readiness_many
+
+        def check(entries):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5), 'asset check was not released')
+            return original(entries)
+
+        with (mock.patch.object(vdl, '_asset_readiness_many', side_effect=check),
+              ThreadPoolExecutor(max_workers=2) as executor):
+            waiting = executor.submit(self.library)
+            try:
+                self.assertTrue(entered.wait(5), 'Library did not check assets')
+                save = executor.submit(other_client.post, '/api/preferences', json={
+                    'library_rotation_hours': 1,
+                })
+                self.assertEqual(save.result(2).status_code, 200)
+            finally:
+                release.set()
+            after = waiting.result(5)
+
+        self.assertNotEqual(after['order'], before['order'])
+        self.assertEqual(set(self.ids(after)), {'first', 'new'})
+        self.assertEqual(after, self.library())
 
     def test_timer_startup_owned_by_serving_process_and_wsgi_import(self):
         for module_name, debug, reloader_child, starts in (

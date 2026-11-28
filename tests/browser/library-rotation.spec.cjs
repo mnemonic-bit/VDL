@@ -1,7 +1,60 @@
 const { test, expect } = require('@playwright/test');
+const { writeFile } = require('node:fs/promises');
 const { reset, seed, refresh, openSettings, holdNativeMedia } = require('./support.cjs');
 
 test.beforeEach(async ({ page }) => reset(page));
+
+test.afterEach(async ({ page }, testInfo) => {
+    if (testInfo.status === testInfo.expectedStatus) return;
+    const trace = await page.evaluate(() => window.rotationInteractionTrace).catch(() => null);
+    if (!trace) return;
+    const path = testInfo.outputPath('rotation-interaction.json');
+    await writeFile(path, JSON.stringify(trace, null, 2));
+    await testInfo.attach('rotation-interaction', { path, contentType: 'application/json' });
+});
+
+async function captureRotationInteraction(page) {
+    await page.evaluate(() => {
+        const trace = window.rotationInteractionTrace = [];
+        const library = document.getElementById('historyList');
+        function record(type, target = null) {
+            trace.push({
+                time_ms: performance.now(),
+                type,
+                target,
+                open_menu_id: openMenuId,
+                displayed_menu: library.querySelector('.kebab-menu.open')?.id ?? null,
+                generation_id: libraryOrder.generation_id,
+                snapshot_version: librarySnapshotVersion,
+            });
+        }
+
+        let snapshotVersion = librarySnapshotVersion;
+        record('initial');
+        const observer = new MutationObserver(() => {
+            if (snapshotVersion === librarySnapshotVersion) return;
+            snapshotVersion = librarySnapshotVersion;
+            record('library_snapshot');
+        });
+        observer.observe(library, { childList: true, subtree: true });
+        observer.observe(document.getElementById('libraryRotationStatus'), { childList: true, subtree: true });
+
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+            document.addEventListener(type, event => {
+                const target = event.target;
+                const button = target.closest('button');
+                record(type, {
+                    element: target.tagName,
+                    control: button?.getAttribute('aria-label') ?? button?.textContent.trim() ?? null,
+                    row_id: target.closest('[data-row-id]')?.dataset.rowId ?? null,
+                    x: event.clientX,
+                    y: event.clientY,
+                });
+                if (type === 'click') setTimeout(() => record('menu_after_click'), 0);
+            }, true);
+        }
+    });
+}
 
 async function enableRotation(page, hours = 24) {
     const response = await page.request.post('/api/preferences', {
@@ -132,6 +185,7 @@ test('renewal resets video pagination once, keeps search, and preserves nodes du
 });
 
 test('a generation change waits for inline rename to finish', async ({ page }) => {
+    await captureRotationInteraction(page);
     await seed(page, { id: 'rotation-edit', status: 'finished' });
     const before = await enableRotation(page);
     const row = page.locator('[data-row-id="rotation-edit"]');
@@ -151,6 +205,59 @@ test('a generation change waits for inline rename to finish', async ({ page }) =
     await input.press('Escape');
     await expect(input).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => libraryOrder.generation_id)).not.toBe(before.order.generation_id);
+});
+
+test('a renewal during a More actions press preserves the click and then applies the new order', async ({ page }) => {
+    await page.setViewportSize({ width: 500, height: 1000 });
+    await page.addInitScript(() => { window.EventSource = class extends EventTarget {}; });
+    await page.reload();
+    await seed(page, { id: 'rotation-pressed', status: 'finished' });
+    const before = await enableRotation(page);
+    const card = page.locator('#historyList [data-row-id="rotation-pressed"]');
+    await expect(card).not.toHaveClass(/item-fade-in/);
+    const moreActions = card.getByRole('button', { name: 'More actions' });
+
+    await seed(page, { id: 'rotation-renewed', status: 'finished' });
+    const saved = await page.request.post('/api/preferences', { data: { library_rotation_hours: 2 } });
+    expect(saved.ok()).toBeTruthy();
+    const renewed = await (await page.request.get('/api/library?include_order=true')).json();
+    expect(renewed.order.generation_id).not.toBe(before.order.generation_id);
+    // Put the arriving card at the pointer coordinates regardless of the server's shuffle.
+    renewed.items.sort((left, right) => Number(right.id === 'rotation-renewed') - Number(left.id === 'rotation-renewed'));
+    const renewedIds = renewed.items.map(item => item.id);
+    expect(renewedIds).toEqual(['rotation-renewed', 'rotation-pressed']);
+
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let captured = false;
+    await page.route('**/api/library?include_order=true', async route => {
+        captured = true;
+        await gate;
+        await route.fulfill({ json: renewed });
+    });
+    try {
+        await page.evaluate(() => { window.renewalRefresh = fetchHistory(); });
+        await expect.poll(() => captured).toBe(true);
+        await moreActions.hover();
+        await page.mouse.down();
+        release();
+        await page.evaluate(async () => {
+            await window.renewalRefresh;
+            const animations = document.getElementById('historyList').getAnimations({ subtree: true })
+                .filter(animation => animation.animationName === 'item-fade-in');
+            await Promise.all(animations.map(animation => animation.finished));
+        });
+    } finally {
+        release();
+        await page.mouse.up();
+    }
+
+    const info = card.getByRole('button', { name: 'Info', exact: true });
+    await expect(info).toBeVisible();
+    await info.click();
+    await expect(card.getByRole('dialog', { name: 'Download information' })).toBeVisible();
+    await expect.poll(() => cardIds(page)).toEqual(renewedIds);
+    expect(await page.evaluate(() => libraryOrder.generation_id)).toBe(renewed.order.generation_id);
 });
 
 test('an old in-flight Library response cannot restore a superseded generation', async ({ page }) => {

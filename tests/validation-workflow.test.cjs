@@ -28,3 +28,14 @@ test('validation installs server dependencies before JavaScript tests that impor
     assert.equal(steps[suite].env?.VDL_PYTHON, 'python',
         'server parity must use the interpreter that received requirements.txt');
 });
+
+test('validation uploads Playwright diagnostics when the deterministic gate fails', () => {
+    const steps = workflow.jobs['deterministic-gate'].steps;
+    const gate = steps.findIndex(step => step.run === './tests/run-all.sh --all');
+    const upload = steps.findIndex(step => step.with?.path === 'tests/browser/test-results/');
+    assert.ok(gate >= 0, 'the complete deterministic gate must run');
+    assert.ok(upload > gate, 'Playwright diagnostics must be uploaded after the gate');
+    assert.match(steps[upload].uses, /^actions\/upload-artifact@[a-f0-9]{40}$/);
+    assert.equal(steps[upload].if, `failure() && steps.${steps[gate].id}.outcome == 'failure'`);
+    assert.equal(steps[upload].with['if-no-files-found'], 'ignore');
+});

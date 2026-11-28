@@ -481,6 +481,7 @@ _db_lock = threading.Lock()
 # File operations take this before database serialization; aliases share it.
 _file_operation_lock = threading.RLock()
 _rotation_lock = threading.RLock()
+_rotation_snapshot_revision = 0
 _rotation_timer = None
 _rotation_timer_db = None
 _upload_lock = threading.RLock()
@@ -4265,6 +4266,11 @@ def _rotation_now():
     return time.time()
 
 
+def _rotation_order_expired(order):
+    return (order['kind'] == 'rotation'
+            and _rotation_now() >= order['expires_at'])
+
+
 def _rotation_shuffle(ids):
     # Unbiased bounded choices give every complete permutation equal weight.
     for index in range(len(ids) - 1, 0, -1):
@@ -4331,6 +4337,7 @@ def _new_rotation_members():
 
 
 def _write_library_rotation(conn, ids, hours):
+    global _rotation_snapshot_revision
     conn.execute('DELETE FROM library_rotation_members')
     conn.executemany(
         'INSERT INTO library_rotation_members(download_id, position) VALUES (?, ?)',
@@ -4349,6 +4356,9 @@ def _write_library_rotation(conn, ids, hours):
         'expires_at = excluded.expires_at',
         (order['generation_id'], order['created_at'], order['expires_at']),
     )
+    # Writers hold the lifecycle lock through commit. A rollback can cause
+    # an extra read retry, while every committed replacement invalidates it.
+    _rotation_snapshot_revision += 1
     return order
 
 
@@ -4359,10 +4369,11 @@ def _current_library_rotation():
             preferences = {row['key']: row['value'] for row in conn.execute(
                 'SELECT key, value FROM preferences'
             )}
-            if has_request_context():
-                # Share the short read connection with the Library's root
-                # snapshot so disabled rotation keeps its fixed query budget.
-                _trusted_download_directories(conn)
+            if (has_request_context() and not hasattr(g, 'download_path_bases')
+                    and not hasattr(g, 'download_path_roots')):
+                # Read the paths here to share the connection. Resolving them
+                # can touch the filesystem, so defer that to the consumer.
+                g.download_path_roots = _download_directory_roots(conn)
         if preferences.get('library_rotation_enabled') != 'true':
             _cancel_rotation_timer()
             return {'kind': 'library', 'generation_id': None,
@@ -4394,15 +4405,22 @@ def resolve_library_snapshot(user_id, is_admin, normalized_filter, ordering):
     with _rotation_lock:
         while True:
             order, positions = _current_library_rotation()
-            entries = _ordinary_library_selection(
-                user_id, is_admin, normalized_filter, ordering
+            entries = _library_selection_for_order(
+                user_id, is_admin, normalized_filter, ordering, order, positions,
             )
-            if order['kind'] == 'library':
-                return entries, order, {}
-            entries = [entry for entry in entries if str(entry['id']) in positions]
-            entries.sort(key=lambda entry: positions[str(entry['id'])])
-            if _rotation_now() < order['expires_at']:
+            if not _rotation_order_expired(order):
                 return entries, order, positions
+
+
+def _library_selection_for_order(user_id, is_admin, normalized_filter, ordering,
+                                 order, positions):
+    entries = _ordinary_library_selection(
+        user_id, is_admin, normalized_filter, ordering,
+    )
+    if order['kind'] == 'rotation':
+        entries = [entry for entry in entries if str(entry['id']) in positions]
+        entries.sort(key=lambda entry: positions[str(entry['id'])])
+    return entries
 
 
 def resolve_library_selection(user_id, is_admin, normalized_filter, ordering):
@@ -5236,6 +5254,7 @@ def _preference_snapshot(conn):
 
 
 def _write_preferences(conn, updates, previous, ids):
+    global _rotation_snapshot_revision
     for key, value in updates.items():
         conn.execute(
             'INSERT INTO preferences(key, value) VALUES (?, ?) '
@@ -5250,6 +5269,7 @@ def _write_preferences(conn, updates, previous, ids):
         else:
             conn.execute('DELETE FROM library_rotation_members')
             conn.execute('DELETE FROM library_rotation')
+            _rotation_snapshot_revision += 1
 
 
 def _reconcile_preference_runtime(restore_rotation=True):
@@ -9887,18 +9907,24 @@ def get_library_catalog():
 def get_library():
     user_id = g.current_user['id']
     is_admin = 'admin' in g.current_user['roles']
-    with _rotation_lock:
-        while True:
-            entries, order, _positions = resolve_library_snapshot(
-                # None retains the legacy array's created-at tie behavior.
-                user_id, is_admin, '', None
-            )
-            items = _library_response_items(entries)
-            if order['kind'] == 'rotation' and _rotation_now() >= order['expires_at']:
-                continue
-            if request.args.get('include_order') == 'true':
-                return jsonify({'items': items, 'order': order})
-            return jsonify(items)
+    include_order = request.args.get('include_order') == 'true'
+    while True:
+        with _rotation_lock:
+            order, positions = _current_library_rotation()
+            revision = _rotation_snapshot_revision
+        entries = _library_selection_for_order(
+            # None retains the legacy array's created-at tie behavior.
+            user_id, is_admin, '', None, order, positions,
+        )
+        items = _library_response_items(entries)
+        response = jsonify({'items': items, 'order': order} if include_order else items)
+        # Eligibility and cache checks can outlast a settings save or deadline.
+        # Recheck the deck after building the response without tying up renewal.
+        with _rotation_lock:
+            if (revision == _rotation_snapshot_revision
+                    and not _rotation_order_expired(order)):
+                return response
+        g.pop('download_path_bases', None)
 
 
 @app.route('/api/current-downloads', methods=['GET'])
@@ -10381,11 +10407,6 @@ def _create_playback_session(payload):
             _playback_sessions.pop(oldest['session_id'], None)
         _playback_sessions[session_id] = state
     return jsonify(_playback_session_response(state, entry)), 201
-
-
-def _rotation_order_expired(order):
-    return (order['kind'] == 'rotation'
-            and _rotation_now() >= order['expires_at'])
 
 
 def _library_session_step(session_id, expected_download_id, sequence, prepare):
@@ -11049,22 +11070,30 @@ def events():
     return resp
 
 
+def _download_directory_roots(conn):
+    # Workers capture output_dir before yt-dlp reports a filename. Retaining
+    # those roots keeps old media playable after the preference changes, while
+    # preventing a corrupted filename from authorizing its own directory.
+    preference = conn.execute(
+        "SELECT value FROM preferences WHERE key = 'download_dir'"
+    ).fetchone()
+    rows = conn.execute(
+        "SELECT DISTINCT output_dir FROM downloads "
+        "WHERE output_dir IS NOT NULL"
+    ).fetchall()
+    return preference[0] if preference else '.', rows
+
+
 def _trusted_download_directories(connection=None):
     """Snapshot trusted roots once, independently of the filenames being checked."""
     if has_request_context() and hasattr(g, 'download_path_bases'):
         return g.download_path_bases
-    # Workers capture output_dir before yt-dlp reports a filename. Retaining
-    # those roots keeps old media playable after the preference changes, while
-    # preventing a corrupted filename from authorizing its own directory.
-    with db() if connection is None else nullcontext(connection) as conn:
-        preference = conn.execute(
-            "SELECT value FROM preferences WHERE key = 'download_dir'"
-        ).fetchone()
-        rows = conn.execute(
-            "SELECT DISTINCT output_dir FROM downloads "
-            "WHERE output_dir IS NOT NULL"
-        ).fetchall()
-    allowed_bases = {os.path.realpath(preference[0] if preference else '.')}
+    roots = g.pop('download_path_roots', None) if has_request_context() else None
+    if roots is None:
+        with db() if connection is None else nullcontext(connection) as conn:
+            roots = _download_directory_roots(conn)
+    preference, rows = roots
+    allowed_bases = {os.path.realpath(preference)}
     for (output_dir,) in rows:
         try:
             allowed_bases.add(os.path.realpath(output_dir))

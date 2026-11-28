@@ -487,6 +487,12 @@ Issue 90 tracks Library thumbnails that lag after pagination and Delete.
 A running hover-preview montage can delay uncached thumbnails, and deletion
 can block delivery of another video's cached thumbnail.
 
+Issue 91's reproduced defects were fixed locally in version `0.69.10`.
+Library refresh preserves the More actions press, and ordinary Library reads
+can proceed while another request checks media. The workflow preserves
+Playwright diagnostics for future failures. The original CI trigger and the
+cause of the reported production delays remain open.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -579,6 +585,7 @@ can block delivery of another video's cached thumbnail.
 - [Bug 0088 — Video cards stay visible while Delete waits for the server](bug-0088-video-cards-stay-visible-while-delete-waits.md)
 - [Bug 0089 — Arrow keys do not trigger 10-second seeks in the built-in player](bug-0089-arrow-keys-do-not-trigger-10-second-seeks.md)
 - [Bug 0090 — Library thumbnails lag after pagination and Delete](bug-0090-library-thumbnails-lag-after-pagination-and-delete.md)
+- [Bug 0091 — Library rotation can lose the More actions click and queue behind media checks](bug-0091-library-rotation-info-click-and-storage-latency.md)
 
 ## Accepted UI decisions
 

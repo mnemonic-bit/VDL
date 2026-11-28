@@ -4002,14 +4002,14 @@ function resumeDeferredHistoryFetch() {
     historyFetchDeferred = false;
     const sortFavorites = historyFavoriteSortDeferred;
     historyFavoriteSortDeferred = false;
-    // requestAnimationFrame runs after the click synthesized for pointerup, so
-    // the pressed action can finish before reconciliation replaces its row.
+    // Schedule the refresh so the click following pointerup can finish before
+    // reconciliation moves or replaces the pressed control.
     scheduleFetch({ sortFavorites });
 }
 
 document.addEventListener('pointerdown', (ev) => {
     const target = ev.target.closest && ev.target.closest(
-        '#activeList .row-actions button, #historyList .row-actions button');
+        '#activeList .row-actions button, #historyList .row-actions button, #historyList .history-card-caption .kebab-btn');
     if (target) heldRowActionPointers.add(ev.pointerId);
 }, true);
 
