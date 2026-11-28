@@ -33,11 +33,12 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
+from zlib import adler32
 
 import download_history
 from asset_generation import AssetQueue
@@ -11151,9 +11152,74 @@ def asset_demand():
     return jsonify(assets=readiness, accepted=accepted)
 
 
+def _try_stream_cached_thumbnail(download_id, assets):
+    entry = _visible_download(download_id)
+    if entry is None or not _asset_eligible(entry):
+        return None
+    path = _thumbnail_path(entry)
+    real_path = os.path.realpath(path)
+    if not _is_allowed_download_path(real_path):
+        return None
+
+    def open_readonly(name, flags):
+        return os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    # Pin the bytes before the final authorization and provenance checks so
+    # deletion or replacement cannot change the file behind the response.
+    with ExitStack() as cleanup:
+        try:
+            thumbnail = cleanup.enter_context(open(real_path, 'rb', opener=open_readonly))
+            info = os.fstat(thumbnail.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                return None
+        except OSError:
+            return None
+
+        with db() as conn:
+            conn.execute('BEGIN')
+            actor = _tag_actor(conn)
+            if actor is None:
+                abort(401)
+            current = _tag_visible_row(conn, download_id, actor)
+            if current is None:
+                abort(404)
+            if str(current['removal_revision']) != entry['removal_revision']:
+                return None
+            if conn.execute("SELECT 1 FROM removal_operations WHERE target_id=? "
+                            "AND phase NOT IN ('done','cleaned')", (download_id,)).fetchone():
+                return None
+            if not assets.cached_thumbnail_ready(conn, current):
+                return None
+            try:
+                if os.path.realpath(path) != real_path or not os.path.samestat(os.stat(path), info):
+                    return None
+            except OSError:
+                return None
+
+        # Use the same validators as the path-based send_file response.
+        etag = f'{info.st_mtime}-{info.st_size}-{adler32(path.encode()) & 0xFFFFFFFF}'
+        response = send_file(thumbnail, mimetype='image/jpeg', download_name=os.path.basename(path),
+                             conditional=False, max_age=0, last_modified=info.st_mtime, etag=etag)
+        response.content_length = info.st_size
+        response.make_conditional(request.environ, accept_ranges=True, complete_length=info.st_size)
+        response.headers['Cache-Control'] = 'private, no-cache'
+        cleanup.pop_all()
+    return response
+
+
 def _stream_cached_asset(download_id, kind):
-    # Open the cached file before removal may unlink its owned artifacts.
-    with _get_asset_queue().publication_lock:
+    assets = _get_asset_queue()
+    if kind == 'thumbnail':
+        if assets.publication_lock.acquire(blocking=False):
+            try:
+                return _stream_cached_asset_locked(download_id, kind)
+            finally:
+                assets.publication_lock.release()
+        response = _try_stream_cached_thumbnail(download_id, assets)
+        if response is not None:
+            return response
+    # Registration and preview leases must still serialize with writes.
+    with assets.publication_lock:
         return _stream_cached_asset_locked(download_id, kind)
 
 

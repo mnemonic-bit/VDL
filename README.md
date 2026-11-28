@@ -9,10 +9,11 @@ The UI and media APIs require a signed-in user.
 
 Completed videos automatically queue a thumbnail and hover montage, including
 uploads, mounted-file imports, and existing Library items found at startup.
-One background worker prepares both kinds of preview across all users, even
-with no browser connected. Opening a Library page promotes its thumbnails;
-intentional hover promotes that video's montage. The Library shows
-**Preparing preview** until a thumbnail is ready and updates it in place.
+One shared queue prepares both kinds of preview across all users, even with
+no browser connected. Opening a Library page promotes its thumbnails, and
+intentional hover promotes that video's montage. A second generation slot
+lets a visible thumbnail proceed while a montage is running. The Library
+shows **Preparing preview** until a thumbnail is ready and updates it in place.
 Preview failures leave normal video playback available. Queue progress and
 bounded retries survive application restarts.
 

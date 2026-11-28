@@ -2,8 +2,8 @@
 
 **Severity:** Medium
 
-**Status:** Open. Reproduced with controlled delays on commit `67f3c77`
-(version `0.69.0`) using Chromium and the threaded Flask test fixture.
+**Status:** Fixed locally in version `0.69.8`. The original report
+reproduced both delays on commit `67f3c77` (version `0.69.0`).
 
 ### Actual behavior
 
@@ -31,7 +31,7 @@ delivery paths, so a responsive list can coexist with delayed images.
    also waits. Release removal. The cached thumbnail returns HTTP 200 and
    displays on the card.
 
-### Findings
+### Findings before the fix
 
 - **Uncached thumbnails wait for the shared generation worker.** Flask serves
   requests on multiple threads. Asset generation uses one dedicated worker
@@ -78,7 +78,19 @@ delivery paths, so a responsive list can coexist with delayed images.
   Verify that asset generation stays within the chosen concurrency limit and
   that background work continues to make progress.
 
-### Verification
+### Fix
+
+- Open an authorized cached thumbnail while another video's removal holds
+  the asset publication lock. Validate the pinned file and its source
+  against the current download record. Preserve the thumbnail's HTTP cache
+  validators and byte-range handling. Keep registration and preview leases
+  serialized with publication.
+- Allow a second worker to claim visible thumbnails while the general worker
+  runs a montage. Keep the second worker idle during unattended backfill.
+  Keep the eight-task background fairness rule on the general worker.
+  Preserve source validation and ownership checks at publication.
+
+### Verification before the fix
 
 - `passed` — A temporary Chromium and Flask timing probe reproduced both
   waits. In the browser run, the new page's card appeared at 345 ms and its
@@ -98,6 +110,25 @@ delivery paths, so a responsive list can coexist with delayed images.
   response remain unknown. Compare the card render, asset demand response,
   thumbnail request start and time to first byte, and Delete response in a
   trace to identify which wait dominates there.
+
+### Fix verification
+
+- `passed` — Both regressions in `library-thumbnails.spec.cjs` failed on
+  baseline `226bb8d` at the image decode assertion and passed with the fix
+  in Chromium and Firefox. The cached image decoded while Delete was paused.
+  The uncached image decoded while the background montage was paused.
+- `passed` — The Python removal regression received the unrelated cached
+  JPEG while Delete was paused. It verified that Delete removed its own
+  thumbnail and that a paused generation task could not republish after
+  deletion. The scheduler regression observed two concurrent tasks, both
+  visible thumbnails publishing during the montage, and background work
+  resuming after the montage.
+- `passed` — The final focused asset selection passed 14 tests each in
+  Chromium and Firefox. The real-media and Podman preview-recovery and
+  smoke checks passed.
+- `passed` — `./tests/run-all.sh --unit` ran 995 tests on Python 3.12,
+  with 9 media-tier skips and 93.1% `vdl.py` line coverage against the
+  90% minimum. The separate media tier passed all 9 tests.
 
 Related reports cover [startup reconciliation delays](bug-0067-container-startup-delays-previews-and-logs-sqlite-warnings.md)
 and [the deleted card's pending presentation](bug-0088-video-cards-stay-visible-while-delete-waits.md).

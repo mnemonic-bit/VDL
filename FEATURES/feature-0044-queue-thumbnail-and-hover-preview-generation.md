@@ -2,9 +2,10 @@
 
 **Source:** User-requested feature
 
-**Status:** Implemented in 0.47.0
+**Status:** Implemented in 0.47.0. Generation concurrency updated in 0.69.8
+for [Bug 0090](../BUGS/bug-0090-library-thumbnails-lag-after-pagination-and-delete.md).
 
-**Last refined:** 2026-10-25
+**Last refined:** 2026-11-28
 
 **Extends:** Features 0017, 0021, 0024, and 0033
 
@@ -16,8 +17,9 @@ request-triggered thumbnail generation
 Automatically queue a static thumbnail and a hover-preview montage whenever a
 video becomes a finished Library item, regardless of how it arrived: URL,
 drag-and-drop upload, or `ingest-dir` / mounted-file import. Generate them in
-the background even if nobody opens the application. Use **one shared worker
-and one generation task at a time**, across both asset types and all users.
+the background even if nobody opens the application. Use one shared queue
+across both asset types and all users. A general worker handles all work. A
+second worker can generate a visible thumbnail while a montage is running.
 
 Opening a Library page promotes its missing assets ahead of ordinary pending
 work. Generate visible static thumbnails first, then an intentionally hovered
@@ -73,10 +75,10 @@ the reported deployment have been taken.
 5. Reuse existing valid current-version sidecars. Register readiness without
    regenerating them. A missing asset request can also register work missed
    by reconciliation, using the same deduplicated queue.
-6. Start only one worker in the serving process; the Werkzeug debug parent
-   must not start another. Restarting the application or replacing its
-   container resumes pending work from persistent state. Reclaim work marked
-   running by the previous process and remove its abandoned temporary files.
+6. Start the queue workers only in the serving process. Restarting the
+   application or replacing its container resumes pending work from
+   persistent state. Reclaim work marked running by the previous process
+   and remove its abandoned temporary files.
 
 This supersedes Feature 0042's decision to leave imports and old-cache
 replacement to first request. Preserve its two-thirds frame selection,
@@ -97,9 +99,10 @@ capabilities still control montage playback, not server-side preparation.
   `ready`, and `failed`; they are separate from the canonical download
   statuses. Deleted/ineligible work is removed rather than inventing another
   download status.
-- Keep at most one worker and one active generation task. Thumbnail and
-  montage work share this limit, including startup backfill, URL completion,
-  page requests, and first hover. No legacy extraction path may bypass it.
+- Run at most two generation tasks, with the second slot reserved for a
+  visible thumbnail while a montage is running. Enforce this limit for
+  startup backfill, URL completion, page requests, and first hover. Route
+  extraction through the shared queue.
 - Waiting tasks are database records, not blocked threads or subprocesses.
   Read candidates in bounded batches; do not create one worker per imported
   video or load an unbounded duplicate heap of pending tasks.
@@ -107,9 +110,8 @@ capabilities still control montage playback, not server-side preparation.
   process concurrency. One ffmpeg process can otherwise use many CPU cores.
   Start with one thread for each applicable setting and verify the
   multi-input montage respects them. Preserve bounded subprocess timeouts.
-- This limit covers derived thumbnail/montage work, including its probes.
-  Existing download merging and import validation remain separate work;
-  one preview task is not a promise of a fixed total host CPU percentage.
+- This limit covers derived thumbnail and montage work, including its probes.
+  Download merging and import validation use their existing limits.
 - Write to unique temporary sidecars and atomically publish nonempty results.
   Do not hold database or scheduling locks during extraction. Revalidate
   source identity, task ownership, and row eligibility before publication.
@@ -128,13 +130,12 @@ Choose the next eligible task using these tiers:
 Within the foreground tiers, prefer the most recently changed view, retaining
 display order within that view. For a video's initial background registration,
 enqueue its thumbnail before its montage. An active task runs to completion
-or timeout; priority changes affect the **next** task, not the running process.
-There is no fixed promise of instant images when a slow montage is running.
+or timeout. Priority changes determine the next eligible task in each slot.
 
-- After eight consecutive foreground tasks, run the oldest eligible ordinary
-  background task if one exists, then reset that counter. Failed work awaiting
-  its retry time is ineligible and cannot block the queue. Otherwise pick the
-  highest-priority eligible task; never idle while eligible work exists.
+- After eight consecutive foreground tasks on the general worker, run the
+  oldest eligible ordinary background task if one exists, then reset that
+  counter. Failed work awaiting its retry time is ineligible. Otherwise pick
+  the highest-priority task eligible for the available slot.
 - Priority is temporary demand, not a permanent rewrite of enqueue order.
   Each browser tab supplies its current demand set. Navigation, filtering,
   page-size changes, and leaving Library replace or clear that set. Videos
@@ -155,11 +156,11 @@ There is no fixed promise of instant images when a slow montage is running.
   combine; replacing one tab's set must not erase another's. Bound transient
   demand bookkeeping and expire inactive tab records.
 
-Example: 1,500 videos are queued and a montage from page 1 is running. The
-user opens page 12. The montage finishes, then page 12's missing thumbnails
-are selected in display order, subject to the eight-task fairness rule. Its
-hovered montage and other montages follow. Opening page 13 releases page 12's
-temporary demand and promotes page 13; already completed assets are reused.
+If a montage from page 1 is running when the user opens page 12, the second
+slot can generate page 12's missing thumbnails in display order. The general
+worker keeps the eight-task fairness rule for dispatch after the montage
+finishes. Opening page 13 releases page 12's temporary demand and promotes
+page 13. Completed assets are reused.
 
 ## Browser/server interface and readiness updates
 
@@ -249,13 +250,15 @@ callers must not each implement their own queue or extraction lock.
 2. URL downloads, drag-and-drop uploads, mounted-file imports, and resumed
    URL jobs all use the same queue. Media publication and URL slot release
    complete while a generation fixture is deliberately blocked.
-3. Simultaneous import, page-load, hover, and backfill demand never overlap
-   generation tasks. Duplicate requests produce one task per current asset,
-   and thousands of waiting assets do not create thousands of threads.
-4. With generation blocked and a long backlog, opening another page promotes
-   its thumbnails for the next dispatch. Verify tier order, display order,
-   stale-request rejection, unchanged-set behavior, viewport handling,
-   multiple tabs/users, expiration, and the eight-task fairness exception.
+3. Simultaneous import, page-load, hover, and backfill demand can run one
+   montage alongside one visible thumbnail. Verify that duplicate requests
+   produce one task per current asset and that the worker count stays fixed
+   as the backlog grows.
+4. Hold a montage and open another page with uncached thumbnails. Verify
+   that its thumbnails can complete while the montage remains held. Verify
+   tier order, display order, stale-request rejection, unchanged-set behavior,
+   viewport handling, multiple tabs/users, expiration, and the eight-task
+   fairness exception.
 5. Stop the process with queued and running tasks. Restart it without opening
    a browser: pending assets resume, valid caches are reused, abandoned work
    is reclaimed, and persisted failure backoff is respected. Upgrade backfill
@@ -292,9 +295,9 @@ does not change `VERSION`.
 
 ## Non-goals
 
-No additional broker, Redis/Celery deployment, parallel preview workers,
-configurable concurrency, new frontend framework, montage format redesign,
-GPU pipeline, full processing dashboard, or guaranteed completion time.
+No additional broker, Redis/Celery deployment, configurable concurrency,
+new frontend framework, montage format redesign, GPU pipeline, full
+processing dashboard, or guaranteed completion time.
 Existing cached images keep working throughout backfill.
 
 ## Implementation and verification
@@ -306,6 +309,7 @@ the browser reconciles readiness and updates affected cards in place.
 
 Verified with Python 3.12: `./tests/run-all.sh --unit` ran 356 tests
 (five optional media tests skipped), with 91.4% `vdl.py` line coverage.
-The 22 scheduler tests include unattended preparation of 1,500 videos into
-3,000 assets with one active generator. All 83 relevant browser tests passed,
-as did the real-ffmpeg thumbnail/montage smoke test, including thread limits.
+The original 22 scheduler tests covered unattended preparation of 1,500 videos
+into 3,000 assets with one active generator. All 83 relevant browser tests
+passed, as did the real-ffmpeg thumbnail/montage smoke test, including thread
+limits.

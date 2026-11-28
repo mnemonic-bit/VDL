@@ -63,6 +63,71 @@ class EntryRemovalTest(AppCase):
             self.assertTrue(all(row['download_id'] is None for row in conn.execute('SELECT download_id FROM download_attempts WHERE work_id = ?', ('removeproto',))))
         self.assertFalse(any(name.startswith('.vdl-remove-') for name in os.listdir(self.download_dir)))
 
+    def test_unrelated_cached_thumbnail_can_be_read_while_delete_is_paused(self):
+        self.finished_file('other', 'Other.mp4')
+        removed_entry = vdl.db_get_download('removeproto')
+        removed_thumbnail = Path(vdl._thumbnail_path(removed_entry))
+        removed_montage = Path(vdl._preview_path(removed_entry))
+        other_thumbnail = Path(vdl._thumbnail_path(vdl.db_get_download('other')))
+        removed_thumbnail.write_bytes(b'removed-frame')
+        other_thumbnail.write_bytes(b'other-frame')
+        delete_client = self.authenticated_client()
+        thumbnail_client = self.authenticated_client()
+        payload = self.attempt()
+        anchored = threading.Event()
+        release_removal = threading.Event()
+        encoding = threading.Event()
+        release_encoding = threading.Event()
+        assets = vdl._get_asset_queue()
+        self.assertEqual(assets.register(removed_entry), {'thumbnail': 'ready', 'montage': 'queued'})
+
+        def checkpoint(phase, _operation):
+            if phase == 'anchor_created':
+                anchored.set()
+                self.assertTrue(release_removal.wait(10))
+
+        def generate(_source, destination):
+            encoding.set()
+            if not release_encoding.wait(10):
+                return False
+            Path(destination).write_bytes(b'generated-after-removal')
+            return True
+
+        with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint), \
+                mock.patch.object(vdl, 'generate_video_preview', side_effect=generate), \
+                ThreadPoolExecutor(max_workers=3) as pool:
+            generation = pool.submit(assets.step)
+            try:
+                self.assertTrue(encoding.wait(5), 'montage generation did not start')
+                removal = pool.submit(self.mutate, payload, delete_client)
+                try:
+                    self.assertTrue(anchored.wait(5), 'deletion did not reach anchor_created')
+                    url = '/api/thumbnail/other'
+                    with pool.submit(thumbnail_client.get, url, buffered=True).result(timeout=2) as response:
+                        self.assertEqual((response.status_code, response.data), (200, b'other-frame'))
+                        self.assertEqual(response.headers['Cache-Control'], 'private, no-cache')
+                        etag = response.headers['ETag']
+                        modified = response.headers['Last-Modified']
+                    with pool.submit(thumbnail_client.get, url, headers={'If-None-Match': etag}).result(timeout=2) as response:
+                        self.assertEqual(response.status_code, 304)
+                    with pool.submit(thumbnail_client.get, url, headers={'Range': 'bytes=6-10'}, buffered=True).result(timeout=2) as response:
+                        self.assertEqual((response.status_code, response.data), (206, b'frame'))
+                        self.assertEqual(response.headers['Content-Range'], 'bytes 6-10/11')
+                    self.assertFalse(removal.done())
+                finally:
+                    release_removal.set()
+                self.assertEqual(removal.result(timeout=5).status_code, 200)
+                self.assertFalse(removed_thumbnail.exists())
+            finally:
+                release_encoding.set()
+            self.assertTrue(generation.result(timeout=5))
+        self.assertFalse(removed_montage.exists())
+        self.assertFalse(list(removed_montage.parent.glob(removed_montage.name + '.*')))
+        self.assertTrue(other_thumbnail.exists())
+        with thumbnail_client.get(url) as response:
+            self.assertEqual(response.headers['ETag'], etag)
+            self.assertEqual(response.headers['Last-Modified'], modified)
+
     def test_restart_at_every_filesystem_and_publication_boundary(self):
         for index, phase in enumerate(('prepared', 'anchor_created', 'anchored', 'source_retired', 'retired', 'committed', 'retired_removed', 'anchor_removed', 'cleaned')):
             target = 'boundary' + str(index)

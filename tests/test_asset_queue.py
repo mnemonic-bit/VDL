@@ -225,7 +225,7 @@ class AssetQueueTests(unittest.TestCase):
         os.remove(entry['filename'])
         self.assertFalse(self.queue.step())
         self.assertEqual(self.rows(), [])
-        self.assertIsNone(self.queue._deferred_failure)
+        self.assertFalse(self.queue._deferred_failures)
 
     def test_identity_change_requeues_both_kinds_without_serving_stale_assets(self):
         entry = self.add('changed')
@@ -395,6 +395,64 @@ class AssetQueueTests(unittest.TestCase):
         self.queue.generate = self.generate
         self.queue.step()
         self.assertEqual(self.generated[-1], ('visible.mp4', 'thumbnail'))
+
+    def test_visible_thumbnail_generates_during_montage_with_two_task_limit(self):
+        background = self.add('background')
+        self.assertTrue(self.queue.step())
+        later = self.add('later')
+        visible = [self.add(name) for name in ('visible1', 'visible2')]
+        montage_started, release_montage = threading.Event(), threading.Event()
+        thumbnail_started, release_thumbnail = threading.Event(), threading.Event()
+        thumbnails_ready = threading.Event()
+        later_ready = threading.Event()
+        active = 0
+        maximum = 0
+        lock = threading.Lock()
+
+        def generate(kind, source, target):
+            nonlocal active, maximum
+            item = (os.path.basename(source), kind)
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            try:
+                if item == ('background.mp4', 'montage'):
+                    montage_started.set()
+                    release_montage.wait(5)
+                if item == ('visible1.mp4', 'thumbnail'):
+                    thumbnail_started.set()
+                    release_thumbnail.wait(5)
+                return self.generate(kind, source, target)
+            finally:
+                with lock:
+                    active -= 1
+
+        def notify(ids):
+            if all(os.path.exists(self.path(entry, 'thumbnail')) for entry in visible):
+                thumbnails_ready.set()
+            if later['id'] in ids and os.path.exists(self.path(later, 'montage')):
+                later_ready.set()
+
+        self.queue.generate = generate
+        self.queue.notify = notify
+        self.queue.start()
+        try:
+            self.assertTrue(montage_started.wait(3))
+            self.assertTrue(self.queue.replace_demand('user', 'tab', 1, [entry['id'] for entry in visible]))
+            self.assertTrue(thumbnail_started.wait(2), 'Visible thumbnail waited for the running montage')
+            self.assertEqual(self.queue.readiness_many(visible)[visible[1]['id']]['thumbnail'], 'queued')
+            release_thumbnail.set()
+            self.assertTrue(thumbnails_ready.wait(2), 'Visible thumbnails were not published during the montage')
+            self.assertFalse(os.path.exists(self.path(background, 'montage')))
+            self.assertFalse(os.path.exists(self.path(later, 'thumbnail')))
+        finally:
+            release_thumbnail.set()
+            release_montage.set()
+        self.assertTrue(later_ready.wait(3), 'Background generation did not resume after releasing the montage')
+        self.assertEqual(maximum, 2)
+        thread = self.queue.stop()
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.queue._thumbnail_thread.is_alive())
 
     def test_invalidation_blocks_stale_route_registration_before_row_deletion(self):
         entry = self.add('removed')

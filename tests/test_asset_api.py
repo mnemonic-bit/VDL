@@ -4,6 +4,7 @@ import os
 import json
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import vdl
@@ -103,6 +104,55 @@ class AssetApiTest(AppCase):
         self.assertEqual(self.generation_states(readiness), {"thumbnail": "queued", "montage": "queued"})
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         self.assertEqual(self.client.get("/api/preview/test0001").status_code, 202)
+
+    def test_cached_thumbnail_provenance_read_rejects_stale_records_and_invalidation(self):
+        source = self.finished_file()
+        entry = vdl.db_get_download("test0001")
+        with open(vdl._thumbnail_path(entry), "wb") as stream:
+            stream.write(b"cached image")
+        assets = vdl._get_asset_queue()
+        assets.register(entry)
+        with vdl.db() as conn:
+            self.assertTrue(assets.cached_thumbnail_ready(conn, entry))
+
+        with open(source, "ab") as stream:
+            stream.write(b"source changed")
+        with vdl._db_lock, vdl.db() as conn:
+            self.assertFalse(assets.cached_thumbnail_ready(conn, entry))
+            conn.execute("UPDATE generated_assets SET version=? WHERE download_id=? AND kind='thumbnail'",
+                         (1, entry["id"]))
+            self.assertFalse(assets.cached_thumbnail_ready(conn, entry))
+        assets.invalidate([entry["id"]])
+        with vdl.db() as conn:
+            self.assertFalse(assets.cached_thumbnail_ready(conn, entry))
+
+    def test_cached_thumbnail_rechecks_visibility_after_open_path_lookup(self):
+        vdl.db_create_user("asset-viewer", "viewer-password", "normal")
+        self.finished_file()
+        viewer = self.authenticated_client("asset-viewer", "viewer-password")
+        entry = vdl.db_get_download("test0001")
+        with open(vdl._thumbnail_path(entry), "wb") as stream:
+            stream.write(b"cached image")
+
+        entered = threading.Event()
+        resume = threading.Event()
+        asset_eligible = vdl._asset_eligible
+
+        def hold_eligibility(candidate):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return asset_eligible(candidate)
+
+        assets = vdl._get_asset_queue()
+        with mock.patch.object(vdl, "_asset_eligible", side_effect=hold_eligibility), ThreadPoolExecutor(max_workers=1) as pool:
+            with assets.publication_lock:
+                response = pool.submit(viewer.get, "/api/thumbnail/test0001")
+                try:
+                    self.assertTrue(entered.wait(2))
+                    vdl.db_set_download_visibility("test0001", "private")
+                finally:
+                    resume.set()
+                self.assertEqual(response.result(timeout=2).status_code, 404)
 
     def test_cached_montage_keeps_range_and_conditional_delivery(self):
         self.finished_file()

@@ -62,7 +62,7 @@
             "source_hints": [
                 {
                     "path": "asset_generation.py",
-                    "scope": "AssetGenerationQueue registration, demand, generation, and finalization"
+                    "scope": "AssetQueue registration, demand, bounded generation, and finalization"
                 },
                 {
                     "path": "vdl.py",
@@ -76,7 +76,8 @@
                 ],
                 "node": [],
                 "browser": [
-                    "tests/browser/asset-demand.spec.cjs"
+                    "tests/browser/asset-demand.spec.cjs",
+                    "tests/browser/library-thumbnails.spec.cjs"
                 ],
                 "media": [
                     "tests/integration/test_real_media.py"
@@ -864,7 +865,8 @@
                 "browser": [
                     "tests/browser/entry-removal-feedback.spec.cjs",
                     "tests/browser/action-errors.spec.cjs",
-                    "tests/browser/history-actions.spec.cjs"
+                    "tests/browser/history-actions.spec.cjs",
+                    "tests/browser/library-thumbnails.spec.cjs"
                 ],
                 "media": [
                     "tests/integration/test_real_media.py"
@@ -1137,6 +1139,7 @@
                     "tests/browser/attempt-history.spec.cjs",
                     "tests/browser/history-actions.spec.cjs",
                     "tests/browser/history-pagination.spec.cjs",
+                    "tests/browser/library-thumbnails.spec.cjs",
                     "tests/browser/tags.spec.cjs",
                     "tests/browser/clipboard.spec.cjs"
                 ],
@@ -1998,7 +2001,8 @@
                 "node": [],
                 "browser": [
                     "tests/browser/history-actions.spec.cjs",
-                    "tests/browser/asset-demand.spec.cjs"
+                    "tests/browser/asset-demand.spec.cjs",
+                    "tests/browser/library-thumbnails.spec.cjs"
                 ],
                 "media": [
                     "tests/integration/test_real_media.py"

@@ -1,5 +1,6 @@
 """Deterministic Flask fixture used only by the Playwright regression tier."""
 
+import base64
 import os
 import shutil
 import sys
@@ -25,15 +26,54 @@ upload_inspection_gate = threading.Event()
 upload_inspection_gate.set()
 bulk_clear_failure_ids = set()
 original_removal_checkpoint = vdl._removal_checkpoint
+asset_holds = {}
+fixture_thumbnail = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkK"
+    "DA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQ"
+    "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDASIAAhEBAxEB/8QA"
+    "FQABAQAAAAAAAAAAAAAAAAAAAAn/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAA"
+    "AAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJVAA//Z"
+)
+
+
+class AssetHold:
+    def __init__(self, target):
+        self.target = target
+        self.started = False
+        self.active = threading.Event()
+        self.release = threading.Event()
+
+    def wait(self):
+        # Removal can reach the checkpoint again for the next sidecar.
+        if self.started:
+            return
+        self.started = True
+        self.active.set()
+        try:
+            self.release.wait(15)
+        finally:
+            self.active.clear()
 
 
 def removal_checkpoint(phase, operation):
     if phase == "prepared" and operation["target_id"] in bulk_clear_failure_ids:
         raise OSError("Fixture cleanup unavailable")
+    hold = asset_holds.get("removal")
+    if hold and phase == "anchor_created" and operation["target_id"] == hold.target:
+        hold.wait()
     original_removal_checkpoint(phase, operation)
 
 
 vdl._removal_checkpoint = removal_checkpoint
+
+
+def generate_test_asset(kind, source, destination):
+    hold = asset_holds.get("montage")
+    if hold and kind == "montage" and os.path.basename(source) == hold.target:
+        hold.wait()
+    with open(destination, "wb") as output:
+        output.write(fixture_thumbnail if kind == "thumbnail" else b"cached-montage")
+    return True
 
 
 def inspect_uploaded_video(_path):
@@ -89,6 +129,28 @@ def test_bulk_clear_failure():
         bulk_clear_failure_ids.add(data["id"])
     else:
         bulk_clear_failure_ids.discard(data["id"])
+    return jsonify({"ok": True})
+
+
+@vdl.app.route("/__test__/asset-hold/<kind>", methods=["GET", "POST", "DELETE"])
+def test_asset_hold(kind):
+    if kind not in ("removal", "montage"):
+        return jsonify({"error": "Unknown asset hold"}), 404
+    if request.method == "GET":
+        hold = asset_holds.get(kind)
+        return jsonify({"active": hold is not None and hold.active.is_set()})
+    if request.method == "POST":
+        asset_holds[kind] = AssetHold(request.get_json()["target"])
+        if kind == "montage":
+            vdl._get_asset_queue().generate = generate_test_asset
+            vdl.start_asset_generation()
+    else:
+        hold = asset_holds.pop(kind, None)
+        if hold:
+            hold.release.set()
+        if kind == "montage":
+            vdl.stop_asset_generation()
+            vdl._get_asset_queue().generate = vdl._generate_asset
     return jsonify({"ok": True})
 
 
@@ -166,7 +228,7 @@ def test_row():
     if filename and data.get("thumbnail"):
         thumbnail_path = vdl._thumbnail_path(vdl.db_get_download(download_id))
         with open(thumbnail_path, "wb") as image:
-            image.write(b"\xff\xd8cached-frame\xff\xd9")
+            image.write(fixture_thumbnail if data["thumbnail"] == "decodable" else b"\xff\xd8cached-frame\xff\xd9")
     # Mark explicit fixture sidecars against the newly published source. Normal
     # publication registers work before these deterministic test bytes are added.
     for kind, flag in (("thumbnail", "thumbnail"), ("montage", "montage")):

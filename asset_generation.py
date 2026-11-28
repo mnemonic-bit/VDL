@@ -1,4 +1,4 @@
-"""Persistent, single-worker preparation of Library thumbnail and montage assets.
+"""Persistent preparation of Library thumbnail and montage assets.
 
 The queue keeps demand separate from enqueue order. Callers publish media first,
 then register it; a bounded startup reconciliation closes a missed-register gap.
@@ -50,14 +50,27 @@ class AssetQueue:
         # Removal uses the same order: publication guard, then database lock.
         self.publication_lock = threading.RLock()
         self._generation_lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
         self._service_lock = threading.Lock()
         self._wake = threading.Event()
+        self._thumbnail_wake = threading.Event()
         self._stop = threading.Event()
         self._thread = None
+        self._thumbnail_thread = None
+        self._montage_running = False
+        self._thumbnail_demand_until = 0
         self._foreground_count = 0
         self._scan_cursor = 0
         self._scan_done = False
-        self._deferred_failure = None
+        self._deferred_failures = {}
+
+    def _wake_workers(self):
+        self._wake.set()
+        self._wake_thumbnail_worker()
+
+    def _wake_thumbnail_worker(self):
+        if self._montage_running and self._thumbnail_demand_until > self.clock():
+            self._thumbnail_wake.set()
 
     @staticmethod
     def init_schema(conn):
@@ -278,7 +291,7 @@ class AssetQueue:
             # file subsequently placed at a legacy name cannot be retired.
             if blocking:
                 self.cache_retirement.discover(current)
-        self._wake.set()
+        self._wake_workers()
         self._maintenance_hint()
         return result
 
@@ -332,6 +345,26 @@ class AssetQueue:
             result[entry['id']] = states
         return result
 
+    def cached_thumbnail_ready(self, conn, entry):
+        """Check provenance for an already-open thumbnail without registering work."""
+        download_id = entry['id']
+        if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
+                        (download_id,)).fetchone():
+            return False
+        try:
+            source = self._identity(entry['filename'])
+        except OSError:
+            return False
+        records = conn.execute("SELECT version,source,state,attempts FROM generated_assets "
+                               "WHERE download_id=? AND kind='thumbnail'", (download_id,)).fetchall()
+        # Registration can discard a sidecar when an earlier record belongs
+        # to a different source. Leave that decision to the serialized path.
+        if any(row['source'] != source for row in records):
+            return False
+        current = next((row for row in records if row['version'] == self.versions['thumbnail']), None)
+        return (current is None or current['state'] == 'ready'
+                or (current['state'] == 'queued' and current['attempts'] == 0))
+
     def invalidate(self, ids, *, conn=None):
         """Block re-registration before deleting media and its owned sidecars."""
         ids = list(dict.fromkeys(ids))
@@ -348,7 +381,7 @@ class AssetQueue:
                                            (download_id,))
                         connection.execute('DELETE FROM asset_demands WHERE download_id=?',
                                            (download_id,))
-        self._wake.set()
+        self._wake_workers()
 
     def replace_demand(self, owner, tab, revision, ids, hovered=None, *, renew=True):
         """Replace one authenticated tab's temporary demand, rejecting stale revisions."""
@@ -397,19 +430,34 @@ class AssetQueue:
                                1 if kind == 'thumbnail' else (2 if download_id == hovered else 3), position)
                               for position, download_id in enumerate(ids)
                               for kind in self.versions])
-        self._wake.set()
+            if ids:
+                # A cleared tab may leave this hint behind until it expires.
+                # Dispatch still consults current demand in SQLite.
+                self._thumbnail_demand_until = max(self._thumbnail_demand_until,
+                                                   now + self.DEMAND_SECONDS)
+        self._wake_workers()
         return True
 
     def clear_owner(self, owner):
         with self.db_lock, self.db() as conn:
             conn.execute('DELETE FROM asset_demand_tabs WHERE owner=?', (str(owner),))
-        self._wake.set()
+        self._wake_workers()
 
-    def _candidate(self):
+    def _candidate(self, *, visible_thumbnails_only=False):
         now = self.clock()
         with self.db_lock, self.db() as conn:
             conn.execute('DELETE FROM asset_demand_tabs WHERE touched<=?',
                          (now - self.DEMAND_SECONDS,))
+            if visible_thumbnails_only:
+                row = conn.execute(
+                    "SELECT a.* FROM generated_assets a JOIN asset_demands d "
+                    "ON d.download_id=a.download_id AND d.kind=a.kind "
+                    "JOIN asset_demand_tabs t ON t.owner=d.owner AND t.tab=d.tab "
+                    "WHERE a.kind='thumbnail' AND a.version=? AND a.state='queued' AND a.retry_at<=? "
+                    "ORDER BY t.changed DESC,d.position,a.sequence LIMIT 1",
+                    (self.versions['thumbnail'], now),
+                ).fetchone()
+                return dict(row) if row else None
             # SQL excludes cooling upgrades before LIMIT, so a delayed oldest
             # task cannot hold the rest of the shared queue hostage.
             eligible = ("a.state='queued' AND a.retry_at<=? AND a.version=CASE a.kind "
@@ -486,6 +534,8 @@ class AssetQueue:
         changed = False
         published = False
         with self.publication_lock:
+            if self._shutdown:
+                return
             resolved = self._resolve(task['download_id'])
             with self.db_lock, self.db() as conn:
                 owned = conn.execute("SELECT 1 FROM generated_assets WHERE sequence=? AND token=? AND state='running'",
@@ -648,16 +698,17 @@ class AssetQueue:
         if len(rows) == self.BATCH_SIZE:
             self._recover_publications()
 
-    def _settle_deferred_failure(self):
-        if self._deferred_failure is None:
+    def _settle_deferred_failure(self, visible_thumbnails_only):
+        pending = self._deferred_failures.get(visible_thumbnails_only)
+        if pending is None:
             return
-        task, failure, failed_at = self._deferred_failure
+        task, failure, failed_at = pending
         if task['kind'] == 'montage':
             self._recover_publications()
             with self.db() as conn:
                 row = conn.execute('SELECT state FROM generated_assets WHERE sequence=?', (task['sequence'],)).fetchone()
             if row is None or row['state'] == 'ready':
-                self._deferred_failure = None
+                del self._deferred_failures[visible_thumbnails_only]
                 return
         exhausted = task['attempts'] >= 3
         delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
@@ -675,7 +726,7 @@ class AssetQueue:
                 self.maintenance.attempted(conn, task)
                 if exhausted:
                     self.maintenance.outcome(conn, task, 'failed')
-        self._deferred_failure = None
+        del self._deferred_failures[visible_thumbnails_only]
         self._maintenance_hint()
         if changed and exhausted:
             try:
@@ -684,20 +735,35 @@ class AssetQueue:
                 pass
 
     def step(self):
-        """Run at most one asset, also useful for deterministic queue tests."""
+        """Run one task in the general worker."""
         if not self._generation_lock.acquire(blocking=False):
             return False
         try:
-            if self._shutdown:
-                return False
-            self._settle_deferred_failure()
+            return self._step(visible_thumbnails_only=False)
+        finally:
+            self._generation_lock.release()
+
+    def _step(self, *, visible_thumbnails_only):
+        if self._shutdown:
+            return False
+        self._settle_deferred_failure(visible_thumbnails_only)
+        if not visible_thumbnails_only:
             self.maintenance.cleanup()
-            task = self._candidate()
+        with self._dispatch_lock:
+            if visible_thumbnails_only and (
+                not self._montage_running or self._thumbnail_demand_until <= self.clock()
+            ):
+                return False
+            task = self._candidate(visible_thumbnails_only=visible_thumbnails_only)
             if task is None:
                 return False
             task = self._claim(task)
             if task is None:
                 return True
+            if task['kind'] == 'montage':
+                self._montage_running = True
+                self._wake_thumbnail_worker()
+        try:
             generated, failure = False, ''
             try:
                 generated = bool(self.generate(task['kind'], task['entry']['filename'], task['temporary_path']))
@@ -708,7 +774,7 @@ class AssetQueue:
                 try:
                     self._finish(task, generated, failure)
                 except (OSError, sqlite3.Error) as exc:
-                    self._deferred_failure = (
+                    self._deferred_failures[visible_thumbnails_only] = (
                         task, f'{type(exc).__name__}: {exc}'[:240], self.clock(),
                     )
                     return True
@@ -726,7 +792,9 @@ class AssetQueue:
                     self._remove(path)
             return True
         finally:
-            self._generation_lock.release()
+            if task['kind'] == 'montage':
+                with self._dispatch_lock:
+                    self._montage_running = False
 
     def reconcile_batch(self):
         """Read a bounded collection slice; stat files outside the DB write lock."""
@@ -794,6 +862,7 @@ class AssetQueue:
                                     'ORDER BY sequence LIMIT ?', (self.BATCH_SIZE,)).fetchall()
         with self.db_lock, self.db() as conn:
             conn.execute('DELETE FROM asset_demand_tabs')
+            self._thumbnail_demand_until = 0
             self.maintenance.refresh(conn)
         self.maintenance.cleanup()
         self._maintenance_hint()
@@ -801,6 +870,7 @@ class AssetQueue:
     def _run(self):
         recovered = False
         while not self._stop.is_set():
+            self._wake.clear()
             try:
                 if not recovered:
                     self._recover()
@@ -811,18 +881,41 @@ class AssetQueue:
                 scanning = worked = False
             if not worked and not scanning:
                 self._wake.wait(1)
-                self._wake.clear()
+
+    def _run_visible_thumbnails(self):
+        # Reserve a second slot for visible thumbnails while the general
+        # worker is busy with a montage. Background dispatch keeps its own
+        # progress and fairness budget.
+        while not self._stop.is_set():
+            self._thumbnail_wake.clear()
+            if self._stop.is_set():
+                return
+            try:
+                worked = self._step(visible_thumbnails_only=True)
+            except (OSError, sqlite3.Error):
+                worked = False
+            if not worked:
+                has_demand = self._montage_running and self._thumbnail_demand_until > self.clock()
+                pending_failure = self._deferred_failures.get(True)
+                self._thumbnail_wake.wait(1 if has_demand or pending_failure else None)
 
     def start(self):
-        """Start quickly; reconciliation takes place on the one worker."""
+        """Start workers without waiting for reconciliation."""
         with self._service_lock:
-            if self._thread is not None and self._thread.is_alive():
+            if any(thread is not None and thread.is_alive()
+                   for thread in (self._thread, self._thumbnail_thread)):
                 return self._thread
+            # Recovery reclaims persisted attempts. Discard in-memory
+            # finalization work before either worker can observe it.
+            self._deferred_failures.clear()
             self._shutdown = False
             self._stop.clear()
             self._scan_cursor, self._scan_done = 0, False
             self._thread = threading.Thread(target=self._run, name='vdl-assets', daemon=True)
+            self._thumbnail_thread = threading.Thread(target=self._run_visible_thumbnails,
+                                                       name='vdl-visible-thumbnails', daemon=True)
             self._thread.start()
+            self._thumbnail_thread.start()
             return self._thread
 
     def stop(self):
@@ -830,13 +923,16 @@ class AssetQueue:
             self._shutdown = True
             self._stop.set()
             self._wake.set()
-            thread = self._thread
+            self._thumbnail_wake.set()
+            threads = (self._thread, self._thumbnail_thread)
         with self.db() as conn:
             campaign = self.maintenance._campaign(conn)
         if campaign is not None and campaign['state'] == 'running':
             with self.db_lock, self.db() as conn:
                 self.maintenance.pause(conn)
         self._maintenance_hint()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5)
-        return thread
+        deadline = time.monotonic() + 5
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=max(0, deadline - time.monotonic()))
+        return threads[0]
