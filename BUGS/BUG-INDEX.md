@@ -462,11 +462,9 @@ Issue 84 tracks queued rows that omit a title already fetched by the Download
 dialog. The Current Downloads API reproduces the missing title while the row
 is waiting for a download slot.
 
-Issue 85 tracks Download submissions that keep the dialog open until the
-server replies, then show a dismissible success message below the main video
-list. The dialog must close and add a pending row to Current Downloads on local
-queue admission. Requests must run or time out in the background without
-showing request feedback on the main view.
+Issue 85 was fixed locally in version `0.69.3`. The Download dialog closes on
+local admission. Current Downloads shows each pending request and its recovery
+controls. The Chromium and Firefox regressions passed.
 
 Issue 86 tracks fullscreen controls that disappear under the pointer during
 playback and stay visible when playback is paused or ended. It also specifies

@@ -175,11 +175,12 @@ retain their specialized contracts.
 
 [Feature 0058: New downloads](../FEATURES/feature-0058-durable-acceptance-for-new-downloads.md)
 adds `download.submit` in the independent `download-submission` domain.
-Starting feedback is synchronous and duplicate submission is guarded. Captured
-URL/options, newer editable drafts, probe generations, and dialog sessions stay
-separate. A correlated canonical acknowledgement maps one local request to its
-download, History attempt, and durable job without SSE or a collection read.
-The request never creates a playable placeholder or projects worker completion.
+Local admission closes the Download dialog and adds one pending row to Current
+Downloads. Captured URL/options stay independent of newer drafts and probe
+generations. A correlated canonical acknowledgement maps one local request to
+its download, History attempt, and durable job without waiting for SSE or a
+collection read. The drawer reconciles by server identity when it has both
+the acknowledgement and the authorized download snapshot.
 
 Creation, its single attempt, durable acceptance, and actor-scoped receipt commit
 together before dispatch through the existing worker-ownership boundary.
@@ -189,10 +190,10 @@ without dispatching a replacement attempt. Current and History reads expose the
 linked job while the shared ledger retains it. Receipts contain identities,
 not submitted URLs/options or credentials.
 
-Unknown outcomes retain an in-memory recovery summary with receipt checks and
-deliberate frozen-attempt replay. Matching reads never confirm acceptance;
-shared quotas, expiry, current authorization, active-job retention, and
-serialized expired-absence finality apply. Authentication and known deletion
+Unknown outcomes retain an in-memory drawer row with receipt checks and
+deliberate frozen-attempt replay. Collection content alone leaves the outcome
+unconfirmed. Shared quotas, expiry, current authorization, active-job retention,
+and serialized expired-absence finality apply. Authentication and known deletion
 fences cover callbacks and mapped identities. Unsupported servers retain
 truthful pending feedback and a read-only Current-downloads check without
 receipt recovery or replay. `VDL.downloadSubmissionMetrics()` exposes bounded,

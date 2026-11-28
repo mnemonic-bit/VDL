@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test');
-const { reset, openNewDownload } = require('./support.cjs');
+const { reset, openCurrent, openNewDownload } = require('./support.cjs');
 const { downloadAcceptance, downloadRejection } = require('./submission-support.cjs');
 
 test.beforeEach(async ({ page }) => reset(page));
@@ -16,7 +16,7 @@ test('Download control has rounded trailing corners, leading icon, and SVG favic
     await expect(page.locator('link[rel=icon]')).toHaveAttribute('href', /svg/);
 });
 
-test('Enter submits and clears the accepted URL without opening Current downloads', async ({ page }) => {
+test('Enter submits and clears the URL locally without opening Current Downloads', async ({ page }) => {
     let submitted;
     let submissions = 0;
     await page.route('**/api/download', async route => {
@@ -31,7 +31,7 @@ test('Enter submits and clears the accepted URL without opening Current download
     await expect(page.locator('#urlInput')).toHaveValue('');
     await expect(page.locator('#newDownloadDialog')).toBeHidden();
     await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
-    expect(submitted.url).toBe('https://fixture.invalid/enter');
+    await expect.poll(() => submitted?.url).toBe('https://fixture.invalid/enter');
     expect(submissions).toBe(1);
     await openNewDownload(page);
     await expect(page.locator('#downloadSubmit')).toBeDisabled();
@@ -39,7 +39,7 @@ test('Enter submits and clears the accepted URL without opening Current download
 });
 
 for (const mode of ['immediate', 'delayed', 'queued']) {
-    test(`pasted URL closes the dialog after ${mode} acceptance`, async ({ page }) => {
+    test(`pasted URL closes the dialog on admission with ${mode} acceptance`, async ({ page }) => {
         const delayed = mode === 'delayed';
         const queued = mode === 'queued';
         const url = 'https://fixture.invalid/pasted-download';
@@ -68,17 +68,15 @@ for (const mode of ['immediate', 'delayed', 'queued']) {
             await page.locator('#urlInput').press('Control+v');
             await expect(page.locator('#urlInput')).toHaveValue(url);
             await expect(page.locator('#downloadSubmit')).toBeEnabled();
+            const acknowledgement = page.waitForResponse(response => new URL(response.url()).pathname === '/api/download');
             await page.locator('#downloadSubmit').click();
             if (delayed) {
                 await expect.poll(() => Boolean(pendingDownload)).toBe(true);
-                await expect(page.locator('#currentBadge')).toHaveText('1');
-                await expect(page.locator('#newDownloadDialog')).toBeVisible();
-                // Equivalent input used to invalidate the submission's close
-                // callback despite leaving the submitted URL unchanged.
-                await page.locator('#urlInput').press('End');
-                await page.locator('#urlInput').press('Space');
+                await expect(page.locator('#newDownloadDialog')).toBeHidden();
+                await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
                 await pendingDownload();
             }
+            expect((await acknowledgement).status()).toBe(202);
             await expect(page.locator('#currentBadge')).toHaveText(queued ? '2' : '1');
             await expect(page.locator('#newDownloadDialog')).toBeHidden();
             await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
@@ -86,7 +84,12 @@ for (const mode of ['immediate', 'delayed', 'queued']) {
             expect(current).toHaveLength(queued ? 2 : 1);
             const accepted = current.find(row => row.url === url);
             expect(accepted).toBeTruthy();
-            if (queued) expect(accepted).toMatchObject({ status: 'starting', progress: 'Waiting for a download slot' });
+            if (queued) {
+                await expect.poll(async () => {
+                    const active = await (await page.request.get('/api/current-downloads')).json();
+                    return active.find(row => row.id === accepted.id)?.progress;
+                }).toBe('Waiting for a download slot');
+            }
             expect(submissions).toBe(1);
             await page.request.post('/__test__/release-downloads');
             await expect(page.locator('#historyList')).toContainText('pasted-download');
@@ -123,7 +126,7 @@ test('Escape closes New download without discarding its draft', async ({ page })
     await expect(page.locator('#urlInput')).toHaveValue(url);
 });
 
-test('rejected submission retains the form and reports the server error', async ({ page }) => {
+test('rejected submission retains the form values for recovery from Current Downloads', async ({ page }) => {
     await page.route('**/api/download', route => route.fulfill({
         status: 400,
         json: downloadRejection(route.request().postDataJSON(), 'fixture rejected the request'),
@@ -135,13 +138,16 @@ test('rejected submission retains the form and reports the server error', async 
     await page.locator('#optionsContainerSelect').selectOption('mp4');
     await page.locator('#optionsFilename').fill('keep-this-name');
     await page.locator('#downloadForm button[type=submit]').click();
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
+    await openCurrent(page);
+    const rejected = page.locator('#activeList [data-submission-state="rejected"]');
+    await expect(rejected).toContainText('fixture rejected the request');
+    await rejected.getByRole('button', { name: 'Use submitted input', exact: true }).click();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/rejected');
     await expect(page.locator('#optionsQualitySelect')).toHaveValue('bestvideo[height<=360]+bestaudio/best');
     await expect(page.locator('#optionsContainerSelect')).toHaveValue('mp4');
     await expect(page.locator('#optionsFilename')).toHaveValue('keep-this-name');
-    await expect(page.locator('#downloadSubmissionStatus')).toContainText('fixture rejected the request');
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
-    await page.locator('#downloadSubmissionStatus').getByRole('button', { name: 'Review input', exact: true }).click();
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#optionsContent')).toHaveAttribute('data-state', 'ready');
 });
@@ -160,15 +166,18 @@ test('a pending submission preserves selections and blocks repeated Enter and cl
     await page.locator('#optionsFilename').fill('chosen-name');
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(pendingDownload)).toBe(true);
-    await expect(page.locator('#downloadSubmit')).toBeDisabled();
-    await expect(page.locator('#optionsQualitySelect')).toHaveValue('bestvideo[height<=360]+bestaudio/best');
-    await expect(page.locator('#optionsFilename')).toHaveValue('chosen-name');
-    await page.locator('#urlInput').press('Enter');
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
+    expect(pendingDownload.request().postDataJSON()).toMatchObject({
+        format: 'bestvideo[height<=360]+bestaudio/best',
+        filename: 'chosen-name',
+    });
     await page.evaluate(() => { startDownload(); document.getElementById('downloadSubmit').click(); });
     expect(submissions).toBe(1);
     await pendingDownload.fulfill({ status: 400, json: downloadRejection(pendingDownload.request().postDataJSON(), 'Try again') });
-    await expect(page.locator('#downloadSubmissionStatus')).toContainText('Try again');
-    await page.locator('#downloadSubmissionStatus').getByRole('button', { name: 'Review input', exact: true }).click();
+    await openCurrent(page);
+    const rejected = page.locator('#activeList [data-submission-state="rejected"]');
+    await expect(rejected).toContainText('Try again');
+    await rejected.getByRole('button', { name: 'Use submitted input', exact: true }).click();
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#optionsFilename')).toHaveValue('chosen-name');
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
@@ -192,7 +201,7 @@ test('an invalid URL keeps the dialog open without submitting', async ({ page })
     expect(submissions).toBe(0);
 });
 
-test('editing the URL during submission keeps its newer draft and blocks another request', async ({ page }) => {
+test('editing a new draft while the prior submission is pending preserves the newer URL', async ({ page }) => {
     let pendingDownload;
     let submissions = 0;
     await page.route('**/api/download', route => {
@@ -204,12 +213,13 @@ test('editing the URL during submission keeps its newer draft and blocks another
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(pendingDownload)).toBe(true);
+    await openNewDownload(page);
     await page.locator('#urlInput').fill('https://fixture.invalid/new-draft');
     await expect(page.locator('#optionsFilename')).toHaveAttribute('placeholder', /new-draft/);
-    await expect(page.locator('#downloadSubmit')).toBeDisabled();
-    await page.evaluate(() => startDownload());
+    await expect(page.locator('#downloadSubmit')).toBeEnabled();
     expect(submissions).toBe(1);
     await pendingDownload.fulfill({ status: 202, json: downloadAcceptance(pendingDownload.request().postDataJSON(), 'accepted') });
+    await expect(page.locator('#activeList [data-download-id="accepted"]')).toHaveAttribute('data-submission-state', 'accepted');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/new-draft');
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
@@ -223,10 +233,12 @@ test('delayed acceptance preserves a reopened dialog even with the same URL', as
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(pendingDownload)).toBe(true);
-    await page.getByRole('button', { name: 'Close new download' }).click();
     await expect(page.locator('#newDownloadDialog')).toBeHidden();
     await openNewDownload(page);
+    await page.locator('#urlInput').fill('https://fixture.invalid/reopened');
+    await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await pendingDownload.fulfill({ status: 202, json: downloadAcceptance(pendingDownload.request().postDataJSON(), 'older-submission') });
+    await expect(page.locator('#activeList [data-download-id="older-submission"]')).toHaveAttribute('data-submission-state', 'accepted');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/reopened');
@@ -243,5 +255,5 @@ test('Enter from the ready filename field submits the selected name', async ({ p
     await page.locator('#optionsFilename').fill('keyboard-name');
     await page.locator('#optionsFilename').press('Enter');
     await expect(page.locator('#newDownloadDialog')).toBeHidden();
-    expect(payload.filename).toBe('keyboard-name');
+    await expect.poll(() => payload?.filename).toBe('keyboard-name');
 });

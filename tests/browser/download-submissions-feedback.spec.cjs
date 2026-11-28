@@ -1,8 +1,9 @@
 const { test, expect } = require('@playwright/test');
-const { reset, openCurrent, openNewDownload, switchAccount } = require('./support.cjs');
+const { reset, seed, openCurrent, closeCurrent, openNewDownload, switchAccount } = require('./support.cjs');
 const { downloadAcceptance, downloadRejection } = require('./submission-support.cjs');
 
-const status = page => page.locator('#downloadSubmissionStatus');
+const submissionRows = page => page.locator('#activeList [data-submission-state]');
+const acceptedRow = (page, id) => submissionRows(page).and(page.locator(`[data-download-id="${id}"]`));
 const summary = page => page.locator('#downloadSubmissionSummary');
 const recovery = (surface, action) => surface.locator(`[data-submission-recovery="${action}"]`);
 
@@ -21,8 +22,9 @@ async function gate(page, result = downloadAcceptance) {
     await page.route('**/api/download', async route => {
         const payload = route.request().postDataJSON();
         requests.push(payload);
+        const id = `accepted-${requests.length}`;
         await new Promise(resolve => releases.push(resolve));
-        return route.fulfill({ status: 202, json: result(payload, `accepted-${requests.length}`) });
+        return route.fulfill({ status: 202, json: result(payload, id) });
     });
     return { requests, releases };
 }
@@ -66,28 +68,109 @@ test('held submission renders within 50 ms, suppresses duplicates, and confirms 
     const local = await page.evaluate(() => {
         const before = performance.now();
         startDownload();
-        return { elapsed: performance.now() - before, text: document.getElementById('downloadReadinessStatus').textContent };
+        startDownload();
+        return {
+            elapsed: performance.now() - before,
+            dialogOpen: document.getElementById('newDownloadDialog').open,
+        };
     });
     expect(local.elapsed).toBeLessThan(50);
-    expect(local.text).toContain('Starting download');
+    expect(local.dialogOpen).toBe(false);
+    await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
     await testInfo.attach('local-feedback', { body: JSON.stringify({ local_feedback_ms: local.elapsed }), contentType: 'application/json' });
-    await expect(page.locator('#downloadSubmit')).toBeDisabled();
-    await page.locator('#urlInput').press('Enter');
-    await page.evaluate(() => startDownload());
+    await openCurrent(page);
+    await expect(submissionRows(page)).toHaveCount(1);
+    await expect(submissionRows(page)).toContainText('Waiting for server confirmation');
+    await expect(submissionRows(page)).toContainText('https://fixture.invalid/submission');
     await expect.poll(() => pending.requests.length).toBe(1);
     expect(pending.requests[0].client_mutation_id).toMatch(/^\d+-[a-f0-9]{32}$/);
     expect(pending.requests[0].filename).toBe('submitted-name');
     expect(pending.requests[0].expected_revision).toBeUndefined();
-    await expect(page.locator('[data-row-id="accepted-1"]')).toHaveCount(0);
     await releaseNext(pending);
-    await expect(page.locator('#newDownloadDialog')).toBeHidden();
-    await expect(summary(page)).toContainText(/accepted/i);
-    await expect(summary(page)).toHaveAttribute('data-download-id', 'accepted-1');
-    await expect(summary(page)).toHaveAttribute('data-job-id', 'accepted-1-job');
-    await expect(summary(page)).toHaveAttribute('data-attempt-id', 'accepted-1-attempt');
+    await expect(acceptedRow(page, 'accepted-1')).toContainText('Saved on server');
+    await expect(acceptedRow(page, 'accepted-1')).toHaveAttribute('data-job-id', 'accepted-1-job');
+    await expect(acceptedRow(page, 'accepted-1')).toHaveAttribute('data-attempt-id', 'accepted-1-attempt');
+    await expect(submissionRows(page)).toHaveCount(1);
     expect(reads).toHaveLength(0);
-    await expect(page.locator('[data-row-id="accepted-1"]')).toHaveCount(0);
-    await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
+    await closeCurrent(page);
+    await expect(summary(page)).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Dismiss', exact: true })).toHaveCount(0);
+});
+
+for (const firstSignal of ['acknowledgement', 'collection']) {
+    test(`a real submission converges after ${firstSignal} arrives first, then follows SSE worker updates`, async ({ page }) => {
+        await ready(page);
+        await page.request.post('/__test__/hold-downloads');
+        let accepted;
+        let release;
+        await page.route('**/api/download', async route => {
+            const response = await route.fetch();
+            expect(response.status()).toBe(202);
+            accepted = await response.json();
+            await new Promise(resolve => { release = resolve; });
+            return route.fulfill({ response });
+        });
+        await page.locator('#downloadSubmit').click();
+        await expect.poll(() => Boolean(release)).toBe(true);
+        await openCurrent(page);
+        const current = page.locator(`#activeList [data-row-id="${accepted.id}"]`);
+        const finished = page.locator(`#historyList [data-row-id="${accepted.id}"]`);
+        await expect(submissionRows(page)).toContainText('Waiting for server confirmation');
+        if (firstSignal === 'collection') {
+            await page.evaluate(() => fetchHistory());
+            await expect(current).toHaveCount(1);
+            await expect(submissionRows(page)).not.toContainText('Saved on server');
+        }
+
+        const acknowledgement = page.waitForResponse(response => new URL(response.url()).pathname === '/api/download');
+        release();
+        await (await acknowledgement).finished();
+        if (firstSignal === 'acknowledgement') {
+            await expect(acceptedRow(page, accepted.id)).toContainText('Saved on server');
+        } else {
+            await expect(current).toHaveCount(1);
+            await expect(submissionRows(page)).toHaveCount(0);
+        }
+
+        await page.unroute('**/api/events');
+        await page.evaluate(() => { connectEventStream(); });
+        await expect(current).toHaveCount(1);
+        await expect(submissionRows(page)).toHaveCount(0);
+        await page.request.post('/__test__/release-downloads');
+        await expect(current).toHaveCount(0);
+        await closeCurrent(page);
+        await expect(finished).toBeVisible();
+        await expect(finished).toHaveCount(1);
+        await expect(summary(page)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Dismiss', exact: true })).toHaveCount(0);
+    });
+}
+
+test('an empty Current Downloads read clears a saved placeholder only if it started after acknowledgement', async ({ page }) => {
+    await ready(page);
+    const pending = await gate(page);
+    let releaseRead;
+    let reads = 0;
+    await page.route('**/api/current-downloads', async route => {
+        if (++reads === 1) await new Promise(resolve => { releaseRead = resolve; });
+        return route.fulfill({ json: [] });
+    });
+    await page.locator('#downloadSubmit').click();
+    await openCurrent(page);
+    const olderRead = page.evaluate(() => fetchDownloadCollection('current'));
+    await expect.poll(() => Boolean(releaseRead)).toBe(true);
+
+    await releaseNext(pending);
+    const saved = acceptedRow(page, 'accepted-1');
+    await expect(saved).toContainText('Saved on server');
+    releaseRead();
+    await olderRead;
+    await expect(saved).toBeVisible();
+
+    await page.evaluate(() => fetchDownloadCollection('current'));
+    await expect(saved).toHaveCount(0);
+    await expect(page.locator('#currentEmpty')).toHaveText('No current downloads.');
+    expect(reads).toBe(2);
 });
 
 test('newer quality, container and filename drafts survive acceptance and retain focus', async ({ page }) => {
@@ -97,11 +180,14 @@ test('newer quality, container and filename drafts survive acceptance and retain
     const pending = await gate(page);
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => pending.requests.length).toBe(1);
+    await openNewDownload(page);
+    await page.locator('#urlInput').fill('https://fixture.invalid/newer-options');
     await expect(page.locator('#optionsFilename')).toBeEditable();
     await page.locator('#optionsQualitySelect').selectOption('');
     await page.locator('#optionsContainerSelect').selectOption('mp4');
     await page.locator('#optionsFilename').fill('newer-name');
     await releaseNext(pending);
+    await expect(acceptedRow(page, 'accepted-1')).toHaveAttribute('data-submission-state', 'accepted');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
     await expect(page.locator('#optionsFilename')).toHaveValue('newer-name');
@@ -117,6 +203,7 @@ test('a replacement URL and a late old probe cannot be cleared by an older accep
     const pending = await gate(page);
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => pending.requests.length).toBe(1);
+    await openNewDownload(page);
     let oldProbe;
     await page.route('**/api/probe', route => {
         if (route.request().postDataJSON().url.endsWith('/old-probe')) { oldProbe = route; return; }
@@ -129,6 +216,7 @@ test('a replacement URL and a late old probe cannot be cleared by an older accep
     await page.locator('#optionsFilename').fill('keep-new-options');
     await oldProbe.fulfill({ json: { title: 'Obsolete title', resolutions: ['360p'], containers: ['webm'] } });
     await releaseNext(pending);
+    await expect(acceptedRow(page, 'accepted-1')).toHaveAttribute('data-submission-state', 'accepted');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#newDownloadDialog')).toBeVisible();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/new-draft');
@@ -169,40 +257,135 @@ test('a queued download shows the replacement URL’s probed title after submiss
     await openCurrent(page);
     await expect(queued.locator('.download-summary-row')).toContainText('Waiting for a download slot');
     await expect(queued.locator('.item-title')).toHaveText('Rock & Roll <Live>');
+    await expect(queued).toHaveCount(1);
+    await expect(submissionRows(page)).toHaveCount(0);
 });
 
-test('close and reopen retains a pending request and an old acceptance cannot close the new dialog', async ({ page }) => {
+test('two submissions keep independent pending rows and captured options while both responses are held', async ({ page }) => {
     await ready(page);
     const pending = await gate(page);
+    await page.locator('#optionsQualitySelect').selectOption('bestvideo[height<=360]+bestaudio/best');
+    await page.locator('#optionsFilename').fill('first-submitted-name');
     await page.locator('#downloadSubmit').click();
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
     await expect.poll(() => pending.requests.length).toBe(1);
-    await page.getByRole('button', { name: 'Close new download' }).click();
-    await expect(summary(page)).toContainText(/Starting|waiting/i);
+
     await openNewDownload(page);
-    await expect(page.locator('#downloadSubmit')).toBeDisabled();
-    await releaseNext(pending);
+    await expect(page.locator('#urlInput')).toHaveValue('');
+    await page.locator('#urlInput').fill('https://fixture.invalid/second-submission');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
-    await expect(page.locator('#newDownloadDialog')).toBeVisible();
-    await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
-    await expect(page.locator('#urlInput')).toBeFocused();
+    await page.locator('#optionsContainerSelect').selectOption('mp4');
+    await page.locator('#optionsFilename').fill('second-submitted-name');
+    await page.locator('#downloadSubmit').click();
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
+    await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
+
+    await openCurrent(page);
+    await expect(submissionRows(page)).toHaveCount(2);
+    await expect(submissionRows(page).filter({ hasText: 'https://fixture.invalid/submission' })).toContainText('first-submitted-name');
+    await expect(submissionRows(page).filter({ hasText: 'https://fixture.invalid/second-submission' })).toContainText('second-submitted-name');
+    await expect.poll(() => pending.requests.length).toBe(2);
+    expect(pending.requests[0]).toMatchObject({
+        url: 'https://fixture.invalid/submission',
+        filename: 'first-submitted-name',
+        format: 'bestvideo[height<=360]+bestaudio/best',
+    });
+    expect(pending.requests[1]).toMatchObject({
+        url: 'https://fixture.invalid/second-submission',
+        filename: 'second-submitted-name',
+        format: expect.stringContaining('[ext=mp4]'),
+    });
+    expect(pending.requests[0].client_mutation_id).not.toBe(pending.requests[1].client_mutation_id);
+
+    await releaseNext(pending);
+    await expect(acceptedRow(page, 'accepted-1')).toContainText('Saved on server');
+    await expect(submissionRows(page).filter({ hasText: 'https://fixture.invalid/second-submission' })).toContainText('Waiting for server confirmation');
+    await releaseNext(pending);
+    await expect(acceptedRow(page, 'accepted-2')).toContainText('Saved on server');
 });
 
-test('definite validation rejection preserves input and requires review before a new attempt', async ({ page }) => {
+test('definite validation rejection retains input for explicit recovery in Current Downloads', async ({ page }) => {
     await ready(page);
     await page.locator('#optionsFilename').fill('recoverable-name');
     await page.route('**/api/download', route => route.fulfill({ status: 400, json: downloadRejection(route.request().postDataJSON(), '<img src=x onerror=alert(1)> invalid filename') }));
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('invalid filename');
-    await expect(status(page).locator('img')).toHaveCount(0);
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
+    await openCurrent(page);
+    await expect(submissionRows(page)).toHaveAttribute('data-submission-state', 'rejected');
+    await expect(submissionRows(page)).toContainText('invalid filename');
+    await expect(submissionRows(page)).toContainText('https://fixture.invalid/submission');
+    await expect(submissionRows(page).locator('img')).toHaveCount(0);
+    await expect(submissionRows(page)).not.toContainText('Saved on server');
+    await submissionRows(page).getByRole('button', { name: 'Use submitted input', exact: true }).click();
+    await expect(page.locator('#newDownloadDialog')).toBeVisible();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
     await expect(page.locator('#optionsFilename')).toHaveValue('recoverable-name');
-    await expect(page.locator('#newDownloadDialog')).toBeVisible();
-    await status(page).getByRole('button', { name: 'Review input', exact: true }).click();
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
 });
 
+test('local admission refusal keeps the submitted draft and explains the validation failure', async ({ page }) => {
+    await ready(page);
+    let writes = 0;
+    await page.route('**/api/download', route => { writes++; return route.abort(); });
+    const filename = 'x'.repeat(1025);
+    await page.locator('#optionsFilename').fill(filename);
+    await page.locator('#downloadSubmit').click();
+    await expect(page.locator('#newDownloadDialog')).toBeVisible();
+    await expect(page.locator('#downloadSubmissionStatus')).toContainText('download options are too long');
+    await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
+    await expect(page.locator('#optionsFilename')).toHaveValue(filename);
+    await expect(submissionRows(page)).toHaveCount(0);
+    expect(writes).toBe(0);
+});
+
+for (const outcome of ['acceptance', 'rejection', 'timeout']) {
+    test(`the Library stays scrollable with no submission controls while held and after ${outcome}`, async ({ page }) => {
+        await page.setViewportSize({ width: 740, height: 550 });
+        for (let index = 0; index < 8; index++) {
+            await seed(page, { id: `scroll0${index}`, status: 'finished', progress: '100%' });
+        }
+        await ready(page);
+        await expect(page.locator('#historyList [data-row-id]')).toHaveCount(8);
+        await page.clock.install();
+        await noReceipts(page);
+        let request;
+        await page.route('**/api/download', route => { request = route; });
+        await page.locator('#downloadSubmit').click();
+        await expect.poll(() => Boolean(request)).toBe(true);
+
+        const checkLibrary = async () => {
+            await expect(page.locator('#newDownloadDialog')).toBeHidden();
+            await expect(page.locator('#currentDownloadsDrawer')).toBeHidden();
+            await page.evaluate(() => window.scrollTo(0, 0));
+            await page.mouse.move(370, 400);
+            await page.mouse.wheel(0, 10000);
+            await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+            await expect(page.locator('#versionFooter')).toBeInViewport();
+            await expect(summary(page)).toHaveCount(0);
+            await expect(page.getByRole('button', { name: /^(Dismiss|Check request|Recover request|Resolve request|Use submitted input)$/ })).toHaveCount(0);
+            expect(await page.locator('body').innerText()).not.toMatch(/Waiting for server confirmation|Saved on server|Download request (accepted|not confirmed)|invalid filename/i);
+        };
+        await checkLibrary();
+
+        if (outcome === 'timeout') {
+            await page.clock.fastForward(30_100);
+        } else {
+            const payload = request.request().postDataJSON();
+            const accepted = outcome === 'acceptance';
+            await request.fulfill({
+                status: accepted ? 202 : 400,
+                json: accepted ? downloadAcceptance(payload) : downloadRejection(payload, 'invalid filename'),
+            });
+        }
+        await expect(submissionRows(page)).toHaveAttribute('data-submission-state', {
+            acceptance: 'accepted', rejection: 'rejected', timeout: 'unconfirmed',
+        }[outcome]);
+        await checkLibrary();
+    });
+}
+
 for (const fault of ['malformed success', 'server error', 'transport loss', 'wrong correlation', 'wrong job identity']) {
-    test(`${fault} retains unconfirmed status and blocks blind resubmission`, async ({ page }) => {
+    test(`${fault} shows an unconfirmed drawer row with explicit recovery`, async ({ page }) => {
         await ready(page);
         await noReceipts(page);
         let writes = 0;
@@ -217,18 +400,23 @@ for (const fault of ['malformed success', 'server error', 'transport loss', 'wro
                 json: fault === 'malformed success' || fault === 'server error' ? { id: 'ambiguous' } : body });
         });
         await page.locator('#downloadSubmit').click();
-        await expect(status(page)).toContainText('Download request not confirmed');
+        await expect(page.locator('#newDownloadDialog')).toBeHidden();
+        await openCurrent(page);
+        await expect(submissionRows(page)).toContainText('Download request not confirmed');
+        await expect(submissionRows(page)).toHaveAttribute('data-submission-state', 'unconfirmed');
+        await expect(submissionRows(page)).toContainText('https://fixture.invalid/submission');
+        await expect(submissionRows(page)).not.toContainText('Saved on server');
+        await expect(recovery(submissionRows(page), 'check')).toBeVisible();
+        await expect(recovery(submissionRows(page), 'replay')).toBeVisible();
+        await closeCurrent(page);
+        await openNewDownload(page);
+        await expect(page.locator('#urlInput')).toHaveValue('');
         await expect(page.locator('#downloadSubmit')).toBeDisabled();
-        await page.evaluate(() => startDownload());
         expect(writes).toBe(1);
-        await expect(recovery(status(page), 'check')).toBeVisible();
-        await expect(recovery(status(page), 'replay')).toBeVisible();
-        await page.getByRole('button', { name: 'Close new download' }).click();
-        await expect(summary(page)).toContainText('Download request not confirmed');
     });
 }
 
-test('missing receipts and matching Current reads do not confirm an unknown request or release its duplicate guard', async ({ page }) => {
+test('missing receipts and matching Current reads leave an unknown request unresolved', async ({ page }) => {
     await ready(page);
     await noReceipts(page);
     await page.route('**/api/download', async route => {
@@ -238,13 +426,13 @@ test('missing receipts and matching Current reads do not confirm an unknown requ
     });
     await page.request.post('/__test__/hold-downloads');
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('Download request not confirmed');
+    await expect(submissionRows(page)).toContainText('Download request not confirmed');
     await page.evaluate(() => fetchHistory());
-    await recovery(status(page), 'check').click();
-    await expect(status(page)).toContainText('Download request not confirmed');
-    await recovery(status(page), 'resolve').click();
-    await expect(page.locator('#downloadSubmit')).toBeDisabled();
-    await expect(status(page)).toContainText(/not confirmed|cannot|recovery/i);
+    await openCurrent(page);
+    await recovery(submissionRows(page), 'check').click();
+    await expect(submissionRows(page)).toContainText('Download request not confirmed');
+    await recovery(submissionRows(page), 'resolve').click();
+    await expect(submissionRows(page)).toHaveAttribute('data-submission-state', 'unconfirmed');
     expect(await (await page.request.get('/api/current-downloads')).json()).toHaveLength(1);
 });
 
@@ -265,14 +453,15 @@ for (const mode of ['check', 'replay']) {
         });
         const automaticCheck = page.waitForResponse(response => response.url().includes('/api/mutations/'));
         await page.locator('#downloadSubmit').click();
-        await expect(status(page)).toContainText('Download request not confirmed');
+        await expect(submissionRows(page)).toContainText('Download request not confirmed');
         await (await automaticCheck).finished();
         await drainCallbacks(page);
         if (mode === 'check') await page.unroute('**/api/mutations/*');
-        await recovery(status(page), mode).click();
-        await expect(summary(page)).toContainText(/accepted/i);
-        expect(acknowledgements[0].mutation.outcome).toBe('accepted');
+        await openCurrent(page);
+        await recovery(submissionRows(page), mode).click();
         const first = acknowledgements[0];
+        await expect(acceptedRow(page, first.id)).toContainText('Saved on server');
+        expect(first.mutation.outcome).toBe('accepted');
         if (mode === 'replay') {
             expect(requests).toHaveLength(2);
             expect(requests[1]).toEqual(requests[0]);
@@ -308,7 +497,7 @@ test('two intentional later submissions of the same URL have distinct mutation a
         await page.locator('#downloadSubmit').click();
         await expect(page.locator('#newDownloadDialog')).toBeHidden();
     }
-    expect(accepted).toHaveLength(2);
+    await expect.poll(() => accepted.length).toBe(2);
     expect(accepted[1].id).not.toBe(accepted[0].id);
     expect(accepted[1].mutation.id).not.toBe(accepted[0].mutation.id);
     expect(accepted[1].job.id).not.toBe(accepted[0].job.id);
@@ -322,11 +511,11 @@ test('slow acceptance explains waiting after five seconds and late acceptance st
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => pending.requests.length).toBe(1);
     await page.clock.fastForward(5100);
-    await expect(status(page)).toContainText(/Still waiting|taking longer/i);
+    await expect(submissionRows(page)).toContainText(/Still waiting|taking longer/i);
     await page.clock.fastForward(25100);
-    await expect(status(page)).toContainText('Download request not confirmed');
+    await expect(submissionRows(page)).toContainText('Download request not confirmed');
     await releaseNext(pending);
-    await expect(summary(page)).toContainText(/accepted/i);
+    await expect(acceptedRow(page, 'accepted-1')).toHaveAttribute('data-submission-state', 'accepted');
 });
 
 test('expired unknown request only releases after the server serializes final absence', async ({ page }) => {
@@ -335,14 +524,14 @@ test('expired unknown request only releases after the server serializes final ab
     await noReceipts(page);
     await page.route('**/api/download', route => route.abort('failed'));
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('Download request not confirmed');
+    await expect(submissionRows(page)).toContainText('Download request not confirmed');
     await page.clock.fastForward(24 * 60 * 60 * 1000 + 1000);
     await page.unroute('**/api/mutations/*');
     await noReceipts(page, true);
-    await recovery(status(page), 'check').click();
-    await recovery(status(page), 'resolve').click();
-    await expect(page.locator('#downloadSubmit')).toBeEnabled();
-    await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
+    await openCurrent(page);
+    await recovery(submissionRows(page), 'check').click();
+    await recovery(submissionRows(page), 'resolve').click();
+    await expect(submissionRows(page)).toHaveCount(0);
 });
 
 for (const denial of [401, 403]) {
@@ -361,9 +550,9 @@ for (const denial of [401, 403]) {
             await expect(summary(page)).toHaveCount(0);
         } else {
             await expect.poll(() => page.evaluate(() => tagMutations.hasPending())).toBe(false);
-            await expect(summary(page)).toBeHidden();
+            await expect(submissionRows(page)).toHaveCount(0);
         }
-        await expect(recovery(status(page), 'replay')).toHaveCount(0);
+        await expect(recovery(submissionRows(page), 'replay')).toHaveCount(0);
     });
 }
 
@@ -374,9 +563,11 @@ test('authentication reset fences an old accepted callback and clears submitted 
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => pending.requests.length).toBe(1);
     await page.evaluate(() => resetTagSession());
+    const acknowledgement = page.waitForResponse(response => new URL(response.url()).pathname === '/api/download');
     await releaseNext(pending);
+    await (await acknowledgement).finished();
     await drainCallbacks(page);
-    await expect(summary(page)).toBeHidden();
+    await expect(submissionRows(page)).toHaveCount(0);
     await expect(page.locator('#urlInput')).toHaveValue('');
     await expect(page.locator('#optionsFilename')).toHaveValue('');
     expect(await page.evaluate(() => tagMutations.hasPending())).toBe(false);
@@ -397,11 +588,11 @@ test('sign out and account switch cannot revive a submitted URL or an old respon
     });
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(release)).toBe(true);
-    await page.getByRole('button', { name: 'Close new download' }).click();
+    await expect(page.locator('#newDownloadDialog')).toBeHidden();
     await switchAccount(page, 'submission-next-account', 'next-password');
     release();
     await expect.poll(() => delivered).toBe(true);
-    await expect(summary(page)).toBeHidden();
+    await expect(submissionRows(page)).toHaveCount(0);
     expect(await page.evaluate(() => tagMutations.hasPending())).toBe(false);
     await openNewDownload(page);
     await expect(page.locator('#urlInput')).toHaveValue('');
@@ -432,15 +623,17 @@ test('legacy capability keeps immediate pending feedback and never offers receip
         return route.fulfill({ status: 500, json: {} });
     });
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('Starting download');
+    await openCurrent(page);
+    await expect(submissionRows(page)).toContainText('Waiting for server confirmation');
     await expect.poll(() => Boolean(release)).toBe(true);
     expect(payload.client_mutation_id).toBeUndefined();
     await page.evaluate(() => startDownload());
     expect(writes).toBe(1);
     release();
-    await expect(status(page)).toContainText('Download request not confirmed');
-    await expect(status(page)).toContainText(/cannot safely (replay|recover)/i);
-    await expect(recovery(status(page), 'replay')).toHaveCount(0);
+    await expect(submissionRows(page)).toContainText('Download request not confirmed');
+    await expect(submissionRows(page)).toContainText('The original may still complete');
+    await expect(recovery(submissionRows(page), 'current')).toBeVisible();
+    await expect(recovery(submissionRows(page), 'replay')).toHaveCount(0);
     expect(receipts).toHaveLength(0);
 });
 
@@ -454,15 +647,16 @@ for (const theme of ['light', 'dark']) {
         await noReceipts(page);
         await page.locator('#urlInput').focus();
         await page.locator('#urlInput').press('Enter');
-        await expect(status(page)).toContainText('Starting download');
-        await expect(status(page)).toHaveAttribute('role', 'status');
+        await openCurrent(page);
+        await expect(submissionRows(page)).toContainText('Waiting for server confirmation');
+        await expect(submissionRows(page).locator('[role="status"]')).toBeVisible();
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await releaseNext(pending);
-        await expect(status(page)).toContainText('Download request not confirmed');
-        const check = recovery(status(page), 'check');
+        await expect(submissionRows(page)).toContainText('Download request not confirmed');
+        const check = recovery(submissionRows(page), 'check');
         await check.focus();
         await check.press('Enter');
-        await expect(status(page)).toContainText('Download request not confirmed');
+        await expect(submissionRows(page)).toContainText('Download request not confirmed');
         await expect(check).toBeFocused();
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     });
@@ -483,6 +677,7 @@ test('a discovered committed download deleted before its acknowledgement cannot 
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(release)).toBe(true);
     expect(accepted.mutation.outcome).toBe('accepted');
+    await openNewDownload(page);
     await page.locator('#urlInput').fill('https://fixture.invalid/newer-after-delete');
     await expect(page.locator('#optionsFilename')).toBeEditable();
     await page.locator('#optionsFilename').fill('retain-after-deletion');
@@ -495,13 +690,15 @@ test('a discovered committed download deleted before its acknowledgement cannot 
     await page.evaluate(id => deleteDownload(id), accepted.id);
     await expect.poll(async () => (await page.request.get(`/api/downloads/${accepted.id}/editable-state`)).status()).toBe(404);
     await expect.poll(() => page.evaluate(id => tagState.isFenced(id), accepted.id)).toBe(true);
+    const acknowledgement = page.waitForResponse(response => new URL(response.url()).pathname === '/api/download');
     release();
+    await (await acknowledgement).finished();
     await drainCallbacks(page);
-    await expect(summary(page)).toBeHidden();
+    await expect(submissionRows(page)).toHaveCount(0);
     await expect(page.locator(`[data-row-id="${accepted.id}"]`)).toHaveCount(0);
     const receipt = await page.request.get(`/api/mutations/${accepted.mutation.id}`);
     expect(receipt.status()).toBe(404);
-    await expect(recovery(status(page), 'replay')).toHaveCount(0);
+    await expect(recovery(submissionRows(page), 'replay')).toHaveCount(0);
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/newer-after-delete');
     await expect(page.locator('#optionsFilename')).toHaveValue('retain-after-deletion');
     await expect(page.locator('#optionsFilename')).toBeFocused();
@@ -512,18 +709,21 @@ test('reload clears the in-memory operation and never replays a submitted URL or
     await noReceipts(page);
     await page.locator('#optionsFilename').fill('private-reload-name');
     let writes = 0;
-    await page.route('**/api/download', route => { writes++; return route.abort('failed'); });
+    await page.route('**/api/download', () => { writes++; });
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('Download request not confirmed');
+    await expect.poll(() => writes).toBe(1);
+    await openCurrent(page);
+    await expect(submissionRows(page)).toContainText('Waiting for server confirmation');
     page.once('dialog', dialog => dialog.accept());
     await page.reload();
     await expect.poll(() => page.evaluate(() => Boolean(tagCapabilities))).toBe(true);
-    await expect(summary(page)).toBeHidden();
+    await expect(submissionRows(page)).toHaveCount(0);
     expect(await page.evaluate(() => tagMutations.hasPending())).toBe(false);
     await openNewDownload(page);
     await expect(page.locator('#urlInput')).toHaveValue('');
     await expect(page.locator('#optionsFilename')).toHaveValue('');
     expect(writes).toBe(1);
+    expect(await (await page.request.get('/api/current-downloads')).json()).toHaveLength(0);
     const persisted = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
     expect(persisted).not.toContain('https://fixture.invalid/submission');
     expect(persisted).not.toContain('private-reload-name');
@@ -539,14 +739,17 @@ test('a rejected old request retains submitted options separately and restores t
     await page.route('**/api/download', route => { request = route; });
     await page.locator('#downloadSubmit').click();
     await expect.poll(() => Boolean(request)).toBe(true);
+    await openNewDownload(page);
     await page.locator('#urlInput').fill('https://fixture.invalid/newer-rejection-draft');
     await expect(page.locator('#optionsFilename')).toBeEditable();
     await page.locator('#optionsFilename').fill('keep-newer-name');
     await request.fulfill({ status: 400, json: downloadRejection(request.request().postDataJSON()) });
-    await expect(status(page)).toContainText('invalid');
+    await expect(submissionRows(page)).toContainText('invalid');
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/newer-rejection-draft');
     await expect(page.locator('#optionsFilename')).toHaveValue('keep-newer-name');
-    await status(page).getByRole('button', { name: 'Use submitted input', exact: true }).click();
+    await page.getByRole('button', { name: 'Close new download' }).click();
+    await openCurrent(page);
+    await submissionRows(page).getByRole('button', { name: 'Use submitted input', exact: true }).click();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await expect(page.locator('#optionsQualitySelect')).toHaveValue('bestvideo[height<=360]+bestaudio/best');
@@ -567,21 +770,22 @@ test('canonical quota refusal preserves input without unknown recovery and expli
         return route.fulfill({ status: 202, json: downloadAcceptance(payload, 'quota-next-operation') });
     });
     await page.locator('#downloadSubmit').click();
-    await expect(status(page)).toContainText('Too many mutations');
-    await expect(status(page)).toHaveAttribute('data-submission-state', 'rejected');
-    await expect(status(page)).not.toContainText('not confirmed');
-    await expect(recovery(status(page), 'replay')).toHaveCount(0);
-    await expect(recovery(status(page), 'check')).toHaveCount(0);
+    await openCurrent(page);
+    await expect(submissionRows(page)).toContainText('Too many mutations');
+    await expect(submissionRows(page)).toHaveAttribute('data-submission-state', 'rejected');
+    await expect(submissionRows(page)).not.toContainText('not confirmed');
+    await expect(recovery(submissionRows(page), 'replay')).toHaveCount(0);
+    await expect(recovery(submissionRows(page), 'check')).toHaveCount(0);
+    expect(receipts).toHaveLength(0);
+    await submissionRows(page).getByRole('button', { name: 'Use submitted input', exact: true }).click();
     await expect(page.locator('#urlInput')).toHaveValue('https://fixture.invalid/submission');
     await expect(page.locator('#optionsFilename')).toHaveValue('quota-preserved-name');
-    expect(receipts).toHaveLength(0);
-    await status(page).getByRole('button', { name: 'Review input', exact: true }).click();
     await expect(page.locator('#downloadSubmit')).toBeEnabled();
     await page.locator('#downloadSubmit').click();
     await expect(page.locator('#newDownloadDialog')).toBeHidden();
-    expect(requests).toHaveLength(2);
+    await expect.poll(() => requests.length).toBe(2);
     expect(requests[1].client_mutation_id).not.toBe(requests[0].client_mutation_id);
     expect(requests[1].url).toBe(requests[0].url);
     expect(requests[1].filename).toBe('quota-preserved-name');
-    await expect(summary(page)).toHaveAttribute('data-download-id', 'quota-next-operation');
+    await expect(acceptedRow(page, 'quota-next-operation')).toHaveAttribute('data-submission-state', 'accepted');
 });

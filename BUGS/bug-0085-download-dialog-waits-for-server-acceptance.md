@@ -2,7 +2,8 @@
 
 **Severity:** Medium
 
-**Status:** Open. Verified against commit `67f3c77` (version `0.69.0`) on 2026-11-28.
+**Status:** Fixed locally in version `0.69.3`. The original behavior was
+verified against commit `67f3c77` (version `0.69.0`) on 2026-11-28.
 
 ### Actual behavior
 
@@ -37,25 +38,36 @@ the local pending row optional. Bug 0059 fixed a draft race under the previous
 rule that the dialog closed on successful acceptance. The current requirement
 moves closure to local queue admission. [Feature 0058](../FEATURES/feature-0058-durable-acceptance-for-new-downloads.md#user-visible-behavior) · [Bug 0059](bug-0059-download-dialog-remains-open-after-submission.md)
 
-`submitDownloadRequest` already submits `download.submit` through the shared
-mutation coordinator on supported servers. The dialog stores a single
-`downloadSubmission` record, and the app neither projects that intent into
-Current Downloads nor lets another submission use the dialog while the record
-is unresolved. `finishDownloadSubmission` closes the dialog on acknowledgement.
-`renderDownloadSubmission` renders submission messages and controls in both the
-dialog and `#downloadSubmissionSummary`. The page summary sits above the footer
-and is visible when there is a submission message and the dialog is closed.
-The compatibility path starts a direct asynchronous POST and uses the same
-acknowledgement handler. [Submission and acknowledgement](../static/app.js#L1346) · [Notice rendering](../static/app.js#L1313) · [Page markup](../templates/index.html#L1044) · [Compatibility request](../static/app.js#L1397)
+The Download dialog used a single `downloadSubmission` record. The record
+blocked later submissions and stayed invisible in Current Downloads.
+`finishDownloadSubmission` closed the dialog on acknowledgement.
+`renderDownloadSubmission` showed feedback inside the dialog and above the
+footer under `#downloadSubmissionSummary`. The compatibility path used the
+same acknowledgement handler after a direct asynchronous POST.
 
 The reported symptoms require changes to client admission, row rendering,
 and reconciliation. The supported endpoint already saves the download, attempt,
 job and receipt before dispatching work. Its acknowledgement supplies the
 identities needed to mark the local row as saved. SSE change events trigger
-collection refreshes for worker updates. No server protocol change is indicated
-by this investigation. The broader requirement is for server-backed interactions
-to queue requests in the background. This report verifies the Download flow.
-[Server acceptance](../vdl.py#L9325) · [SSE reconciliation](../static/app.js#L11221) · [Shared requirements](../FEATURES/feature-0051-immediate-feedback-for-server-backed-interactions.md#queueing-and-conflict-behavior)
+collection refreshes for worker updates. The existing response supplies the
+identities needed to reconcile the Download dialog's submissions.
+[Server acceptance](../vdl.py#L9325) · [Shared requirements](../FEATURES/feature-0051-immediate-feedback-for-server-backed-interactions.md#queueing-and-conflict-behavior)
+
+### Fix
+
+The Download dialog closes as soon as the page admits the draft. Current
+Downloads shows the captured input and request status for each submission.
+The drawer also owns rejection and recovery controls. A local admission
+refusal keeps the draft in the dialog and explains the refusal there.
+[Local admission](../static/app.js#L1431)
+
+A correlated acknowledgement binds the pending row to the canonical download
+ID. If a collection arrives first, its worker row and the unconfirmed request
+can appear together until acknowledgement supplies the matching ID. A Current
+Downloads read started after acknowledgement retires the saved placeholder
+even if the worker has already left the active collection. Reload discards
+local requests and reads server state without replaying any submissions.
+[Current Downloads rendering](../static/app.js#L6774)
 
 ### Acceptance criteria
 
@@ -94,10 +106,17 @@ to queue requests in the background. This report verifies the Download flow.
 
 ### Verification
 
-- `passed` — Two existing Chromium checks in
-  `download-submissions-feedback.spec.cjs` passed with delayed responses. They
-  assert the current starting feedback, manual closure while pending, and an
-  accepted summary after the response. Update those expectations when adding
-  coverage for closure and row creation before acknowledgement.
-- `not_run` — The bottom-of-list browser reproduction and AC-6 were documented
-  from the user report and source review.
+- `failed` on the baseline — With the POST held, the Chromium regression
+  expected a closed dialog and found it open.
+- `passed` — The affected Chromium areas ran 233 cases. The submission
+  regressions covered AC-1 through AC-6, including both orders of arrival,
+  an empty Current Downloads read started before acknowledgement, and Library
+  scrolling after acceptance, rejection, and timeout.
+  [Submission regressions](../tests/browser/download-submissions-feedback.spec.cjs)
+- `passed` — Seven targeted Firefox cases covered immediate admission,
+  independent requests, stale and fresh reads, rejected input recovery, and
+  Library scrolling.
+- `passed` — The affected Python and Node areas ran 197 and 62 cases,
+  respectively. `python3 tests/run-area.py --check` passed.
+- `passed` — `./tests/run-all.sh --unit` reported 991 cases, with nine skips,
+  and 93.2% `vdl.py` line coverage on Python 3.12.

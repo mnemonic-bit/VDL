@@ -760,7 +760,7 @@
             "expands_to": []
         },
         "download-submissions": {
-            "summary": "URL request admission, options probing, immutable submission receipts, and form feedback.",
+            "summary": "URL request admission, options probing, immutable submission receipts, and Current Downloads feedback.",
             "source_hints": [
                 {
                     "path": "vdl.py",
@@ -768,7 +768,7 @@
                 },
                 {
                     "path": "static/app.js",
-                    "scope": "Download form probing, title capture, draft retention, and submission recovery"
+                    "scope": "Download form probing, title capture, draft retention, and Current Downloads submission rows and recovery"
                 },
                 {
                     "path": "static/mutations.js",

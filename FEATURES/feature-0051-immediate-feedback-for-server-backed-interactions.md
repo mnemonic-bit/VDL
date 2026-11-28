@@ -613,7 +613,9 @@ also confer no authority.
 - Unknown outcomes pause their conflict domain, with visible resolution actions;
   they do not freeze the application. Closing an error message does not mark an
   unresolved request successful. Keep a compact pending/error summary when
-  its originating surface is closed.
+  its originating surface is closed, except for new download requests. New
+  download requests retain feedback and recovery actions in their Current
+  Downloads rows. [Feature 0058](feature-0058-durable-acceptance-for-new-downloads.md#user-visible-behavior)
 - Clean settled coordinator entries and subscriptions when no view/recovery
   record needs them. Enforce queue/receipt quotas without dropping active work.
 - Reuse theme properties and the spinner animation. Limit rendering to affected

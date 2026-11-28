@@ -336,12 +336,12 @@ keep their specialized sequences.
 ### New-download acceptance
 
 Feature 0058 registers `download.submit` in the independent
-`download-submission` domain. Its affected surfaces are the Download dialog and
-an in-memory recovery summary. A stable local operation key identifies one
-submission; URL equality never identifies a job. The coordinator guards an
-unresolved submission while the UI retains newer URL/options drafts and dialog
-generations independently. Presentation describes delivery only and does not
-create a playable placeholder or project worker progress.
+`download-submission` domain. A stable local operation key identifies one
+submission and guards against repeating that operation. On local admission,
+the dialog closes and Current Downloads renders an in-memory row for the
+captured input. The UI keeps newer URL/options drafts and dialog generations
+independent of admitted requests. The drawer renders delivery status and
+recovery actions. Worker state comes from authorized server responses.
 
 The trusted descriptor sends `POST /api/download` with `client_mutation_id`,
 `url`, and optional `format`, `filename`, and `title`. The title comes from
@@ -365,10 +365,13 @@ a replacement attempt. Current and History snapshots expose the linked job.
 Recovery checks current session and target authorization, returns the same job,
 and reports its current execution status separately from acceptance. Deliberate
 replay uses the frozen request and original mutation ID. Shared retention,
-quotas, replay-window admission, and serialized expired-absence finality apply;
-matching collection reads never confirm an unknown submission. Authentication
-reset and known target unavailability fence obsolete callbacks. Upload and
-companion transports retain their specialized sequences.
+quotas, replay-window admission, and serialized expired-absence finality apply.
+Correlated acceptance maps the local row to the canonical download identity.
+If an authorized collection already has that identity, keep its worker state
+and coalesce the presentation. Collection content alone leaves the submission
+outcome unconfirmed. Authentication reset and known target unavailability
+fence obsolete callbacks. Upload and companion transports retain their
+specialized sequences.
 
 ### Upload ownership and publication
 

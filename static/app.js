@@ -1256,11 +1256,7 @@ checkHealth();
 function startDownload(event) {
     if (event) event.preventDefault();
     const url = urlInput.value.trim();
-    if (downloadSubmitting || probeState !== 'ready' || url !== probedUrl) return;
-    const generation = probeGeneration;
-    const dialogSession = newDownloadSession;
-    downloadSubmitting = true;
-    renderProbeState();
+    if (probeState !== 'ready' || url !== probedUrl) return;
     const selectedQuality = document.getElementById('optionsQualitySelect').value;
     const selectedContainer = document.getElementById('optionsContainerSelect').value;
     const customFilename = document.getElementById('optionsFilename').value;
@@ -1281,212 +1277,218 @@ function startDownload(event) {
         }
     }
     
-    for (const id of ['optionsQualitySelect', 'optionsContainerSelect', 'optionsFilename']) downloadOptionValues.set(id, document.getElementById(id).value);
     const value = { url, ...(finalFormat ? { format: finalFormat } : {}), ...(customFilename ? { filename: customFilename } : {}) };
     if (probedTitle.trim() && !/[\uD800-\uDFFF]/u.test(probedTitle)) {
         // Leave room for the mutation ID so a long source title cannot block submission.
         const body = JSON.stringify({ ...value, title: probedTitle, client_mutation_id: '0'.repeat(64) });
         if (new TextEncoder().encode(body).length <= 16384) value.title = probedTitle;
     }
-    submitDownloadRequest(value, {
-        generation, dialogSession, draftGeneration: downloadDraftGeneration,
-        fields: downloadOptionDraft(),
-    });
+    submitDownloadRequest(value, downloadOptionDraft());
 }
 
 function downloadOptionDraft() {
-    return { url: urlInput.value.trim(), quality: document.getElementById('optionsQualitySelect').value,
+    const quality = document.getElementById('optionsQualitySelect');
+    return { url: urlInput.value.trim(), quality: quality.value, qualityLabel: quality.selectedOptions[0]?.textContent,
         container: document.getElementById('optionsContainerSelect').value, filename: document.getElementById('optionsFilename').value };
 }
-function downloadSubmissionIntent() {
-    return downloadSubmission?.intentId ? tagMutations.status(downloadSubmission.intentId) : downloadSubmission?.legacy || null;
+
+function downloadSubmissionIntent(record) {
+    return record.legacy || tagMutations.status(record.intentId);
 }
-function resetDownloadSubmission(clearDraft = false) {
-    downloadSubmission?.timers?.forEach(clearTimeout);
-    const oldKey = downloadSubmission?.key;
-    downloadSubmission = null;
-    if (oldKey) tagState.writer.forgetSubmission(oldKey);
-    downloadSubmitting = false;
-    if (clearDraft) {
-        downloadDraftGeneration++;
-        // Authentication changes discard the private draft and invalidate old probes.
-        urlInput.value = '';
-        invalidateProbe();
-        updateUrlClear();
+
+function compatibilityDownloadSubmissions() {
+    return [...downloadSubmissions.values()].filter(record => record.legacy)
+        .map(record => ({ ...record.legacy, kind: 'download.submit' }));
+}
+
+function forgetDownloadSubmission(record) {
+    downloadSubmissions.delete(record.key);
+    record.timers.forEach(clearTimeout);
+    if (record.intentId) tagState.writer.forgetSubmission(record.key);
+}
+
+function resetDownloadSubmissions() {
+    for (const record of downloadSubmissions.values()) forgetDownloadSubmission(record);
+    // Authentication changes discard the private draft and invalidate old probes.
+    downloadDraftGeneration++;
+    urlInput.value = '';
+    invalidateProbe();
+    updateUrlClear();
+    showDownloadAdmissionError('');
+}
+
+function showDownloadAdmissionError(message) {
+    const node = document.getElementById('downloadSubmissionStatus');
+    node.textContent = message;
+    node.hidden = !message;
+}
+
+function renderDownloadSubmissionRow(record) {
+    const entry = downloadSubmissionIntent(record);
+    const job = record.accepted;
+    const status = job ? 'accepted' : entry.status;
+    const button = (action, label) => `<button type="button" data-submission-recovery="${action}">${label}</button>`;
+    let actions = '';
+    if (status === 'unconfirmed') {
+        actions = entry.legacy ? button('current', 'Refresh Current downloads')
+            : button('check', 'Check request') + button('replay', 'Recover request') + button('resolve', 'Resolve request');
+    } else if (status === 'rejected' || status === 'conflicted') {
+        actions = button('restore', 'Use submitted input') + button('remove', 'Remove request');
     }
-    renderDownloadSubmission();
+    const fields = record.fields;
+    const title = record.value.title || fields.url;
+    const message = job ? 'Saved on server' : entry.message || 'Waiting for server confirmation.';
+    const options = [fields.quality && fields.qualityLabel, fields.container.toUpperCase(), fields.filename].filter(Boolean);
+    return `<div class="history-item download-submission-row" data-row-id="${escapeAttr(job?.download_id || record.key)}"
+        data-submission-key="${record.key}" data-submission-state="${status}"${job ? ` data-download-id="${escapeAttr(job.download_id)}" data-job-id="${escapeAttr(job.id)}" data-attempt-id="${escapeAttr(job.attempt_id)}"` : ''}>
+        <div class="item-title">${escapeHtml(title)}</div>
+        ${record.value.title ? `<div class="meta">${escapeHtml(fields.url)}</div>` : ''}
+        ${options.length ? `<div class="meta">${escapeHtml(options.join(' · '))}</div>` : ''}
+        <div class="download-command-message">
+            <span role="status" aria-atomic="true">${escapeHtml(message)}</span>${actions}
+        </div>
+    </div>`;
 }
-function downloadSubmissionText(entry) {
-    if (downloadSubmission?.accepted) return downloadSubmission.accepted.status === 'interrupted'
-        ? 'Download request accepted; work was interrupted. Review Current downloads to resume or retry.'
-        : 'Download request accepted. Worker status updates separately.';
-    return entry?.message || 'Starting download…';
-}
-function renderDownloadSubmission() {
-    const entry = downloadSubmissionIntent();
-    const active = !!entry && ['queued', 'sending', 'unconfirmed', 'conflicted'].includes(entry.status);
-    downloadSubmitting = active;
-    const button = (mode, label) => `<button type="button" data-submission-recovery="${mode}">${label}</button>`;
-    const actions = entry?.status === 'unconfirmed' ? (entry.legacy ? button('current', 'Check Current downloads') : button('check', 'Check request') + button('replay', 'Recover request') + button('resolve', 'Resolve request'))
-        : entry?.status === 'rejected' ? button('restore', 'Use submitted input') + button('resolve', 'Review input')
-        : downloadSubmission?.accepted ? button('dismiss', 'Dismiss') : '';
-    const text = downloadSubmission ? downloadSubmissionText(entry) : '';
-    const html = text ? `<span>${escapeHtml(text)}</span>${actions}` : '';
-    for (const id of ['downloadSubmissionStatus', 'downloadSubmissionSummary']) {
-        const node = document.getElementById(id);
-        if (!node) continue;
-        if (node.innerHTML !== html) node.innerHTML = html;
-        node.hidden = !text;
-        node.dataset.submissionState = downloadSubmission?.accepted ? 'accepted' : entry?.status || '';
-        node.dataset.downloadId = downloadSubmission?.accepted?.download_id || '';
-        node.dataset.jobId = downloadSubmission?.accepted?.id || '';
-        node.dataset.attemptId = downloadSubmission?.accepted?.attempt_id || '';
-    }
-    const summary = document.getElementById('downloadSubmissionSummary');
-    if (summary) summary.hidden = !text || document.getElementById('newDownloadDialog').open;
+
+function refreshDownloadSubmissions(active = null) {
+    const entries = [...downloadSubmissions.values()].map(downloadSubmissionIntent).filter(Boolean);
+    const all = mutationDiagnosticIntents();
     for (const [field, states] of [['pending', ['queued', 'sending', 'unconfirmed', 'conflicted']], ['unconfirmed', ['unconfirmed']], ['conflicted', ['conflicted']]]) {
-        downloadSubmissionMetrics[field] = states.includes(entry?.status) ? 1 : 0;
+        downloadSubmissionMetrics[field] = entries.filter(entry => states.includes(entry.status)).length;
+        mutationMetrics[field] = all.filter(entry => states.includes(entry.status)).length;
     }
-    renderProbeState();
+    renderCurrentDownloadRows(active);
 }
+
 function finishDownloadSubmission(record, job) {
-    if (downloadSubmission !== record) return;
-    record.timers?.forEach(clearTimeout);
+    record.timers.forEach(clearTimeout);
     record.accepted = job;
     record.legacy = null;
-    downloadSubmitting = false;
-    if (record.generation === probeGeneration && record.dialogSession === newDownloadSession
-            && record.draftGeneration === downloadDraftGeneration
-            && JSON.stringify(record.fields) === JSON.stringify(downloadOptionDraft())) {
-        urlInput.value = '';
-        invalidateProbe();
-        updateUrlClear();
-        if (optionsDetails && !optionsOpenedManually) setOptionsOpen(false);
-        closeNewDownload();
+    // Use the server identity to keep the same card when its worker row arrives.
+    const list = document.getElementById('activeList');
+    const pending = list.querySelector(`[data-row-id="${record.key}"]`);
+    if (pending && !list.querySelector(`[data-row-id="${CSS.escape(job.download_id)}"]`)) {
+        pending.setAttribute('data-row-id', job.download_id);
+        if (_renderedActiveIds.delete(record.key)) _renderedActiveIds.add(job.download_id);
     }
-    renderDownloadSubmission();
+    refreshDownloadSubmissions();
 }
+
 function handleDownloadSubmissionEvent(event) {
-    const record = downloadSubmission;
-    if (!record || record.intentId && record.intentId !== event.intentId) return;
-    if (!record.intentId) record.intentId = event.intentId;
-    if (event.outcome === 'confirmed') {
-        const job = tagMutations.status(event.intentId)?.acceptedJob;
-        if (job) finishDownloadSubmission(record, job);
-    } else {
-        renderDownloadSubmission();
-    }
     if (event.outcome === 'reconciliation') downloadSubmissionMetrics.reconciliationReads++;
+    if (event.outcome !== 'confirmed') return;
+    const intent = tagMutations.status(event.intentId);
+    const record = downloadSubmissions.get(intent?.targetId);
+    if (record && intent.acceptedJob) finishDownloadSubmission(record, intent.acceptedJob);
 }
-function submitDownloadRequest(value, draft) {
+
+function submitLegacyDownload(record, started) {
+    record.legacy = { status: 'sending', message: '', legacy: true };
+    for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.submissions++;
+    const epoch = tagSessionEpoch;
+    const current = () => downloadSubmissions.get(record.key) === record && epoch === tagSessionEpoch;
+    const unknown = () => {
+        if (!current()) return;
+        if (record.legacy.status !== 'unconfirmed') {
+            for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.unconfirmedOutcomes++;
+        }
+        record.legacy.status = 'unconfirmed';
+        record.legacy.message = 'Download request not confirmed. The original may still complete. Refresh Current downloads to check for it.';
+        refreshDownloadSubmissions();
+    };
+    record.timers = [setTimeout(() => {
+        if (!current() || record.legacy.status !== 'sending') return;
+        record.legacy.message = 'Still waiting for download request confirmation.';
+        refreshDownloadSubmissions();
+    }, 5000), setTimeout(unknown, 30000)];
+    Promise.resolve().then(async () => {
+        if (!current()) return;
+        const response = await apiFetch('/api/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record.value) });
+        const body = await response.json().catch(() => null);
+        if (!current()) return;
+        const acceptedId = response.ok && typeof body?.id === 'string' && body.id;
+        if ([401, 403].includes(response.status) || (acceptedId && tagState.isFenced(acceptedId))) {
+            forgetDownloadSubmission(record);
+            refreshDownloadSubmissions();
+        } else if (acceptedId) {
+            for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) {
+                metrics.acknowledgements++;
+                metrics.latestAcknowledgementMs = performance.now() - started;
+            }
+            finishDownloadSubmission(record, { id: '', download_id: acceptedId, attempt_id: '' });
+            fetchHistory();
+        } else if ([400, 409, 413, 422, 429].includes(response.status)) {
+            record.legacy.status = 'rejected';
+            record.legacy.message = 'Download request refused. Review the retained input before submitting again.';
+            for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.rejectedOutcomes++;
+            refreshDownloadSubmissions();
+        } else {
+            unknown();
+        }
+    }).catch(unknown).finally(() => record.timers.forEach(clearTimeout));
+}
+
+function submitDownloadRequest(value, fields) {
     const started = performance.now();
-    if (downloadSubmission?.intentId && !tagMutations.resolve(downloadSubmission.intentId)) {
-        // A confirmed operation has already left the coordinator; unresolved
-        // acceptance must retain its identity until explicit recovery settles it.
-        if (tagMutations.status(downloadSubmission.intentId)) { renderDownloadSubmission(); return; }
+    if (downloadSubmissions.size >= 128) {
+        showDownloadAdmissionError('Too many download requests. Resolve existing requests before adding more.');
+        return;
     }
-    downloadSubmission?.timers?.forEach(clearTimeout);
-    const oldKey = downloadSubmission?.key;
-    downloadSubmission = null;
-    if (oldKey) tagState.writer.forgetSubmission(oldKey);
-    const record = { ...draft, value, key: `submission:${++downloadSubmissionSequence}`, timers: [] };
-    downloadSubmission = record;
+    const record = { value, fields, key: `submission:${++downloadSubmissionSequence}`, timers: [] };
     if (tagCapabilities?.mutation_protocol === 1 && tagCapabilities.actions?.includes('download.submit')) {
         tagState.acceptDownload({ id: record.key, submission_revision: '0', submission: null });
-        const result = tagMutations.submit({ kind: 'download.submit', targetId: record.key, value, viewToken: draft.dialogSession });
+        const result = tagMutations.submit({ kind: 'download.submit', targetId: record.key, value, viewToken: newDownloadSession });
         if (!result.accepted) {
-            record.legacy = { status: 'rejected', message: result.message, legacy: true };
-            renderDownloadSubmission();
+            tagState.writer.forgetSubmission(record.key);
+            showDownloadAdmissionError(result.message);
             return;
         }
         record.intentId = result.intentId;
     } else {
-        record.legacy = { status: 'sending', message: 'Starting download…', legacy: true };
-        for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.submissions++;
-        const epoch = tagSessionEpoch;
-        const current = () => downloadSubmission === record && epoch === tagSessionEpoch;
-        const unknown = () => {
-            if (!current()) return;
-            if (record.legacy.status !== 'unconfirmed') for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.unconfirmedOutcomes++;
-            record.legacy.status = 'unconfirmed';
-            record.legacy.message = 'Download request not confirmed. This server cannot safely recover it. Check Current downloads, then reload to intentionally start a separate request; the original may still complete.';
-            renderDownloadSubmission();
-        };
-        record.timers = [setTimeout(() => {
-            if (!current() || record.legacy?.status !== 'sending') return;
-            record.legacy.message = 'Still waiting for download request confirmation.';
-            renderDownloadSubmission();
-        }, 5000), setTimeout(unknown, 30000)];
-        Promise.resolve().then(() => {
-            if (!current()) return;
-            return apiFetch('/api/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
-        }).then(async response => {
-            if (!response) return;
-            const body = await response.json().catch(() => null);
-            if (!current()) return;
-            if ([401, 403].includes(response.status)) { resetDownloadSubmission(); return; }
-            if (response.ok && typeof body?.id === 'string' && body.id) {
-                if (tagState.isFenced(body.id)) { resetDownloadSubmission(); return; }
-                for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) { metrics.acknowledgements++; metrics.latestAcknowledgementMs = performance.now() - started; }
-                finishDownloadSubmission(record, { id: '', download_id: body.id, attempt_id: '', status: 'accepted' });
-                fetchHistory();
-            } else if ([400, 409, 413, 422, 429].includes(response.status)) {
-                record.legacy.status = 'rejected';
-                record.legacy.message = 'Download request refused. Review the retained input before submitting again.';
-                for (const metrics of [downloadSubmissionMetrics, mutationMetrics]) metrics.rejectedOutcomes++;
-                renderDownloadSubmission();
-            } else unknown();
-        }).catch(unknown).finally(() => record.timers.forEach(clearTimeout));
+        submitLegacyDownload(record, started);
     }
-    renderDownloadSubmission();
+    downloadSubmissions.set(record.key, record);
+    showDownloadAdmissionError('');
+    urlInput.value = '';
+    invalidateProbe();
+    updateUrlClear();
+    if (!optionsOpenedManually) setOptionsOpen(false);
+    closeNewDownload();
+    refreshDownloadSubmissions();
     downloadSubmissionMetrics.latestLocalFeedbackMs = Math.max(0, performance.now() - started);
     mutationMetrics.latestLocalFeedbackMs = downloadSubmissionMetrics.latestLocalFeedbackMs;
 }
-document.addEventListener('click', async event => {
+
+function restoreDownloadSubmissionInput(fields) {
+    closeCurrentDownloads();
+    openNewDownload();
+    urlInput.value = fields.url;
+    scheduleProbe(fields.url, 0);
+    document.getElementById('optionsFilename').value = fields.filename;
+    downloadDraftGeneration++;
+    downloadRestoredOptions = { fields, generation: probeGeneration, draftGeneration: downloadDraftGeneration, dialogSession: newDownloadSession };
+    updateUrlClear();
+}
+
+document.getElementById('activeList').addEventListener('click', async event => {
     const button = event.target.closest('[data-submission-recovery]');
-    const record = downloadSubmission;
-    if (!button || !record) return;
+    const record = button && downloadSubmissions.get(button.closest('[data-submission-key]').dataset.submissionKey);
+    if (!record) return;
     const action = button.dataset.submissionRecovery;
-    const entry = downloadSubmissionIntent();
-    if (action === 'current' && entry?.legacy) {
-        closeNewDownload();
-        openCurrentDownloads();
+    if (action === 'current') {
         downloadSubmissionMetrics.reconciliationReads++;
         await fetchHistory();
-        return;
-    }
-    if (action === 'check' || action === 'replay') {
+    } else if (action === 'check' || action === 'replay') {
         await tagMutations.recover(record.intentId, action === 'replay' ? { replay: true } : {});
     } else {
-        if (action !== 'dismiss' && (record.legacy ? entry?.status !== 'rejected' : entry && !tagMutations.resolve(record.intentId))) {
-            announceTagStatus('The original download request may still complete. Check its status before submitting again.');
+        if (!record.legacy && !tagMutations.resolve(record.intentId)) {
+            showActionError('The original download request may still complete. Check its status before submitting again.');
             return;
         }
-        if (action === 'restore') {
-            openNewDownload();
-            const fields = record.fields;
-            if (urlInput.value !== fields.url || probedUrl !== fields.url.trim()) {
-                urlInput.value = fields.url;
-                scheduleProbe(fields.url.trim(), 0);
-            }
-            // Restore only choices available in the current probe; a new URL
-            // must finish its own probe before its options can be selected.
-            for (const [id, value] of [['optionsQualitySelect', fields.quality], ['optionsContainerSelect', fields.container]]) {
-                const select = document.getElementById(id);
-                if ([...select.options].some(option => option.value === value)) select.value = value;
-            }
-            document.getElementById('optionsFilename').value = fields.filename;
-            downloadDraftGeneration++;
-            downloadRestoredOptions = { fields, generation: probeGeneration, draftGeneration: downloadDraftGeneration, dialogSession: newDownloadSession };
-            updateUrlClear();
-        }
-        record.timers.forEach(clearTimeout);
-        downloadSubmission = null;
-        tagState.writer.forgetSubmission(record.key);
-        downloadSubmitting = false;
-        if (action === 'resolve') openNewDownload();
+        forgetDownloadSubmission(record);
+        refreshDownloadSubmissions();
+        if (action === 'restore') restoreDownloadSubmissionInput(record.fields);
     }
-    renderDownloadSubmission();
 });
 
 let probeTimeout;
@@ -1496,15 +1498,13 @@ let probeGeneration = 0;
 let probeState = 'empty';
 let probedUrl = '';
 let probedTitle = '';
-let downloadSubmitting = false;
 let downloadDraftGeneration = 0;
 let downloadRestoredOptions = null;
-let downloadSubmission = null;
+const downloadSubmissions = new Map();
 let downloadSubmissionSequence = 0;
 const urlInput = document.getElementById('urlInput');
 const urlClear = document.getElementById('urlClear');
 const optionsDetails = document.querySelector('#optionsContainer details');
-const downloadOptionValues = new Map();
 
 function updateUrlClear() {
     urlClear.style.display = urlInput.value ? '' : 'none';
@@ -1515,7 +1515,7 @@ function renderProbeState() {
     const ready = probeState === 'ready';
     const content = document.getElementById('optionsContent');
     const overlay = document.getElementById('optionsOverlay');
-    content.dataset.state = downloadSubmitting ? 'submitting' : probeState;
+    content.dataset.state = probeState;
     content.setAttribute('aria-busy', String(checking));
     overlay.classList.toggle('hidden', probeState === 'ready');
     document.getElementById('optionsSpinner').hidden = !checking;
@@ -1531,7 +1531,7 @@ function renderProbeState() {
     // Keep the live region outside the busy options region, and avoid repeating
     // Checking announcements for each keystroke during the debounce.
     const status = document.getElementById('downloadReadinessStatus');
-    const message = downloadSubmission ? downloadSubmissionText(downloadSubmissionIntent()) : messages[probeState];
+    const message = messages[probeState];
     if (status.textContent !== message) status.textContent = message;
 
     for (const id of ['optionsQualitySelect', 'optionsContainerSelect']) {
@@ -1539,8 +1539,7 @@ function renderProbeState() {
         select.disabled = !ready || select.options.length <= 1;
     }
     document.getElementById('optionsFilename').disabled = !ready;
-    document.getElementById('downloadSubmit').disabled = !ready || downloadSubmitting;
-    document.getElementById('downloadSubmit').setAttribute('aria-busy', String(downloadSubmitting));
+    document.getElementById('downloadSubmit').disabled = !ready;
 }
 
 function invalidateProbe(state = 'empty') {
@@ -1552,6 +1551,7 @@ function invalidateProbe(state = 'empty') {
 }
 
 function scheduleProbe(url, delay = 500) {
+    showDownloadAdmissionError('');
     invalidateProbe(url ? 'checking' : 'empty');
     if (!url) return;
     const generation = probeGeneration;
@@ -1561,6 +1561,7 @@ function scheduleProbe(url, delay = 500) {
 }
 
 urlClear.addEventListener('click', () => {
+    showDownloadAdmissionError('');
     downloadDraftGeneration++;
     urlInput.value = '';
     invalidateProbe();
@@ -1635,25 +1636,17 @@ if (optionsDetails) {
 urlInput.addEventListener('input', () => {
     updateUrlClear();
     const url = urlInput.value.trim();
-    // Equivalent input must not invalidate a pending submission's success
-    // callback: whitespace and repeated pastes still refer to the same URL.
+    // Whitespace and repeated pastes still refer to the same probe.
     if (url === probedUrl) return;
     downloadDraftGeneration++;
     scheduleProbe(url);
 });
 
 for (const id of ['optionsQualitySelect', 'optionsContainerSelect', 'optionsFilename']) {
-    const field = document.getElementById(id);
-    downloadOptionValues.set(id, field.value);
-    const changed = () => {
-        // A text field's change event may arrive only when it blurs after
-        // submission. Its earlier input event already recorded that value.
-        if (downloadOptionValues.get(id) === field.value) return;
-        downloadOptionValues.set(id, field.value);
+    document.getElementById(id).addEventListener('input', () => {
         downloadDraftGeneration++;
-    };
-    field.addEventListener('input', changed);
-    field.addEventListener('change', changed);
+        showDownloadAdmissionError('');
+    });
 }
 
 // Native paste fires input after updating the field, including clipboard
@@ -1949,7 +1942,7 @@ function resetTagSession() {
     activeUploadRequests.clear();
     clearTimeout(uploadProgressRenderTimer); uploadProgressRenderTimer = null;
     renderUploadRecovery();
-    resetDownloadSubmission(true);
+    resetDownloadSubmissions();
     for (const entry of compatibilityCommands.values()) entry.timers.forEach(clearTimeout);
     compatibilityCommands.clear(); commandNotices.clear(); commandAnnouncements.clear();
     ++attemptRequest;
@@ -1984,6 +1977,7 @@ function resetTagSession() {
     collectionSnapshots.current = [];
     allLibraryEntries = [];
     availableTags = [];
+    refreshDownloadSubmissions([]);
     closeHistoryInfo();
 }
 
@@ -2078,10 +2072,17 @@ async function loadTagCapabilities() {
 }
 
 tagState.subscribe(ids => {
-    if (downloadSubmission && ids.some(id => id === downloadSubmission.key || id === downloadSubmission.accepted?.download_id)) {
-        if (!downloadSubmission.legacy && !tagState.isAvailable(downloadSubmission.key) || downloadSubmission.accepted && tagState.isFenced(downloadSubmission.accepted.download_id)) resetDownloadSubmission();
-        else renderDownloadSubmission();
+    let submissionChanged = false;
+    for (const record of downloadSubmissions.values()) {
+        if ((ids.includes(record.key) && !tagState.isAvailable(record.key))
+                || (record.accepted && ids.includes(record.accepted.download_id) && tagState.isFenced(record.accepted.download_id))) {
+            forgetDownloadSubmission(record);
+            submissionChanged = true;
+        } else if (ids.includes(record.key) && downloadSubmissionIntent(record)?.status !== 'confirmed') {
+            submissionChanged = true;
+        }
     }
+    if (submissionChanged) refreshDownloadSubmissions();
     ids = ids.filter(id => !id.startsWith('submission:'));
     if (!ids.length) return;
     if (ids.some(id => id.startsWith('playlist:'))) {
@@ -2172,7 +2173,7 @@ tagState.subscribe(ids => {
 });
 
 window.addEventListener('beforeunload', event => {
-    if (![...droppedUploads.values()].some(upload => !upload.settled || upload.unknown || uploadIntent(upload)) && !playlistActions.size && !playlistSubmissions.size && !playlistRetainedDrafts.size && !(playlistEditorDraft && playlistEditorSnapshot() !== playlistEditorBaseline) && !preferenceDirty && !preferenceSubmission && !tagMutations.hasPending() && !extensionPairing.hasPending() && !extensionConnections.hasPending() && !userAdministration.hasPending() && !managedUserDraft && ![...tagDrafts.values()].some(value => value.trim()) && !renameDrafts.size && !compatibilityVisibility.size && !compatibilityRenames.size && !compatibilityCommands.size && !compatibilityRemovals.size && ![...bulkClears.values()].some(entry => !['confirmed', 'rejected'].includes(bulkClearEntry(entry).status)) && !downloadSubmission?.legacy && !urlInput.value.trim()) return;
+    if (![...droppedUploads.values()].some(upload => !upload.settled || upload.unknown || uploadIntent(upload)) && !playlistActions.size && !playlistSubmissions.size && !playlistRetainedDrafts.size && !(playlistEditorDraft && playlistEditorSnapshot() !== playlistEditorBaseline) && !preferenceDirty && !preferenceSubmission && !tagMutations.hasPending() && !extensionPairing.hasPending() && !extensionConnections.hasPending() && !userAdministration.hasPending() && !managedUserDraft && ![...tagDrafts.values()].some(value => value.trim()) && !renameDrafts.size && !compatibilityVisibility.size && !compatibilityRenames.size && !compatibilityCommands.size && !compatibilityRemovals.size && ![...bulkClears.values()].some(entry => !['confirmed', 'rejected'].includes(bulkClearEntry(entry).status)) && !compatibilityDownloadSubmissions().length && !urlInput.value.trim()) return;
     event.preventDefault();
     event.returnValue = '';
 });
@@ -3772,7 +3773,7 @@ document.addEventListener('click', async event => {
 
 function mutationDiagnosticIntents() {
     return tagMutations.pending().concat([...compatibilityVisibility.values()], [...compatibilityRemovals.values()], uploadDiagnosticIntents(),
-        downloadSubmission?.legacy ? [{ ...downloadSubmission.legacy, kind: 'download.submit' }] : [],
+        compatibilityDownloadSubmissions(),
         preferenceSubmission?.legacy ? [{ ...preferenceSubmission.legacy, kind: 'preference.set' }] : [],
         [...playlistSubmissions.values()].filter(entry => entry.legacy).map(entry => ({ ...entry.legacy, kind: entry.kind })),
         [...playlistActions.values()].filter(entry => entry.legacy).map(entry => entry.legacy),
@@ -5285,7 +5286,7 @@ function renderPlaylistActionStatus() {
     }
     renderPlaylistChooser();
     const entries = [...playlistActions.values()].map(playlistActionIntent).filter(Boolean);
-    const all = tagMutations.pending().concat(uploadDiagnosticIntents()).concat(downloadSubmission?.legacy ? [{ ...downloadSubmission.legacy, kind: 'download.submit' }] : []).concat([...playlistSubmissions.values()].filter(entry => entry.legacy).map(entry => entry.legacy), [...playlistActions.values()].filter(entry => entry.legacy).map(entry => entry.legacy), preferenceSubmission?.legacy ? [preferenceSubmission.legacy] : []);
+    const all = tagMutations.pending().concat(uploadDiagnosticIntents()).concat(compatibilityDownloadSubmissions()).concat([...playlistSubmissions.values()].filter(entry => entry.legacy).map(entry => entry.legacy), [...playlistActions.values()].filter(entry => entry.legacy).map(entry => entry.legacy), preferenceSubmission?.legacy ? [preferenceSubmission.legacy] : []);
     for (const [field, statuses] of [['pending', ['queued', 'sending', 'unconfirmed', 'conflicted']], ['unconfirmed', ['unconfirmed']], ['conflicted', ['conflicted']]]) {
         mutationMetrics[field] = all.filter(entry => statuses.includes(entry.status)).length;
         playlistMutationMetrics[field] = entries.concat([...playlistSubmissions.values()].map(playlistSubmissionIntent).filter(Boolean)).filter(entry => statuses.includes(entry.status)).length;
@@ -5778,7 +5779,8 @@ let historyEndlessLoadPending = false;
 let historyOrderIds = [];
 let historyOrdering = 'favorites_first';
 let historyPageItems = [];
-let _renderedActiveIds  = new Set();
+let currentDownloadRows = [];
+let _renderedActiveIds = new Set();
 let _renderedHistoryIds = new Set();
 const pendingActiveAnimations = new Set();
 const pendingHistoryAnimations = new Set();
@@ -6523,6 +6525,7 @@ function fetchDownloadCollection(key) {
         const requestEpoch = libraryRequestEpoch;
         const authEpoch = tagSessionEpoch;
         const tagContext = tagState.capture();
+        const acknowledged = key === 'current' ? [...downloadSubmissions.values()].filter(record => record.accepted) : [];
         tagMutationMetrics.reconciliationReads++;
         renameMutationMetrics.reconciliationReads++;
         favoriteMutationMetrics.reconciliationReads++;
@@ -6572,6 +6575,9 @@ function fetchDownloadCollection(key) {
                 if (key === 'library') for (const info of allLibraryEntries) tagState.acceptDownload(info, tagContext);
             } finally { acceptingTagSnapshots = false; }
             collectionSnapshots[key] = data;
+            // A Current read started after acknowledgement can retire a saved
+            // placeholder even if the worker already finished or failed.
+            for (const record of acknowledged) record.currentRefreshed = true;
             if (key === 'library') librarySnapshotVersion++;
             adoptServerUploads(data);
             checkMissingTagTargets(previousEntries, data);
@@ -6704,34 +6710,17 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
         }
     }
 
-    const currentDrawerVisible = document.getElementById('currentDownloadsDrawer').open;
-
-    const newActiveIds  = new Set(active.map(i => String(i.id)));
     const newHistoryIds = new Set(pageItems.map(i => String(i.id)));
-    // An SSE burst can replace a newly inserted node before animationstart.
-    // Retry only that pre-start window; restarting an animation already in
-    // progress makes successive reconciliations keep cards in motion.
-    pendingActiveAnimations.forEach(id => {
-        if (!newActiveIds.has(id)) pendingActiveAnimations.delete(id);
-    });
     pendingHistoryAnimations.forEach(id => {
         if (!newHistoryIds.has(id)) pendingHistoryAnimations.delete(id);
     });
 
-    reconcileCards(document.getElementById('activeList'), active, info => renderItem(info, false), 'data-row-id');
+    renderCurrentDownloadRows(active);
     reconcileCards(document.getElementById('historyList'), pageItems, info => renderItem(info, true), 'data-row-id');
     updateAssetViewport();
     refreshDownloadCommandPresentations();
     refreshRemovalPresentations();
 
-    if (currentDrawerVisible) {
-        newActiveIds.forEach(id => {
-            if (!_renderedActiveIds.has(id) || pendingActiveAnimations.has(id)) {
-                const el = document.querySelector(`#activeList [data-row-id="${id}"]`);
-                if (el) animateInsertedItem(el, pendingActiveAnimations, id);
-            }
-        });
-    }
     newHistoryIds.forEach(id => {
         if (!_renderedHistoryIds.has(id) || pendingHistoryAnimations.has(id)) {
             const el = document.querySelector(`#historyList [data-row-id="${id}"]`);
@@ -6739,7 +6728,6 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
         }
     });
 
-    _renderedActiveIds  = newActiveIds;
     _renderedHistoryIds = newHistoryIds;
 
     bindRenameInputs();
@@ -6761,9 +6749,6 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
         }
     }
 
-    document.getElementById('currentEmpty').textContent = collectionErrors.get('current')
-        || (currentLoaded ? 'No current downloads.' : 'Loading Current Downloads…');
-    document.getElementById('currentEmpty').style.display = active.length ? 'none' : '';
     updateHistoryEmptyState();
 
     const pager = document.getElementById('historyPager');
@@ -6784,23 +6769,51 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
     } else {
         pager.style.display = 'none';
     }
+}
+
+function renderCurrentDownloadRows(active = null) {
+    if (active) currentDownloadRows = active;
+    const rows = currentDownloadRows.filter(info => !tagState.isFenced(String(info.id)));
+    const currentIds = new Set(rows.map(info => String(info.id)));
+    for (const record of downloadSubmissions.values()) {
+        const id = record.accepted?.download_id;
+        if (id && ((active && record.currentRefreshed) || currentIds.has(id)
+                || allLibraryEntries.some(info => String(info.id) === id))) {
+            forgetDownloadSubmission(record);
+        } else if (id || downloadSubmissionIntent(record)) {
+            rows.push({ id: id || record.key, submission: record });
+        }
+    }
+
+    const list = document.getElementById('activeList');
+    reconcileCards(list, rows, row => row.submission ? renderDownloadSubmissionRow(row.submission) : renderItem(row), 'data-row-id');
+    const ids = new Set(rows.map(row => String(row.id)));
+    // A refresh can replace a newly inserted node before its animation starts.
+    pendingActiveAnimations.forEach(id => {
+        if (!ids.has(id)) pendingActiveAnimations.delete(id);
+    });
+    if (document.getElementById('currentDownloadsDrawer').open) {
+        for (const id of ids) {
+            if (!_renderedActiveIds.has(id) || pendingActiveAnimations.has(id)) {
+                const node = list.querySelector(`[data-row-id="${CSS.escape(id)}"]`);
+                if (node) animateInsertedItem(node, pendingActiveAnimations, id);
+            }
+        }
+    }
+    _renderedActiveIds = ids;
+
+    const empty = document.getElementById('currentEmpty');
+    empty.textContent = collectionErrors.get('current') || (currentLoaded ? 'No current downloads.' : 'Loading Current Downloads…');
+    empty.style.display = rows.length ? 'none' : '';
 
     const badge = document.getElementById('currentBadge');
-    const currentButton = document.getElementById('currentDownloadsButton');
-    const currentLabel = `${active.length} ${active.length === 1 ? 'item' : 'items'}`;
-    document.getElementById('currentDrawerCount').textContent = currentLabel;
-    currentButton.hidden = active.length === 0;
-    currentButton.setAttribute(
-        'aria-label', active.length
-            ? `Current downloads, ${currentLabel}`
-            : 'Current downloads, no items',
-    );
-    badge.textContent = active.length;
-    if (active.length) {
-        badge.hidden = false;
-    } else {
-        badge.hidden = true;
-    }
+    const button = document.getElementById('currentDownloadsButton');
+    const label = `${rows.length} ${rows.length === 1 ? 'item' : 'items'}`;
+    document.getElementById('currentDrawerCount').textContent = label;
+    button.hidden = rows.length === 0;
+    button.setAttribute('aria-label', rows.length ? `Current downloads, ${label}` : 'Current downloads, no items');
+    badge.textContent = rows.length;
+    badge.hidden = rows.length === 0;
 }
 
 let playerMode = 'overlay';
@@ -9645,7 +9658,6 @@ function openNewDownload() {
         newDownloadSession += 1;
     }
     if (optionsDetails.open) setOptionsOpen(true);
-    renderDownloadSubmission();
     urlInput.focus();
     urlInput.select();
 }
@@ -9667,7 +9679,6 @@ function restoreDownloadFocus(target) {
 }
 
 newDownloadDialog.addEventListener('close', () => {
-    renderDownloadSubmission();
     hideActionError();
     restoreDownloadFocus(newDownloadReturnFocus);
     newDownloadReturnFocus = null;
@@ -9702,7 +9713,7 @@ currentDownloadsDrawer.addEventListener('close', () => {
     hideActionError();
     closeAllMenus();
     document.getElementById('currentDownloadsButton').setAttribute('aria-expanded', 'false');
-    restoreDownloadFocus(currentDrawerReturnFocus);
+    if (!newDownloadDialog.open) restoreDownloadFocus(currentDrawerReturnFocus);
     currentDrawerReturnFocus = null;
 });
 currentDownloadsDrawer.addEventListener('click', ev => {
