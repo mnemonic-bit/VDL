@@ -225,8 +225,9 @@ def test_row():
     if filename and data.get("montage"):
         entry = vdl.db_get_download(download_id)
         preview_path = vdl._preview_path(entry)
+        encoded_montage = data.get("montage_base64")
         with open(preview_path, "wb") as montage:
-            montage.write(b"cached-montage")
+            montage.write(base64.b64decode(encoded_montage) if encoded_montage else b"cached-montage")
         queue = vdl._get_asset_queue()
         with vdl._db_lock, vdl.db() as connection:
             queue.maintenance.add_delivery(connection, entry, queue._identity(filename),
@@ -265,6 +266,21 @@ def test_row():
                 (download_id,),
             )
     return jsonify(vdl.db_get_download(download_id))
+
+
+@vdl.app.get("/__test__/preview-work/<download_id>")
+def test_preview_work(download_id):
+    with vdl.db() as connection:
+        jobs = connection.execute(
+            "SELECT state, attempts, generation FROM preview_jobs WHERE download_id=? ORDER BY id",
+            (download_id,),
+        ).fetchall()
+        queued = connection.execute(
+            "SELECT COUNT(*) FROM preview_queue JOIN preview_jobs ON preview_queue.job_id=preview_jobs.id "
+            "WHERE preview_jobs.download_id=?",
+            (download_id,),
+        ).fetchone()[0]
+    return jsonify({"jobs": [dict(job) for job in jobs], "queued": queued})
 
 
 @vdl.app.post("/__test__/preferences")

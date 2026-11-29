@@ -14,7 +14,10 @@ async function armHold(page, kind, target) {
 
 async function expectDecodedThumbnail(row) {
     await row.scrollIntoViewIfNeeded();
-    await expect.poll(() => row.locator('img').evaluate(image => image.naturalWidth)).toBe(1);
+    await expect.poll(
+        () => row.locator('img').evaluate(image => image.naturalWidth),
+        { timeout: 3_000 },
+    ).toBe(1);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -51,6 +54,54 @@ test('a cached Library thumbnail loads while Delete is paused for another video'
         expect((await removal).status()).toBe(200);
     }
     expect((await page.request.get(`/api/thumbnail/${target}`)).status()).toBe(404);
+});
+
+test('a finished download publishes its thumbnail while Delete is paused for another video', async ({ page, context }) => {
+    test.setTimeout(25_000);
+    const target = 'thumbnail-removal';
+    await seed(page, { id: target, status: 'finished', thumbnail: 'decodable', montage: true });
+    const generator = await armHold(page, 'montage', 'unused.mp4');
+    try {
+        const library = await context.newPage();
+        await library.goto('/');
+        await expect(card(library, target)).toBeVisible();
+
+        const finish = id => seed(page, {
+            id, status: 'finished', name: `${id}.webm`, media_fixture: 'fit-16-9',
+        });
+        const idle = 'thumbnail-finished-idle';
+        await finish(idle);
+        await expect(card(library, idle)).toBeVisible();
+        await expectDecodedThumbnail(card(library, idle));
+
+        await page.goto('/');
+        const held = await armHold(page, 'removal', target);
+        const removal = page.waitForResponse(`**/api/remove/${target}`);
+        let finishing;
+        try {
+            await card(page, target).locator('.kebab-btn').click();
+            await card(page, target).getByRole('button', { name: 'Delete', exact: true }).click();
+            await expect.poll(held.active).toBe(true);
+            const holdStarted = Date.now();
+            const duringRemoval = 'thumbnail-finished-during-removal';
+            // The finished row can become visible before the fixture request returns.
+            finishing = finish(duringRemoval);
+            await expect(card(library, duringRemoval)).toBeVisible();
+            await expectDecodedThumbnail(card(library, duringRemoval));
+            await library.reload();
+            await expectDecodedThumbnail(card(library, duringRemoval));
+            expect(await held.active()).toBe(true);
+            // Keep the removal paused for the full observation window.
+            await new Promise(resolve => setTimeout(resolve, Math.max(0, 10_000 - (Date.now() - holdStarted))));
+            expect(await held.active()).toBe(true);
+        } finally {
+            await held.release();
+            await finishing;
+            expect((await removal).status()).toBe(200);
+        }
+    } finally {
+        await generator.release();
+    }
 });
 
 test('paging to a cold Library thumbnail loads it while a background montage is paused', async ({ page }) => {

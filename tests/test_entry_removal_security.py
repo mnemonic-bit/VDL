@@ -138,6 +138,14 @@ class EntryRemovalSecurityTest(AppCase):
 
     def test_visibility_revocation_after_admission_prevents_filesystem_effects(self):
         payload = self.attempt()
+        entry = vdl.db_get_download('remove-security')
+        preview = Path(vdl._preview_path(entry))
+        preview.write_bytes(b'cached-preview')
+        assets = vdl._get_asset_queue()
+        with vdl._db_lock, vdl.db() as conn:
+            identity = assets.maintenance.add_delivery(
+                conn, entry, assets._identity(self.path), vdl._PREVIEW_CACHE_VERSION, str(preview))
+        url = '/api/preview/remove-security?asset=' + identity
 
         def revoke(phase, _operation):
             if phase == 'prepared':
@@ -149,6 +157,9 @@ class EntryRemovalSecurityTest(AppCase):
         self.assertIsNotNone(vdl.db_get_download('remove-security'))
         self.assertEqual(Path(self.path).read_bytes(), b'owned-media')
         self.assertEqual(self.receipt(payload, self.observer_client).status_code, 404)
+        self.assertEqual(self.observer_client.get(url).status_code, 404)
+        with self.owner_client.get(url, headers={'Range': 'bytes=0-5'}) as cached:
+            self.assertEqual((cached.status_code, cached.data), (206, b'cached'))
 
     def test_session_revocation_after_admission_prevents_filesystem_effects(self):
         payload = self.attempt()

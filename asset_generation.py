@@ -85,7 +85,8 @@ class AssetQueue:
             CREATE INDEX IF NOT EXISTS generated_assets_dispatch
                 ON generated_assets(state,retry_at,sequence);
             CREATE TABLE IF NOT EXISTS asset_invalidations (
-                download_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE
+                download_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+                provisional INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS asset_demand_tabs (
                 owner TEXT NOT NULL,
@@ -110,6 +111,8 @@ class AssetQueue:
                 ON asset_demands(download_id) WHERE kind='montage' AND tier=2;
         """)
 
+        if 'provisional' not in {row[1] for row in conn.execute('PRAGMA table_info(asset_invalidations)')}:
+            conn.execute('ALTER TABLE asset_invalidations ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0')
         PreviewJobs.init_schema(conn)
         PreviewMaintenance.init_schema(conn)
         CacheRetirement.init_schema(conn)
@@ -174,6 +177,10 @@ class AssetQueue:
         return entry, identity
 
     def _discard_ineligible_thumbnail(self, download_id):
+        with self.db() as conn:
+            # Removal may have moved the media while its journal still owns the sidecar.
+            if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?', (download_id,)).fetchone():
+                return
         entry = self.get_entry(download_id)
         if entry is not None:
             path = self.asset_path(entry, 'thumbnail')
@@ -330,15 +337,15 @@ class AssetQueue:
         return (current is None or current['state'] == 'ready'
                 or (current['state'] == 'queued' and current['attempts'] == 0))
 
-    def invalidate(self, ids, *, conn=None):
+    def invalidate(self, ids, *, conn=None, preserve_cached=False):
         """Block re-registration before deleting media and its owned sidecars."""
         ids = list(dict.fromkeys(ids))
         with self.publication_lock:
             with (self.db_lock if conn is None else nullcontext()):
                 with (self.db() if conn is None else nullcontext(conn)) as connection:
                     for download_id in ids:
-                        connection.execute('INSERT OR IGNORE INTO asset_invalidations '
-                                           'SELECT id FROM downloads WHERE id=?', (download_id,))
+                        connection.execute('INSERT OR IGNORE INTO asset_invalidations (download_id, provisional) '
+                                           'SELECT id, ? FROM downloads WHERE id=?', (int(preserve_cached), download_id))
                         active = connection.execute(
                             "SELECT * FROM preview_jobs WHERE download_id=? AND state IN ('queued','generating')",
                             (download_id,),
@@ -348,12 +355,18 @@ class AssetQueue:
                             self._maintenance_changed = True
                         self.previews.set_state(connection, download_id, 'unavailable' if active else 'pending', None)
                         connection.execute('DELETE FROM preview_jobs WHERE download_id=?', (download_id,))
-                        connection.execute('DELETE FROM preview_deliveries WHERE download_id=?', (download_id,))
                         connection.execute('DELETE FROM preview_publications WHERE download_id=?', (download_id,))
-                        connection.execute('DELETE FROM generated_assets WHERE download_id=?',
-                                           (download_id,))
                         connection.execute('DELETE FROM asset_demands WHERE download_id=?',
                                            (download_id,))
+                        if preserve_cached:
+                            # Removal can still lose authorization before retirement.
+                            connection.execute("DELETE FROM generated_assets WHERE download_id=? AND state!='ready'",
+                                               (download_id,))
+                        else:
+                            connection.execute('UPDATE asset_invalidations SET provisional=0 WHERE download_id=?',
+                                               (download_id,))
+                            connection.execute('DELETE FROM preview_deliveries WHERE download_id=?', (download_id,))
+                            connection.execute('DELETE FROM generated_assets WHERE download_id=?', (download_id,))
         self._wake_workers()
 
     def replace_demand(self, owner, tab, revision, ids, hovered=None, *, renew=True):

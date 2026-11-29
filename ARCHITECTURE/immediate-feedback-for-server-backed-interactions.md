@@ -420,8 +420,15 @@ deletion installs a terminal identity fence and invalidates collection and
 attempt-History reads before retiring the presentation. Filtered or paginated
 absence cannot establish a removal outcome.
 
-The server serializes removal with file operations, asset publication, and
-worker ownership. The persistent decimal-string `removal_revision` covers
+The server serializes removal with file operations and worker ownership.
+It hashes candidate files before taking the asset publication lock, then
+checks that the inventory still matches while committing the journal and
+blocking the target's asset reads and generation. The fence preserves cached
+identities until the server rechecks authorization before source retirement.
+If that check fails, recovery releases the provisional fence. Anchoring,
+retirement, and cleanup run outside the asset publication lock so other
+entries can publish and serve assets. The persistent decimal-string
+`removal_revision` covers
 identity, status, command generation, output directory, source type, ownership,
 and visibility writers through a database trigger. Scope and revision belong
 to the frozen request fingerprint in the shared actor-scoped receipt namespace.

@@ -238,6 +238,26 @@ class AssetApiTest(AppCase):
         self.assertEqual(response.status_code, 304)
         response.close()
 
+    def test_cached_montage_rechecks_visibility_before_opening_the_file(self):
+        vdl.db_create_user('preview-viewer', 'viewer-password', 'normal')
+        viewer = self.authenticated_client('preview-viewer', 'viewer-password')
+        self.finished_file()
+        entry = vdl.db_get_download('test0001')
+        self.seed_preview(entry, b'private-preview')
+        queue = vdl._get_asset_queue()
+        selected = queue.delivery(entry)
+        deliver = queue.delivery
+
+        def revoke_after_select(*args, **kwargs):
+            selected = deliver(*args, **kwargs)
+            vdl.db_set_download_visibility(entry['id'], 'private')
+            return selected
+
+        with mock.patch.object(queue, 'delivery', side_effect=revoke_after_select):
+            with viewer.get('/api/preview/test0001', query_string={'asset': selected['identity']},
+                            headers={'Range': 'bytes=0-6'}) as response:
+                self.assertEqual(response.status_code, 404)
+
     def test_replacement_serves_persisted_caches_while_startup_scan_is_blocked(self):
         self.finished_file('backlog1', 'backlog.mp4')
         self.finished_file('cached01', 'cached.mp4')

@@ -2,9 +2,8 @@
 
 **Severity:** Medium
 
-**Status:** Open. A controlled Chromium reproduction on commit `1de765a`
-(version `1.0.3`) reproduced both symptoms. The trigger in the reported
-deployment remains unconfirmed.
+**Status:** Fixed in version `1.0.6` for the removal contention reproduced in
+Chromium. The trigger in the reported deployment remains unconfirmed.
 
 ### Reported behavior
 
@@ -127,9 +126,33 @@ the test input.
 
 The 3-second limits are proposed local fixture budgets.
 
+### Fix
+
+Removal captures file identities before taking the asset publication lock.
+Under the lock, the server checks the inventory again and commits the removal
+journal and asset invalidation together. Unrelated thumbnails and preview
+sequences can publish and serve while removal anchors, retires, and cleans up
+files. The invalidation revokes the removal target's generation ownership and
+blocks new asset delivery. If removal loses authorization before retirement,
+recovery releases the provisional fence and preserves cached identities for
+authorized readers. Cached delivery rechecks authorization before opening the
+file.
+
 ### Verification status
 
-- `failed` — The temporary Chromium probe run through
+- `passed` — `python3 tests/browser/run.py library-thumbnails.spec.cjs preview-handoff-media.spec.cjs`
+  ran five Chromium tests. The new thumbnail decoded before and after reload
+  during the 10-second hold. The same preview identity replayed through an
+  HTTP 206 response within 3 seconds during the hold, with no additional
+  encode queued. The native hover also retained its selected identity through
+  a replacement publication.
+- `passed` — The removal and asset API regressions denied new range requests
+  and lease renewals for the removal target, rejected revoked access before
+  opening a preview, and prevented in-flight generation from republishing.
+- `passed` — `./tests/run-all.sh --unit` exited with code 0 on Python 3.12
+  with 92.8% line coverage for `vdl.py`. The run reported 1,017 tests and
+  nine skips.
+- `failed` on the baseline — The temporary Chromium probe run through
   `python3 tests/browser/run.py bug-0100-probe.spec.cjs` exceeded the proposed
   budgets during the controlled hold. The probe used a fixture JPEG callback
   and native playback of a real cached H.264 MP4 on loopback.

@@ -2695,12 +2695,15 @@ def _removal_exists(path):
         return False
 
 
+def _removal_stat_identity(info):
+    return {'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size,
+            'mtime': info.st_mtime_ns, 'ctime': info.st_ctime_ns, 'symlink': stat.S_ISLNK(info.st_mode)}
+
+
 def _removal_identity(path):
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode):
-        return {'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size,
-                'mtime': info.st_mtime_ns, 'ctime': info.st_ctime_ns,
-                'digest': hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest(), 'symlink': True}
+        return dict(_removal_stat_identity(info), digest=hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest())
     if not stat.S_ISREG(info.st_mode):
         raise OSError('Unsupported cleanup identity')
     return dict(_rename_identity(path), symlink=False)
@@ -2715,6 +2718,21 @@ def _removal_matches(path, identity, *, pristine=False):
     if pristine:
         keys += ('ctime',)
     return all(current[key] == identity[key] for key in keys)
+
+
+def _removal_artifacts_unchanged(row, artifacts):
+    captured = {
+        item['source']: {key: value for key, value in item['identity'].items() if key != 'digest'}
+        for item in artifacts
+    }
+    current = {}
+    for path in _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True):
+        path = os.path.abspath(path)
+        try:
+            current[path] = _removal_stat_identity(os.lstat(path))
+        except FileNotFoundError:
+            continue
+    return current == captured
 
 
 def _removal_phase(operation, phase):
@@ -2745,6 +2763,14 @@ def _restore_removal_sources(operation):
                 app.logger.warning('removal recovery outcome=intervention-required')
 
 
+def _restore_aborted_removal(assets, operation):
+    _restore_removal_sources(operation)
+    # Only the provisional fence can be rolled back. Retirement may already
+    # have started when the final fence is present.
+    with assets.publication_lock, _db_lock, db() as conn:
+        conn.execute('DELETE FROM asset_invalidations WHERE download_id=? AND provisional=1', (operation['target_id'],))
+
+
 def _finish_removal_cleanup(operation):
     source_directories = set()
     for item in json.loads(operation['artifacts']):
@@ -2764,12 +2790,14 @@ def _finish_removal_cleanup(operation):
 
 def _recover_removal_operation(operation, request_actor=False):
     assets = _get_asset_queue()
-    with _file_operation_lock, assets.publication_lock, _worker_condition:
+    with _file_operation_lock, _worker_condition:
         with db() as conn:
             actor, row, status = _removal_authorized(conn, operation, request_actor)
+            asset_fenced = conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
+                                        (operation['target_id'],)).fetchone() is not None
         if status != 200:
             if operation['phase'] not in ('done', 'cleaned'):
-                _restore_removal_sources(operation)
+                _restore_aborted_removal(assets, operation)
             return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
         try:
             if operation['phase'] not in ('done', 'cleaned'):
@@ -2777,21 +2805,39 @@ def _recover_removal_operation(operation, request_actor=False):
                         or row['status'] in download_history.ACTIVE
                         or row['id'] in _live_worker_ids or row['id'] in _worker_hosts
                         or any(job['id'] == row['id'] for job in _worker_queue)):
-                    _restore_removal_sources(operation)
+                    _restore_aborted_removal(assets, operation)
                     return _removal_unresolved()
+                if not asset_fenced:
+                    # Older journals could reach this phase before fencing asset publication.
+                    with assets.publication_lock, _db_lock, db() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        actor, row, status = _removal_authorized(conn, operation, request_actor)
+                        if status != 200:
+                            raise _RenameAuthorizationLost(status)
+                        if str(row['removal_revision']) != operation['expected_revision']:
+                            raise OSError('Resource changed during removal')
+                        assets.invalidate([operation['target_id']], conn=conn, preserve_cached=True)
                 for item in json.loads(operation['artifacts']):
                     source, anchor, retired, identity = item['source'], item['anchor'], item['retired'], item['identity']
                     if not _removal_exists(anchor):
                         if not _removal_matches(source, identity, pristine=True):
+                            if item.get('asset_temporary') and not _removal_exists(source):
+                                continue
                             return _removal_unresolved()
-                        os.link(source, anchor, follow_symlinks=False)
+                        try:
+                            os.link(source, anchor, follow_symlinks=False)
+                        except FileNotFoundError:
+                            # An invalidated asset worker can still clean its own temporary file.
+                            if item.get('asset_temporary') and not _removal_exists(source):
+                                continue
+                            raise
                         _rename_sync(os.path.dirname(source))
                         _removal_checkpoint('anchor_created', operation)
                     if not _removal_matches(anchor, identity):
                         return _removal_unresolved()
                 if operation['phase'] == 'prepared':
                     _removal_phase(operation, 'anchored')
-                with _db_lock, db() as conn:
+                with assets.publication_lock, _db_lock, db() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     actor, row, status = _removal_authorized(conn, operation, request_actor)
                     if status != 200:
@@ -2857,7 +2903,7 @@ def _recover_removal_operation(operation, request_actor=False):
             _publish_metadata_change('entry-removal')
             return json.loads(receipt['response']), receipt['status']
         except _RenameAuthorizationLost as denied:
-            _restore_removal_sources(operation)
+            _restore_aborted_removal(assets, operation)
             return {'error': 'Authentication required' if denied.status == 401 else 'Unknown download id'}, denied.status
         except OSError:
             if operation['phase'] not in ('done', 'cleaned'):
@@ -2891,7 +2937,7 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None):
     if match is None:
         return {'error': 'Invalid mutation identifier'}, 400
     assets = _get_asset_queue()
-    with _file_operation_lock, assets.publication_lock, _worker_condition:
+    with _file_operation_lock, _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
@@ -2971,37 +3017,66 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None):
                     artifacts.append({'source': path, 'anchor': prefix + '.anchor', 'retired': prefix + '.retired', 'identity': identity})
             operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
                              fingerprint=fingerprint, actor_session_version=actor['session_version'],
-                             expected_revision=expected, scope=scope, artifacts=json.dumps(artifacts),
+                             expected_revision=expected, scope=scope,
                              phase='prepared', recorded_at=time.time())
-            with _db_lock, db() as conn:
-                conn.execute('BEGIN IMMEDIATE')
-                current = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
-                latest = _tag_visible_row(conn, download_id, current) if current else None
-                if current is None:
-                    return {'error': 'Authentication required'}, 401
-                if latest is None:
-                    return {'error': 'Unknown download id'}, 404
-                # Filesystem discovery deliberately ran outside the write lock;
-                # every admission condition is checked again at this boundary.
-                counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
-                                      'FROM mutation_receipts WHERE actor_id = ?', (time.time() - 60, current['id'])).fetchone()
-                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
-                                      "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
-                error, status, outcome = None, 200, 'rejected'
-                if conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone():
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                    error, status = 'Too many mutations; wait before submitting more', 429
-                elif not _bulk and (int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > time.time() + 300):
-                    error, status = 'Mutation identifier expired or clock is incorrect', 400
-                elif str(latest['removal_revision']) != expected:
-                    error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
-                if error:
-                    return _removal_response(download_id, mutation_id, latest['removal_revision'], scope, outcome=outcome, error=error), status
-                conn.execute('INSERT INTO removal_operations(' + ','.join(operation) + ') VALUES (' + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
-                unknown, _status = _removal_unresolved()
-                conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                             (actor['id'], mutation_id, download_id, fingerprint, 503, json.dumps(unknown), time.time()))
+            # Hash files before taking the publication lock. A worker may have
+            # published a sidecar in the meantime, so verify the inventory under
+            # the lock before committing the journal and fencing this target.
+            with assets.publication_lock:
+                inventory_unchanged = scope == 'entry' or _removal_artifacts_unchanged(row, artifacts)
+                with _db_lock, db() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    current = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
+                    latest = _tag_visible_row(conn, download_id, current) if current else None
+                    if current is None:
+                        return {'error': 'Authentication required'}, 401
+                    if latest is None:
+                        return {'error': 'Unknown download id'}, 404
+                    # Filesystem discovery deliberately ran outside the write lock;
+                    # every admission condition is checked again at this boundary.
+                    counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
+                                          'FROM mutation_receipts WHERE actor_id = ?', (time.time() - 60, current['id'])).fetchone()
+                    active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
+                                          "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
+                    error, status, outcome = None, 200, 'rejected'
+                    if conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone():
+                        return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+                    if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
+                        error, status = 'Too many mutations; wait before submitting more', 429
+                    elif not _bulk and (int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > time.time() + 300):
+                        error, status = 'Mutation identifier expired or clock is incorrect', 400
+                    elif str(latest['removal_revision']) != expected:
+                        error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
+                    elif not inventory_unchanged:
+                        error, status, outcome = 'Files changed during removal; review the current state', 409, 'conflicted'
+                    if error:
+                        result = _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
+                                                   outcome=outcome, error=error)
+                        if status != 429:
+                            conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                         (current['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), time.time()))
+                        return result, status
+                    # Only the encoder's journaled temporaries can disappear during anchoring.
+                    temporary_paths = [record[0] for record in conn.execute(
+                        "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
+                        "AND temporary_path IS NOT NULL UNION "
+                        "SELECT temporary_path FROM preview_jobs WHERE download_id=? AND state='generating' "
+                        "AND temporary_path IS NOT NULL", (download_id, download_id),
+                    )]
+                    media_path = os.path.abspath(row['filename']) if row.get('filename') else None
+                    for item in artifacts:
+                        path = item['source']
+                        if path != media_path and any(
+                            path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
+                            for temporary in temporary_paths
+                        ):
+                            item['asset_temporary'] = True
+                    operation['artifacts'] = json.dumps(artifacts)
+                    conn.execute('INSERT INTO removal_operations(' + ','.join(operation) + ') VALUES (' + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
+                    unknown, _status = _removal_unresolved()
+                    conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                 (actor['id'], mutation_id, download_id, fingerprint, 503, json.dumps(unknown), time.time()))
+                    assets.invalidate([download_id], conn=conn, preserve_cached=True)
             _removal_checkpoint('prepared', operation)
             result, status = _recover_removal_operation(operation, request_actor=has_request_context())
             if not protocol and status == 200:
@@ -11506,9 +11581,18 @@ def _stream_cached_asset_locked(download_id, kind):
     elif readiness[kind] != 'ready':
         return Response(status=404 if readiness[kind] == 'failed' else 202,
                         headers={'Cache-Control': 'no-store'})
-    response = send_file(path, mimetype='image/jpeg' if kind == 'thumbnail' else 'video/mp4',
-                         conditional=True, max_age=0,
-                         etag=identity if identity else True)
+    # Authorization may have changed while this request waited to acquire the
+    # publication lock. Serialize the final check and file open with revocation.
+    with _db_lock, db() as conn:
+        actor = _tag_actor(conn)
+        if actor is None:
+            abort(401)
+        current = _tag_visible_row(conn, download_id, actor)
+        if current is None or current['status'] != 'finished' or current['filename'] != media_path:
+            abort(404)
+        response = send_file(path, mimetype='image/jpeg' if kind == 'thumbnail' else 'video/mp4',
+                             conditional=True, max_age=0,
+                             etag=identity if identity else True)
     response.headers['Cache-Control'] = 'private, no-cache'
     return response
 
@@ -11533,8 +11617,15 @@ def renew_preview_lease(download_id):
         return jsonify(error='Invalid preview identity'), 400
     assets = _get_asset_queue()
     with assets.publication_lock:
-        entry = _visible_download(download_id)
-        if entry is None or not _asset_eligible(entry):
+        with db() as conn:
+            actor = _tag_actor(conn)
+            if actor is None:
+                abort(401)
+            row = _tag_visible_row(conn, download_id, actor)
+        if row is None:
+            abort(404)
+        entry = dict(row)
+        if not _asset_eligible(entry):
             abort(404)
         selected = assets.delivery(entry, identity=identity, lease=True)
         if not selected.get('available'):

@@ -74,7 +74,7 @@ class EntryRemovalTest(AppCase):
         delete_client = self.authenticated_client()
         thumbnail_client = self.authenticated_client()
         payload = self.attempt()
-        anchored = threading.Event()
+        prepared = threading.Event()
         release_removal = threading.Event()
         encoding = threading.Event()
         release_encoding = threading.Event()
@@ -83,16 +83,14 @@ class EntryRemovalTest(AppCase):
         self.assertEqual(self.client.get('/api/preview/removeproto').status_code, 202)
 
         def checkpoint(phase, _operation):
-            if phase == 'anchor_created':
-                anchored.set()
+            if phase == 'prepared':
+                prepared.set()
                 self.assertTrue(release_removal.wait(10))
 
         def generate(_source, destination, **_kwargs):
+            Path(destination).write_bytes(b'generated-before-removal')
             encoding.set()
-            if not release_encoding.wait(10):
-                return False
-            Path(destination).write_bytes(b'generated-after-removal')
-            return True
+            return release_encoding.wait(10)
 
         with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint), \
                 mock.patch.object(vdl, 'generate_video_preview', side_effect=generate), \
@@ -102,7 +100,7 @@ class EntryRemovalTest(AppCase):
                 self.assertTrue(encoding.wait(5), 'montage generation did not start')
                 removal = pool.submit(self.mutate, payload, delete_client)
                 try:
-                    self.assertTrue(anchored.wait(5), 'deletion did not reach anchor_created')
+                    self.assertTrue(prepared.wait(5), 'deletion did not reach prepared')
                     url = '/api/thumbnail/other'
                     with pool.submit(thumbnail_client.get, url, buffered=True).result(timeout=2) as response:
                         self.assertEqual((response.status_code, response.data), (200, b'other-frame'))
@@ -114,6 +112,9 @@ class EntryRemovalTest(AppCase):
                     with pool.submit(thumbnail_client.get, url, headers={'Range': 'bytes=6-10'}, buffered=True).result(timeout=2) as response:
                         self.assertEqual((response.status_code, response.data), (206, b'frame'))
                         self.assertEqual(response.headers['Content-Range'], 'bytes 6-10/11')
+                    release_encoding.set()
+                    self.assertTrue(generation.result(timeout=3))
+                    self.assertFalse(removed_montage.exists())
                     self.assertFalse(removal.done())
                 finally:
                     release_removal.set()
@@ -271,6 +272,83 @@ class EntryRemovalTest(AppCase):
             self.assertEqual(Path(item['retired']).read_bytes(), b'not-owned')
         os.unlink(item['retired'])
         self.assertEqual(self.receipt(payload).status_code, 200)
+
+    def test_pending_removal_denies_new_cached_preview_reads_and_leases(self):
+        entry = vdl.db_get_download('removeproto')
+        preview = Path(vdl._preview_path(entry))
+        preview.write_bytes(b'cached-preview')
+        assets = vdl._get_asset_queue()
+        with vdl._db_lock, vdl.db() as conn:
+            identity = assets.maintenance.add_delivery(
+                conn, entry, assets._identity(self.source), vdl._PREVIEW_CACHE_VERSION, str(preview))
+        url = '/api/preview/removeproto'
+        reader = self.authenticated_client()
+
+        def read_range():
+            return reader.get(url, query_string={'asset': identity}, headers={'Range': 'bytes=0-5'})
+
+        def renew_lease():
+            return reader.post(url + '/lease', json={'asset': identity})
+
+        with read_range() as response:
+            self.assertEqual((response.status_code, response.data), (206, b'cached'))
+        self.assertEqual(renew_lease().status_code, 204)
+
+        anchored = threading.Event()
+        release_removal = threading.Event()
+
+        def checkpoint(phase, _operation):
+            if phase == 'anchor_created':
+                anchored.set()
+                self.assertTrue(release_removal.wait(10))
+
+        payload = self.attempt()
+        delete_client = self.authenticated_client()
+        with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            removal = pool.submit(self.mutate, payload, delete_client)
+            try:
+                self.assertTrue(anchored.wait(5))
+                with pool.submit(read_range).result(timeout=3) as response:
+                    self.assertEqual(response.status_code, 404)
+                self.assertEqual(pool.submit(renew_lease).result(timeout=3).status_code, 404)
+                self.assertFalse(removal.done())
+            finally:
+                release_removal.set()
+            self.assertEqual(removal.result(timeout=5).status_code, 200)
+        self.assertEqual(read_range().status_code, 404)
+        self.assertEqual(renew_lease().status_code, 404)
+        self.assertFalse(preview.exists())
+
+    def test_file_replaced_during_inventory_returns_a_conflict_before_admission(self):
+        payload = self.attempt()
+        replacement = Path(self.download_dir, 'Replacement.mp4')
+        replacement.write_bytes(b'replacement-media')
+        capture_identity = vdl._removal_identity
+
+        def replace_after_capture(path):
+            identity = capture_identity(path)
+            if path == self.source:
+                os.replace(replacement, path)
+            return identity
+
+        with mock.patch.object(vdl, '_removal_identity', side_effect=replace_after_capture):
+            response = self.mutate(payload)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json['mutation']['outcome'], 'conflicted')
+        self.assertEqual(self.mutate(payload).json, response.json)
+        self.assertIsNone(self.operation(payload))
+        self.assertEqual(Path(self.source).read_bytes(), b'replacement-media')
+        self.assertEqual(self.client.get('/api/thumbnail/removeproto').status_code, 202)
+
+    def test_recovery_requires_the_captured_media_if_it_moved_before_anchoring(self):
+        payload = self.attempt()
+        self.crash(payload, 'prepared')
+        moved = Path(self.download_dir, 'Moved.mp4')
+        os.rename(self.source, moved)
+        self.assertEqual(self.receipt(payload).status_code, 503)
+        self.assertIsNotNone(vdl.db_get_download('removeproto'))
+        self.assertEqual(moved.read_bytes(), b'admitted-media')
 
     def test_pending_removal_blocks_rename_retry_resume_and_bulk_file_cleanup(self):
         payload = self.attempt()
