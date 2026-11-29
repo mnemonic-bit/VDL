@@ -10,6 +10,13 @@ async function openInfo(row) {
     await expect(row.locator('.history-info-popover')).toBeVisible();
 }
 
+function previewLabelStyle(label) {
+    return label.evaluate(element => {
+        const { backgroundColor, color, padding, borderRadius } = getComputedStyle(element);
+        return { backgroundColor, color, padding, borderRadius };
+    });
+}
+
 test.beforeEach(async ({ page }) => reset(page));
 
 test('Library reload requests the current thumbnail cache version', async ({ page }) => {
@@ -501,7 +508,8 @@ test('History cards show preview first and preview click starts playback', async
     await expect(page.locator('#playerVideo source')).toHaveAttribute('src', '/api/file/preview01');
 });
 
-test('History preview labels show compact quality and clear new after playback', async ({ page }) => {
+test('Library preview views reconcile after playback and match Info after reload', async ({ page }) => {
+    test.slow();
     await seed(page, {
         id: 'quality-4k', status: 'finished', file: true,
         name: 'quality-4k.mp4', resolution: '3840x2160',
@@ -514,8 +522,11 @@ test('History preview labels show compact quality and clear new after playback',
 
     const fourK = page.locator('[data-row-id="quality-4k"]');
     const hd = page.locator('[data-row-id="quality-hd"]');
+    const preview = fourK.getByRole('button', { name: 'Play', exact: true });
+    const views = preview.locator('.history-preview-views');
     await expect(fourK.locator('.history-preview-quality')).toHaveText('4k');
     await expect(fourK.locator('.history-preview-new')).toHaveText('new');
+    await expect(views).toHaveCount(0);
     await expect(fourK.locator('.history-preview-new')).toHaveCSS(
         'background-color', 'rgba(31, 138, 59, 0.52)');
     await expect(fourK.locator('.history-preview-quality')).toHaveCSS(
@@ -524,20 +535,82 @@ test('History preview labels show compact quality and clear new after playback',
     await expect(hd.locator('.history-preview-quality')).toHaveCSS(
         'background-color', 'rgba(0, 0, 0, 0.52)');
 
-    await fourK.getByRole('button', { name: 'Play', exact: true }).click();
-    await expect.poll(async () => {
-        const rows = await page.request.get('/api/library').then(response => response.json());
-        return rows.find(row => row.id === 'quality-4k').view_count;
-    }).toBe(1);
+    await preview.evaluate(button => { window.__viewCountPreview = button; });
+    await preview.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#playerBackdrop')).toHaveClass(/open/);
+    await page.keyboard.press('Escape');
     await expect(fourK.locator('.history-preview-new')).toHaveCount(0);
     await expect(hd.locator('.history-preview-new')).toHaveCount(1);
+    await expect(views).toHaveText('1');
+    await expect(views.locator('svg')).toHaveAttribute('aria-hidden', 'true');
+    await expect(views.locator('use')).toHaveAttribute('href', '#i-eye');
+    await expect(preview).toHaveAccessibleDescription('1 view');
+    expect(await preview.evaluate(button => button === window.__viewCountPreview)).toBe(true);
+    await expect(views).toHaveCSS('background-color', 'rgba(0, 0, 0, 0.52)');
+
+    await expect(preview).toHaveJSProperty('tabIndex', 0);
+    await expect(views).toHaveJSProperty('tabIndex', -1);
+    await expect(views.locator('svg')).toHaveJSProperty('tabIndex', -1);
+
+    const previewBox = await preview.boundingBox();
+    const badgeBox = await views.boundingBox();
+    await views.evaluate(badge => { window.__viewCountBadge = badge; });
+    await preview.click({ position: {
+        x: badgeBox.x - previewBox.x + badgeBox.width / 2,
+        y: badgeBox.y - previewBox.y + badgeBox.height / 2,
+    } });
+    await expect(page.locator('#playerBackdrop')).toHaveClass(/open/);
     await page.keyboard.press('Escape');
+    await expect(views).toHaveText('2');
+    await expect(preview).toHaveAccessibleDescription('2 views');
+    expect(await views.evaluate(badge => badge === window.__viewCountBadge)).toBe(true);
+
+    const hdView = await page.request.post('/api/view/quality-hd');
+    expect(hdView.ok()).toBeTruthy();
+    const hdViews = hd.locator('.history-preview-views');
+    await expect(hdViews).toHaveText('1');
+    for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+        const qualityStyle = await previewLabelStyle(hd.locator('.history-preview-quality'));
+        expect(await previewLabelStyle(hdViews)).toEqual(qualityStyle);
+        expect(await previewLabelStyle(views)).toEqual(qualityStyle);
+    }
     await openInfo(fourK);
     await expect(fourK.locator('.history-owner-row')).toHaveText(
-        'Downloaded by: admin · Views: 1');
+        'Downloaded by: admin · Views: 2');
+
+    await page.reload();
+    await expect(views).toHaveText('2');
+    await expect(preview).toHaveAccessibleDescription('2 views');
+    await openInfo(fourK);
+    await expect(fourK.locator('.history-owner-row')).toHaveText(
+        'Downloaded by: admin · Views: 2');
+});
+
+test('Library keeps the new label when view recording is rejected', async ({ page }) => {
+    const id = 'view-rejected';
+    await seed(page, { id, status: 'finished' });
+    await refresh(page);
+    const preview = page.locator(`[data-row-id="${id}"] .history-preview`);
+    await expect(preview.locator('.history-preview-new')).toHaveText('new');
+    await page.route(`**/api/view/${id}`, route => route.fulfill({
+        status: 409, json: { error: 'View recording declined' },
+    }));
+    const rejected = page.waitForResponse(response => response.url().endsWith(`/api/view/${id}`));
+    await preview.click();
+    await expect(page.locator('#playerBackdrop')).toHaveClass(/open/);
+    expect((await rejected).status()).toBe(409);
+    await page.keyboard.press('Escape');
+    await expect(preview.locator('.history-preview-new')).toHaveText('new');
+    await expect(preview.locator('.history-preview-views')).toHaveCount(0);
+    const rows = await page.request.get('/api/library').then(response => response.json());
+    expect(rows.find(row => row.id === id).view_count).toBe(0);
 });
 
 test('hover previews wait before loading and only play one montage at a time', async ({ page }) => {
+    await page.setViewportSize({ width: 520, height: 720 });
     // Keep thumbnail decoding independent of the hover lifecycle under test.
     await page.route(/\/api\/thumbnail\/hover0[12](?:\?|$)/, route => route.fulfill({
         contentType: 'image/svg+xml',
@@ -551,8 +624,24 @@ test('hover previews wait before loading and only play one montage at a time', a
     await seed(page, {
         id: 'hover02', status: 'finished', file: true, thumbnail: true, montage: true,
         name: 'hover-two.mp4', title: 'Hover two',
+        duration_seconds: 3661,
     });
+    for (let count = 1; count <= 12; count += 1) {
+        const response = await page.request.post('/api/view/hover02');
+        expect(response.ok()).toBeTruthy();
+    }
     await refresh(page);
+    const first = page.locator('[data-row-id="hover01"] .history-preview');
+    const second = page.locator('[data-row-id="hover02"] .history-preview');
+    const secondViews = second.locator('.history-preview-views');
+    await expect(secondViews).toHaveText('12');
+    await expect(second.locator('.history-preview-quality')).toHaveCount(0);
+    for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+        expect(await previewLabelStyle(secondViews)).toEqual(
+            await previewLabelStyle(first.locator('.history-preview-quality')));
+    }
     const libraryResponse = await page.request.get('/api/library');
     expect(libraryResponse.ok()).toBeTruthy();
     const library = await libraryResponse.json();
@@ -579,16 +668,18 @@ test('hover previews wait before loading and only play one montage at a time', a
         };
     });
 
-    const first = page.locator('[data-row-id="hover01"] .history-preview');
-    const second = page.locator('[data-row-id="hover02"] .history-preview');
     const firstVideo = first.locator('.history-preview-video');
     const secondVideo = second.locator('.history-preview-video');
+    const firstNew = first.locator('.history-preview-new');
+    const firstViews = first.locator('.history-preview-views');
     await expect(first).not.toHaveClass(/thumbnail-unavailable/);
     await expect(second).not.toHaveClass(/thumbnail-unavailable/);
     await expect(firstVideo).not.toHaveAttribute('src', /./);
     await expect(first.locator('.history-preview-quality')).toHaveText('720p');
     await expect(first.locator('.history-preview-quality')).toBeVisible();
     await expect(first.locator('.history-preview-duration')).toBeHidden();
+    await expect(firstNew).toHaveText('new');
+    await expect(firstViews).toHaveCount(0);
 
     await first.hover();
     await page.clock.runFor(249);
@@ -601,6 +692,10 @@ test('hover previews wait before loading and only play one montage at a time', a
     await expect(first.locator('.history-preview-quality')).toBeHidden();
     await expect(first.locator('.history-preview-duration')).toHaveText('2:05');
     await expect(first.locator('.history-preview-duration')).toBeVisible();
+    await expect(firstNew).toHaveText('new');
+    await expect(firstViews).toHaveCount(0);
+    const hoveredLibrary = await page.request.get('/api/library').then(response => response.json());
+    expect(hoveredLibrary.find(row => row.id === 'hover01').view_count).toBe(0);
 
     await page.locator('[data-row-id="hover01"] .history-preview-wrap .favorite-toggle').hover();
     await expect(firstVideo).toHaveAttribute('src', deliveries.hover01.url);
@@ -614,6 +709,19 @@ test('hover previews wait before loading and only play one montage at a time', a
     await expect.poll(() => page.evaluate(() => window.__hoverPreviewPlays)).toBe(2);
     await expect(secondVideo).toHaveAttribute('src', deliveries.hover02.url);
     await expect(second).toHaveClass(/preview-playing/);
+    await expect(secondViews).toHaveText('12');
+    const secondDuration = second.locator('.history-preview-duration');
+    await expect(secondDuration).toHaveText('1:01:01');
+    await expect(secondDuration).toBeVisible();
+    const previewBox = await second.boundingBox();
+    const badgeBox = await secondViews.boundingBox();
+    const durationBox = await secondDuration.boundingBox();
+    const starBox = await page.locator('[data-row-id="hover02"] .history-preview-wrap .favorite-toggle').boundingBox();
+    expect(badgeBox.x - previewBox.x).toBeCloseTo(9);
+    expect(previewBox.x + previewBox.width - durationBox.x - durationBox.width).toBeCloseTo(9);
+    expect(badgeBox.y + badgeBox.height).toBeCloseTo(durationBox.y + durationBox.height);
+    expect(durationBox.x).toBeGreaterThan(badgeBox.x + badgeBox.width);
+    expect(starBox.y + starBox.height).toBeLessThan(badgeBox.y);
 
     await page.locator('.app-header').hover();
     await expect(secondVideo).not.toHaveAttribute('src', /./);

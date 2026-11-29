@@ -5559,9 +5559,16 @@ function renderHistoryCard(info) {
     menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}', { fromLibrary: true })"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
 
     const favoriteButton = renderFavoriteControl(info);
+    const videoPreview = hasVideoAssets(info);
     const viewCount = Math.max(0, Number.parseInt(info.view_count, 10) || 0);
-    const newBadge = viewCount === 0
-        ? '<span class="history-preview-label history-preview-new">new</span>'
+    const showViewCount = videoPreview && viewCount > 0;
+    const newBadge = viewCount === 0 ? '<span class="history-preview-label history-preview-new">new</span>' : '';
+    const viewBadge = showViewCount
+        ? `<span class="history-preview-label history-preview-views"><svg aria-hidden="true"><use href="#i-eye"/></svg>${viewCount}</span>`
+        : newBadge;
+    const viewDescriptionId = `preview-views-${escapeAttr(id)}`;
+    const viewDescription = showViewCount
+        ? `<span id="${viewDescriptionId}" hidden>${viewCount} ${viewCount === 1 ? 'view' : 'views'}</span>`
         : '';
     const quality = String(info.quality || '');
     const qualityBadge = quality
@@ -5571,7 +5578,6 @@ function renderHistoryCard(info) {
     const durationBadge = mediaDuration
         ? `<span class="history-preview-label history-preview-duration">${mediaDuration}</span>`
         : '';
-    const videoPreview = hasVideoAssets(info);
     const thumbnailState = videoPreview ? (info.assets?.thumbnail || 'queued') : 'failed';
     const thumbnailStatus = thumbnailState === 'failed' ? 'Preview unavailable' : 'Preparing preview';
     let preview;
@@ -5580,13 +5586,14 @@ function renderHistoryCard(info) {
         const playExt = info.filename.split('.').pop().toLowerCase();
         preview = `
                 <div class="history-preview-wrap">
-                    <button class="history-preview${thumbnailState === 'ready' ? '' : thumbnailState === 'failed' ? ' thumbnail-unavailable' : ' thumbnail-pending'}${mediaDuration ? ' has-preview-duration' : ''}" type="button" data-play-action data-download-id="${escapeAttr(id)}" data-play-label="${escapeAttr(playLabel)}" data-play-ext="${escapeAttr(playExt)}" aria-label="Play">
+                    <button class="history-preview${thumbnailState === 'ready' ? '' : thumbnailState === 'failed' ? ' thumbnail-unavailable' : ' thumbnail-pending'}${mediaDuration ? ' has-preview-duration' : ''}" type="button" data-play-action data-download-id="${escapeAttr(id)}" data-play-label="${escapeAttr(playLabel)}" data-play-ext="${escapeAttr(playExt)}" aria-label="Play"${showViewCount ? ` aria-describedby="${viewDescriptionId}"` : ''}>
                         <span class="history-preview-fallback"><svg><use href="#i-camera"/></svg><span>${thumbnailStatus}</span></span>
                         ${assetImage(id, 'loading="lazy"')}
                         <video class="history-preview-video" muted playsinline loop preload="none" aria-hidden="true"></video>
-                        ${newBadge}
+                        ${viewBadge}
                         ${qualityBadge}
                         ${durationBadge}
+                        ${viewDescription}
                     </button>
                     ${favoriteButton}
                 </div>`;

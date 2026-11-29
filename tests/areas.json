@@ -1288,6 +1288,7 @@
                 "browser": [
                     "tests/browser/live-updates.spec.cjs",
                     "tests/browser/live-refresh-overload.spec.cjs",
+                    "tests/browser/history-actions.spec.cjs",
                     "tests/browser/library-refresh-input.spec.cjs",
                     "tests/browser/asset-demand.spec.cjs",
                     "tests/browser/library-storage.spec.cjs",
@@ -1387,7 +1388,7 @@
                 },
                 {
                     "path": "static/app.js",
-                    "scope": "Player lifecycle, controls, seek, fullscreen, and session handoff"
+                    "scope": "Player lifecycle, controls, seek, fullscreen, session handoff, and Library preview view counts"
                 }
             ],
             "tests": {

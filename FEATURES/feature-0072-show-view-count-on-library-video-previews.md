@@ -1,7 +1,7 @@
 # Show view counts on Library video previews
 
 **Source:** User request to show view counts on video preview images\
-**Status:** Proposed\
+**Status:** Implemented\
 **Baseline:** Commit `9836f0a`, application version `0.70.1`\
 **Extends:** [Feature 0025, Track video views and show preview quality](feature-0025-track-video-views-and-preview-quality.md)
 

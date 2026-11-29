@@ -765,6 +765,18 @@ img[data-asset-state]:not([src]) { visibility: hidden; }
     left: 9px;
     background: var(--quality-4k-bg);
 }
+.history-preview-views {
+    bottom: 9px;
+    left: 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    /* Leave room for the hover duration beside long counts. */
+    font-family: Arial, sans-serif;
+    letter-spacing: -0.04em;
+    white-space: nowrap;
+}
+.history-preview-views svg { width: 1em; height: 1em; flex: none; }
 .history-preview-quality { right: 9px; bottom: 9px; }
 .history-preview-quality.is-4k { background: var(--quality-4k-bg); }
 .history-preview-duration { right: 9px; bottom: 9px; display: none; }
