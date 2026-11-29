@@ -10,6 +10,13 @@ without a framework or build step.
 
 ## Navigation
 
+Before investigating VDL source code, check the repository index with
+`codebase-memory-mcp`. If the index is missing or stale, index the repository
+before relying on graph results. Start with graph search for symbols and trace
+call paths through the graph. Use `rg` for literal text and index coverage gaps.
+If the MCP server is unavailable, report the failure and continue with local
+search.
+
 | Task | Start here |
 |---|---|
 | Bug reports | [Bug index](BUGS/BUG-INDEX.md) |
@@ -23,9 +30,6 @@ without a framework or build step.
 | Inline rename | Find `renameDrafts` in [static/app.js](static/app.js) and `rename_download` in [vdl.py](vdl.py). |
 | Theme or icons | Find the inline theme bootstrap and `i-*` SVG symbols in [templates/index.html](templates/index.html), `applyTheme` in [static/app.js](static/app.js), and theme variables in [static/styles.css](static/styles.css). |
 | Native setup or deployment | Follow [Native development](README.md#native-development), [Docker Compose](README.md#run-with-docker-compose), or [PODMAN.md](PODMAN.md) for Podman. The image uses the hashed [container dependency lock](requirements-container.txt). |
-
-If the `codebase-memory-mcp` index is stale, re-index the repository before
-relying on graph results.
 
 ## Implementation constraints
 
