@@ -5608,6 +5608,13 @@ async function sendLegacyPlaylistAction(action) {
     finally { clearTimeout(action.timer); clearTimeout(action.timeout); renderPlaylistActionStatus(); renderPlaylists(); renderPlaylistSaveStatus(); }
 }
 
+function renderHistorySourceField(url, actionAttributes, copyLabel) {
+    return `<div class="history-source-field">
+        <span>${escapeHtml(url)}</span>
+        <button type="button" class="history-source-copy" ${actionAttributes} aria-label="${escapeAttr(copyLabel)}" title="${escapeAttr(copyLabel)}"><svg class="menu-icon"><use href="#i-copy"/></svg>Copy</button>
+    </div>`;
+}
+
 function renderHistoryCard(info) {
     const id = String(info.id);
     const isFinished = info.status === 'finished';
@@ -5712,10 +5719,7 @@ function renderHistoryCard(info) {
                             </div>`
         : `<div class="history-info-section history-source-section">
                                 <div class="history-info-label">Original URL</div>
-                                <div class="history-source-field">
-                                    <span>${escapeHtml(info.url)}</span>
-                                    <button type="button" class="history-source-copy" data-url-action="copy" ${urlData} aria-label="Copy original URL" title="Copy original URL"><svg class="menu-icon"><use href="#i-copy"/></svg>Copy</button>
-                                </div>
+                                ${renderHistorySourceField(info.url, `data-url-action="copy" ${urlData}`, 'Copy original URL')}
                             </div>`;
 
     const metadata = [];
@@ -5990,41 +5994,46 @@ function attemptRowHtml(info) {
         finished: 'Finished', error: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted',
     };
     const sourceLabels = { url: 'URL', companion: 'Companion', upload: 'Upload', mounted_import: 'Mounted import' };
-    let host = '';
-    try { host = new URL(info.source_reference).host; } catch (_error) { }
     const active = ACTIVE_PROGRESS_STATUSES.has(info.status);
     const timing = `Started ${formatDateTime(info.started_at)} · ${info.ended_at
         ? `Completed ${formatDateTime(info.ended_at)}`
         : `Elapsed ${formatDuration(info.started_at, Date.now() / 1000)}`}`;
     let result = escapeHtml(info.error_summary || ({ cancelled: 'Stopped by user', interrupted: 'Work was interrupted' }[info.status]) || '');
+    const details = [];
     const revision = info.library_id && info.rename_revision;
     const model = revision ? renamePresentationModel(info.library_id, revision) : null;
     const filename = model ? displayFilename(model) : confirmedDisplayFilename(info);
     const filenameAttributes = revision ? ` data-rename-filename="${escapeAttr(info.library_id)}" data-rename-revision="${escapeAttr(revision)}"` : '';
     if (info.status === 'finished') {
-        const label = revision
+        const fileLabel = revision
             ? `<span${filenameAttributes}>${escapeHtml(filename)}</span>${renameSurfaceStatus({ id: info.library_id })}`
             : escapeHtml(filename);
-        const summary = [formatBytes(info.filesize), info.resolution,
-            info.library_id ? '' : info.media_state === 'removed' ? 'Media removed' : 'File unavailable',
-        ].filter(Boolean).join(' · ');
-        result = [label, escapeHtml(summary)].filter(Boolean).join(' · ');
+        const fileSummary = [formatBytes(info.filesize), info.resolution].filter(Boolean).join(' · ');
+        if (fileLabel) details.push(`<div>${fileLabel}</div>`);
+        if (fileSummary) details.push(`<div>${escapeHtml(fileSummary)}</div>`);
+        result = info.library_id ? '' : info.media_state === 'removed' ? 'Media removed' : 'File unavailable';
     } else if (active) {
         result = escapeHtml([info.progress, formatSpeed(info.speed), info.eta == null ? '' : `ETA ${formatEta(info.eta)}`].filter(Boolean).join(' · '));
     }
+    if (info.error_details) details.push(`<div>${escapeHtml(info.error_details)}</div>`);
     const image = info.library_id
         ? assetImage(info.library_id, 'class="attempt-thumbnail" loading="lazy"')
         : '<span class="attempt-placeholder" aria-hidden="true"><svg><use href="#i-download"/></svg></span>';
-    const action = (name, label) => `<button type="button" data-attempt-action="${name}" data-attempt-id="${escapeAttr(info.id)}">${label}</button>`;
+    const actionAttributes = name => `data-attempt-action="${name}" data-attempt-id="${escapeAttr(info.id)}"`;
+    const action = (name, label) => `<button type="button" ${actionAttributes(name)}>${label}</button>`;
+    const sourceField = info.source_reference
+        ? renderHistorySourceField(info.source_reference, actionAttributes('copy'), 'Copy source URL')
+        : '';
     const statusTag = `<span class="attempt-status" data-attempt-status="${escapeAttr(info.status)}">${escapeHtml(statusLabels[info.status] || info.status)}</span>`;
     return `${image}<div class="attempt-copy">
         <div class="attempt-title"><strong${info.title ? '' : filenameAttributes}>${escapeHtml(info.title || filename || 'Untitled attempt')}</strong>${statusTag}</div>
-        <div class="attempt-source">${escapeHtml([sourceLabels[info.source_type] || info.source_type, host].filter(Boolean).join(' · '))}${info.legacy ? ' · Legacy record' : ''}</div>
+        <div class="attempt-source">${escapeHtml(sourceLabels[info.source_type] || info.source_type || '')}${info.legacy ? ' · Legacy record' : ''}</div>
+        ${sourceField}
         <div class="attempt-timing">${escapeHtml(timing)}</div>
-        <div class="attempt-result">${result}</div>
-        <div class="attempt-actions">${info.library_id ? action('library', 'View in Library') : ''}${info.can_resume ? action('resume', 'Resume') : ''}${info.can_retry ? action('retry', 'Retry') : ''}${info.source_reference ? action('copy', 'Copy source URL') : ''}</div>
+        ${result ? `<div class="attempt-result">${result}</div>` : ''}
+        <div class="attempt-actions">${info.library_id ? action('library', 'View in Library') : ''}${info.can_resume ? action('resume', 'Resume') : ''}${info.can_retry ? action('retry', 'Retry') : ''}</div>
         ${info.download_id ? downloadCommandStatusSlot(info.download_id, info.id) : ''}
-        <details><summary>Details</summary><div class="attempt-details">${escapeHtml([info.source_reference, info.error_details].filter(Boolean).join('\n') || 'No additional details.')}</div></details>
+        <details><summary>Details</summary><div class="attempt-details">${details.join('') || 'No additional details.'}</div></details>
     </div>`;
 }
 

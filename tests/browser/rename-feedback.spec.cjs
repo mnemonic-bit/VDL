@@ -218,6 +218,7 @@ test('confirmed display filenames supersede submitted names in Info, search, His
         await page.locator('#attemptHistoryButton').click();
     };
     const attempt = page.locator('.attempt-row');
+    const attemptMetadata = attempt.locator('.attempt-details');
     const savedCopy = async name => {
         const downloadPromise = page.waitForEvent('download');
         await row.locator('.kebab-btn').click();
@@ -240,11 +241,13 @@ test('confirmed display filenames supersede submitted names in Info, search, His
     await row.getByRole('button', { name: 'Close info', exact: true }).click();
     await savedCopy(originalDisplay);
     await openHistory();
-    await expect(attempt.locator('.attempt-result')).toContainText('Renaming');
+    await attempt.locator('summary').click();
+    await expect(attemptMetadata).toBeVisible();
+    await expect(attemptMetadata).toContainText('Renaming');
     await releaseNext(gate);
     await expect.poll(async () => (await snapshot(page, id)).display_filename).toBe(finalDisplay);
-    await expect(attempt.locator('.attempt-result')).toContainText(finalDisplay);
-    await expect(attempt.locator('.attempt-result')).not.toContainText('Renaming');
+    await expect(attemptMetadata).toContainText(finalDisplay);
+    await expect(attemptMetadata).not.toContainText('Renaming');
     await page.reload();
     await expect(row.locator('.history-card-title')).toHaveText('Source Title');
     await openInfo(row);
@@ -263,7 +266,9 @@ test('confirmed display filenames supersede submitted names in Info, search, His
     await page.locator('#attemptSearchInput').fill('"Café on the river"');
     await page.locator('#attemptSearchInput').press('Enter');
     await expect(attempt).toHaveCount(1);
-    await expect(attempt.locator('.attempt-result')).toContainText(finalDisplay);
+    await attempt.locator('summary').click();
+    await expect(attemptMetadata).toBeVisible();
+    await expect(attemptMetadata).toContainText(finalDisplay);
     await expect(attempt.locator('.attempt-title strong')).toHaveText('Source Title');
 });
 

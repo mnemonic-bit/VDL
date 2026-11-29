@@ -44,6 +44,74 @@ test('Videos are the untabbed default; History owns Duplicates and restores Libr
     await expect(page.locator('#attemptHistoryPage')).toBeVisible();
 });
 
+test('finished attempts show the full source URL and disclose file metadata separately', async ({ page }) => {
+    const url = 'https://fixture.invalid/videos/episode?v=Tom%27s&t=42';
+    const filename = 'history-episode.mp4';
+    await seed(page, {
+        id: 'finished-metadata', status: 'finished', title: 'Finished episode',
+        file: true, name: filename, filesize: 2048, resolution: '1080p', url,
+    });
+    await openHistory(page);
+
+    const row = page.locator('.attempt-row');
+    const details = row.locator('details');
+    const summary = details.getByText('Details', { exact: true });
+    await expect(row.getByText(url, { exact: true })).toBeVisible();
+    for (const value of [filename, '2.0 KB', '1080p']) {
+        await expect(row.getByText(value)).toBeHidden();
+    }
+
+    const sourceField = row.locator('.history-source-field');
+    const sourceText = sourceField.getByText(url, { exact: true });
+    const copyButton = row.getByRole('button', { name: /copy.*url/i });
+    await expect(copyButton).toHaveCount(1);
+    await expect(sourceField.getByRole('button', { name: 'Copy source URL' }).locator('use')).toHaveAttribute('href', '#i-copy');
+    expect((await copyButton.boundingBox()).x).toBeGreaterThan((await sourceText.boundingBox()).x);
+    await copyButton.click();
+    await expect(row.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+    await page.locator('#attemptSearchToggle').click();
+    const search = page.locator('#attemptSearchInput');
+    await search.press('ControlOrMeta+V');
+    await expect(search).toHaveValue(url);
+    await search.press('Escape');
+
+    await summary.click();
+    const metadata = details.locator('.attempt-details');
+    await expect(metadata).toBeVisible();
+    await expect(metadata).toContainText(filename);
+    await expect(metadata).toContainText('2.0 KB');
+    await expect(metadata).toContainText('1080p');
+    const lineCount = await metadata.evaluate((element, values) => {
+        const tops = new Set();
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            for (const value of values) {
+                const start = node.data.indexOf(value);
+                if (start < 0) continue;
+                const range = document.createRange();
+                range.setStart(node, start);
+                range.setEnd(node, start + value.length);
+                tops.add(Math.round(range.getBoundingClientRect().top));
+            }
+        }
+        return tops.size;
+    }, [filename, '2.0 KB', '1080p']);
+    expect(lineCount).toBeGreaterThanOrEqual(2);
+    await expect(details).not.toContainText(url);
+    await expect(row.getByText(url, { exact: true })).toHaveCount(1);
+    await summary.click();
+    await expect(metadata).toBeHidden();
+
+    await row.getByRole('button', { name: 'View in Library' }).click();
+    const libraryRow = page.locator('#history-item-finished-metadata');
+    await libraryRow.locator('.kebab-btn').click();
+    await libraryRow.getByRole('button', { name: 'Info', exact: true }).click();
+    const originalUrl = libraryRow.locator('.history-source-field');
+    await expect(originalUrl.getByText(url, { exact: true })).toBeVisible();
+    await expect(originalUrl.getByRole('button', { name: 'Copy original URL' }).locator('use')).toHaveAttribute('href', '#i-copy');
+});
+
 for (const viewport of [{ width: 1280, height: 800 }, { width: 375, height: 667 }]) {
     test(`History navigation stays in view while each tab scrolls at ${viewport.width}px`, async ({ page }) => {
         await page.setViewportSize(viewport);

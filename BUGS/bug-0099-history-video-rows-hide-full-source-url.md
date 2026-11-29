@@ -2,20 +2,20 @@
 
 **Severity:** Low
 
-**Status:** Open. Reported by the user and supported by source inspection in
-VDL `1.0.0`. Browser reproduction was `not_run`.
+**Status:** Fixed locally in VDL `1.0.5`. The Chromium regression reproduced
+the bug on VDL `1.0.4`.
 
 ### Actual behavior
 
-In **History → Download attempts**, a video row shows the source type and
+In VDL `1.0.4`, **History → Download attempts** shows the source type and
 hostname. The full source URL appears inside **Details**, and **Copy source
 URL** appears separately in the row actions. A finished row also shows the
 file name, size, and quality together in its summary when those values are
-available. [History row rendering](../static/app.js#L5985)
+available.
 
 The video's **Info** dialog in the Library shows the full **Original URL**
 with a trailing copy button that uses the shared copy icon.
-[Info dialog URL field](../static/app.js#L5711)
+[Info dialog URL field](../static/app.js#L5611)
 
 ### Reproduction
 
@@ -41,3 +41,14 @@ with a trailing copy button that uses the shared copy icon.
   Verify that it shows the file name, size, and quality on two or three lines
   and that the full source URL appears only in the main row. Collapse
   **Details** and verify that the file metadata summary is hidden.
+
+### Fix verification
+
+- **AC-1**, **AC-2**, and **AC-3** `passed` in Chromium. The browser regression
+  compares the shared URL field with Library Info, pastes the copied URL into
+  the History filter, and checks the metadata layout and disclosure.
+  [Attempt History browser spec](../tests/browser/attempt-history.spec.cjs#L47)
+- The focused run `passed` with 158 Python tests and 165 Chromium tests.
+- The Python 3.12 unit coverage gate `passed` with 1,013 tests, 9 skips, and
+  93.1% `vdl.py` line coverage. The passing run used `TMPDIR=/dev/shm` after
+  the asset-queue test reached its deadline on the default temporary filesystem.

@@ -521,9 +521,9 @@ circular left-chevron button and its hover and keyboard focus styles.
 Issue 98 was fixed locally in version `1.0.4`. Back to Library and the
 available tabs stay visible below the app header while History content scrolls.
 
-Issue 99 tracks History video rows that show only the source hostname outside
-Details. The full URL should appear in the row with the Info dialog's trailing
-copy button. File name, size, and quality should appear in Details.
+Issue 99 was fixed locally in version `1.0.5`. History video rows show the
+recorded source URL with the Info dialog's trailing copy-button design. File
+name, size, and quality appear in Details.
 
 Issue 100 tracks newly finished Library cards whose thumbnails stay blank
 through reload and cached preview sequences that stall when replayed. A

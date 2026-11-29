@@ -447,8 +447,8 @@ test('attempt source remains escaped data and Continue keeps the stored URL', as
     await page.getByRole('button', { name: 'Close current downloads' }).click();
     await page.locator('#accountMenuButton').click();
     await page.locator('#attemptHistoryButton').click();
-    await page.locator('.attempt-row').first().locator('summary').click();
-    await expect(page.locator('.attempt-details').first()).toContainText(url);
+    const attempt = page.locator('.attempt-row').first();
+    await expect(attempt.getByText(url, { exact: true })).toBeVisible();
     expect(await page.evaluate(() => window.__injected)).toBeUndefined();
 });
 

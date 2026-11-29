@@ -2255,6 +2255,8 @@ body.history-open .create-playlist-button { display: none; }
     color: var(--error-text);
 }
 .attempt-source, .attempt-timing { color: var(--muted); font-size: 0.85em; margin-top: 5px; }
+.attempt-source + .history-source-field { margin-top: 4px; }
+.attempt-history-page .history-source-copy:focus-visible { outline-offset: -2px; }
 .attempt-result { margin-top: 8px; }
 .attempt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .attempt-copy summary { cursor: pointer; width: max-content; }
