@@ -8,12 +8,18 @@ async function attachTag(page, id, tag) {
 
 test.beforeEach(async ({ page }) => reset(page));
 
-test('inline tag editor commits, discards drafts, and removes with Backspace', async ({ page }) => {
-    await seed(page, { id: 'tag-edit', status: 'cancelled', progress: 'Stopped' });
+async function openLibraryTagEditor(page, id) {
+    await seed(page, { id, status: 'finished' });
     await refresh(page);
-    await openCurrent(page);
-    const row = page.locator('[data-row-id="tag-edit"]');
+    const row = page.locator(`#historyList [data-row-id="${id}"]`);
+    await expect(row).not.toHaveClass(/item-fade-in/);
+    await row.locator('.kebab-btn').click();
+    await row.getByRole('button', { name: 'Info', exact: true }).click();
+    return row.locator('.history-info-popover');
+}
 
+test('inline tag editor commits, discards drafts, and removes with Backspace', async ({ page }) => {
+    const row = await openLibraryTagEditor(page, 'tag-edit');
     await row.getByText('Add tags', { exact: true }).click();
     const input = row.locator('.tag-entry-input');
     await input.fill('Music Videos');
@@ -34,16 +40,12 @@ test('inline tag editor commits, discards drafts, and removes with Backspace', a
 });
 
 test('an unknown tag save retains its chip without restoring the submitted draft', async ({ page }) => {
-    await seed(page, { id: 'tag-fail', status: 'cancelled', progress: 'Stopped' });
-    await refresh(page);
-    await openCurrent(page);
+    const row = await openLibraryTagEditor(page, 'tag-fail');
     await page.route('**/api/tags/tag-fail', route => route.fulfill({
         status: 500,
         contentType: 'application/json',
         body: JSON.stringify({ error: 'Tag save failed' }),
     }));
-    const row = page.locator('[data-row-id="tag-fail"]');
-
     await row.getByText('Add tags', { exact: true }).click();
     await row.locator('.tag-entry-input').fill('Keep this draft');
     await row.locator('.tag-entry-input').press('Enter');
@@ -97,10 +99,7 @@ test('Escape closes Info without reaching the browser default action', async ({ 
 });
 
 test('tag affordance fills its row and disappears when editing starts', async ({ page }) => {
-    await seed(page, { id: 'tag-layout', status: 'cancelled', progress: 'Stopped' });
-    await refresh(page);
-    await openCurrent(page);
-    const row = page.locator('[data-row-id="tag-layout"]');
+    const row = await openLibraryTagEditor(page, 'tag-layout');
     const tagLine = row.locator('.tag-display-row');
     const hint = tagLine.getByText('Add tags', { exact: true });
 

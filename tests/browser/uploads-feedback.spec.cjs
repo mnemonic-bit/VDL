@@ -154,10 +154,17 @@ test('Stop before registration acknowledges remains pending and never starts tha
         const upload = row(page, 'stop-register.mp4');
         await expect.poll(() => registration.requests.length).toBe(1);
         const id = registration.requests[0].request.postDataJSON().id;
+        const disclosure = upload.locator('.current-download-disclosure');
+        await disclosure.click();
         await upload.getByRole('button', { name: 'Stop', exact: true }).click();
-        await expect(upload).toContainText('Stopping upload');
+        const feedback = upload.locator('.current-download-feedback-toggle');
+        await expect(feedback).toBeVisible();
+        await expect(feedback).toContainText('Stopping upload');
+        await feedback.click();
+        await expect(upload.getByRole('button', { name: 'Check upload status', exact: true })).toBeVisible();
+        await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
         await expect(upload).not.toContainText('Upload stopped');
-        await expect(upload).not.toContainText('Status: Cancelled');
+        await expect(upload.locator('.download-worker-status')).not.toHaveText('Cancelled');
         expect(transfers).toHaveLength(0);
         registration.release();
         await expect(upload).toContainText(/Upload stopped|Cancelled/);
@@ -182,7 +189,7 @@ test('Stop during transfer only announces cancellation after the server acknowle
         expect(cancel.requests).toHaveLength(1);
         await expect(upload).toContainText('Stopping upload');
         await expect(upload).not.toContainText('Upload stopped');
-        await expect(upload).not.toContainText('Status: Cancelled');
+        await expect(upload.locator('.download-worker-status')).not.toHaveText('Cancelled');
         await closeCurrent(page);
         await expect(summary(page)).toContainText('Stopping upload');
         await openCurrent(page);
@@ -257,7 +264,7 @@ test('a definite cancellation refusal retains worker state and dismissal permits
     });
     await upload.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(upload).toContainText('Cancellation refused');
-    await expect(upload).toContainText('Status: Downloading');
+    await expect(upload.locator('.download-worker-status')).toHaveText('Downloading');
     await expect(upload).not.toContainText('Upload stopped');
     await upload.getByRole('button', { name: 'Dismiss upload request', exact: true }).click();
     await expect(upload).toHaveCount(1);

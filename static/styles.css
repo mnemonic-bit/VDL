@@ -1858,8 +1858,64 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
 .current-drawer-body { flex: 1; min-height: 0; padding: 16px; overflow-y: auto; }
 .current-drawer-body .action-error { margin-bottom: 14px; }
 .current-drawer-body .history-item:last-child { margin-bottom: 0; }
-.current-drawer-body .history-item > .tag-row,
-.current-drawer-body .history-item > .tag-editor-shell { max-width: calc(100% - 80px); }
+.current-download-row { padding: 6px 10px; }
+.current-download-summary { display: flex; align-items: center; gap: 8px; }
+.current-download-disclosure {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    color: var(--fg);
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+}
+.current-download-disclosure:hover { background: var(--surface-3); }
+.current-download-disclosure:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.current-download-disclosure svg { width: 16px; height: 16px; }
+.current-download-disclosure[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.current-download-title,
+.current-download-status,
+.download-worker-status,
+.current-download-feedback-toggle span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.current-download-summary .current-download-title { flex: 1 1 0; min-width: 2.5ch; margin: 0; padding: 0; }
+.current-download-status { flex: 0 1 auto; min-width: 0; max-width: 55%; color: var(--muted); font-size: .85rem; }
+.current-download-status:has(.current-download-feedback-toggle) { display: flex; align-items: center; gap: 4px; }
+.current-download-feedback-toggle {
+    display: none;
+    align-items: center;
+    gap: 3px;
+    min-width: 24px;
+    min-height: 28px;
+    padding: 0 4px;
+    color: var(--fg);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font: inherit;
+}
+.current-download-feedback-toggle:hover { background: var(--surface-3); }
+.current-download-feedback-toggle:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.current-download-feedback-toggle svg { flex: none; width: 12px; height: 12px; }
+.current-download-feedback-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.current-download-row:has(.current-download-disclosure[aria-expanded="false"]) .current-download-feedback-toggle:not([hidden]) { display: inline-flex; }
+.current-download-row:has(.current-download-disclosure[aria-expanded="false"])
+    .current-download-status:has(.current-download-feedback-toggle:not([hidden])) { max-width: 70%; }
+.current-download-status:has(.current-download-feedback-toggle:not([hidden])) > .download-worker-status {
+    flex: none;
+    max-width: calc(100% - 28px);
+}
+.current-download-row:has(.current-download-disclosure[aria-expanded="false"]):not(:has(.current-download-feedback-toggle[aria-expanded="true"]))
+    > .current-download-feedback { display: none; }
+.current-download-actions { flex: none; }
+.current-download-details { margin-top: 6px; }
+.current-download-details[hidden] { display: none; }
 @media (max-width: 900px) {
     .header-search.expanded {
         position: absolute;
@@ -1930,6 +1986,11 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
         width: 100vw;
         border-left: 0;
     }
+    .current-drawer-body { padding-inline: 8px; }
+    .current-download-row { padding-inline: 8px; }
+    .current-download-summary { gap: 4px; }
+    .current-download-status { font-size: .8rem; }
+    .current-download-actions .action-group > .menu-wrap > .kebab-btn { padding-inline: 6px; }
     .extension-pairing-dialog-header { padding: 18px 18px 0; }
     .extension-pairing-dialog #extensionPairingInstructions { margin-right: 18px; margin-left: 18px; }
     .extension-pairing-ready { grid-template-columns: auto 1fr; margin-right: 18px; margin-left: 18px; }
@@ -2251,10 +2312,25 @@ body.history-open .create-playlist-button { display: none; }
 
 #downloadSubmissionStatus { margin: .65rem 0; color: var(--error-fg); font-size: .85rem; }
 .download-submission-row { overflow-wrap: anywhere; }
-.download-submission-row .download-command-message { margin-top: .5rem; color: var(--muted); font-size: .85rem; }
+.download-submission-row .current-download-status { max-width: 70%; }
+.download-submission-row .current-download-status .download-command-message {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.download-submission-row .current-download-feedback > .download-command-message { margin-top: 6px; }
 .download-submission-row[data-submission-state="unconfirmed"] .download-command-message > span,
 .download-submission-row[data-submission-state="rejected"] .download-command-message > span { color: var(--error-fg); }
-.download-submission-row button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.current-download-feedback .download-command-message button {
+    min-height: 28px;
+    padding: 3px 4px;
+    font-size: .8rem;
+    color: var(--fg);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+}
+.current-download-feedback button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 
 .upload-request-status { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; color: var(--muted); font-size: .85rem; margin-block: .4rem; }
 .upload-request-status button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: .3rem; padding: .3rem .5rem; cursor: pointer; }

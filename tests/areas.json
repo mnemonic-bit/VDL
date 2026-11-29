@@ -431,6 +431,29 @@
             },
             "expands_to": []
         },
+        "current-downloads": {
+            "summary": "Current Downloads disclosure defaults, manual choices, and visible actions during worker and submission updates.",
+            "source_hints": [
+                {
+                    "path": "static/app.js",
+                    "scope": "Current Downloads row rendering, disclosure state, and submission handoff"
+                },
+                {
+                    "path": "static/styles.css",
+                    "scope": "Current Downloads disclosure and narrow summary layout"
+                }
+            ],
+            "tests": {
+                "python": [],
+                "node": [],
+                "browser": [
+                    "tests/browser/current-downloads.spec.cjs"
+                ],
+                "media": [],
+                "container": []
+            },
+            "expands_to": []
+        },
         "database": {
             "summary": "Shared WAL connections, bounded contention, transactions, migrations, and durable publication.",
             "source_hints": [
@@ -1830,6 +1853,10 @@
                 {
                     "area": "crossfade",
                     "reason": "crossfade uses shared AppCase/local-media fixtures or the shared browser fixture and UI support; retain the entire area when changing that support contract."
+                },
+                {
+                    "area": "current-downloads",
+                    "reason": "Current Downloads uses the browser fixture and the deterministic downloader to hold worker slots and verify real queue admission."
                 },
                 {
                     "area": "database",

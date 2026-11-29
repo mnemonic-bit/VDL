@@ -338,7 +338,7 @@ function applyAssetReadiness(assets) {
         const card = document.querySelector(`#historyList [data-row-id="${CSS.escape(id)}"]`);
         if (card && renderedTemplates.has(card)) {
             const template = document.createElement('template');
-            template.innerHTML = renderItem(info, true).trim();
+            template.innerHTML = renderHistoryCard(info).trim();
             const next = template.content.firstElementChild;
             patchRenderedNode(card, renderedTemplates.get(card), next);
             renderedTemplates.set(card, next);
@@ -1347,16 +1347,19 @@ function renderDownloadSubmissionRow(record) {
     const fields = record.fields;
     const title = record.value.title || fields.url;
     const message = job ? 'Saved on server' : entry.message || 'Waiting for server confirmation.';
+    const statusLabel = actions ? { unconfirmed: 'Unconfirmed', rejected: 'Refused', conflicted: 'Conflict' }[status] : message;
     const options = [fields.quality && fields.qualityLabel, fields.container.toUpperCase(), fields.filename].filter(Boolean);
-    return `<div class="history-item download-submission-row" data-row-id="${escapeAttr(job?.download_id || record.key)}"
-        data-submission-key="${record.key}" data-submission-state="${status}"${job ? ` data-download-id="${escapeAttr(job.download_id)}" data-job-id="${escapeAttr(job.id)}" data-attempt-id="${escapeAttr(job.attempt_id)}"` : ''}>
-        <div class="item-title">${escapeHtml(title)}</div>
+    const id = job?.download_id || record.key;
+    const attributes = `data-submission-key="${record.key}" data-submission-state="${status}"${job ? ` data-download-id="${escapeAttr(job.download_id)}" data-job-id="${escapeAttr(job.id)}" data-attempt-id="${escapeAttr(job.attempt_id)}"` : ''}`;
+    const details = `
         ${record.value.title ? `<div class="meta">${escapeHtml(fields.url)}</div>` : ''}
-        ${options.length ? `<div class="meta">${escapeHtml(options.join(' · '))}</div>` : ''}
-        <div class="download-command-message">
-            <span role="status" aria-atomic="true">${escapeHtml(message)}</span>${actions}
-        </div>
-    </div>`;
+        ${options.length ? `<div class="meta">${escapeHtml(options.join(' · '))}</div>` : ''}`;
+    return renderCurrentDownloadRow({
+        id, title, details, attributes,
+        status: `<div class="download-command-message"><span role="status" aria-atomic="true" title="${escapeAttr(message)}">${escapeHtml(statusLabel)}</span></div>`,
+        feedback: actions ? `<div class="download-command-message"><span>${escapeHtml(message)}</span>${actions}</div>` : '',
+        submission: true,
+    });
 }
 
 function refreshDownloadSubmissions(active = null) {
@@ -1373,6 +1376,10 @@ function finishDownloadSubmission(record, job) {
     record.timers.forEach(clearTimeout);
     record.accepted = job;
     record.legacy = null;
+    // A collection read can show the worker row before the receipt links it to this submission.
+    if (currentDownloadDisclosure.has(record.key)) {
+        currentDownloadDisclosure.set(String(job.download_id), currentDownloadDisclosure.get(record.key));
+    }
     // Use the server identity to keep the same card when its worker row arrives.
     const list = document.getElementById('activeList');
     const pending = list.querySelector(`[data-row-id="${record.key}"]`);
@@ -1480,6 +1487,20 @@ function restoreDownloadSubmissionInput(fields) {
 }
 
 document.getElementById('activeList').addEventListener('click', async event => {
+    const disclosure = event.target.closest('.current-download-disclosure');
+    if (disclosure) {
+        const row = disclosure.closest('[data-row-id]');
+        currentDownloadDisclosure.set(row.dataset.rowId, disclosure.getAttribute('aria-expanded') === 'false');
+        row.querySelector('.current-download-feedback-toggle')?.setAttribute('aria-expanded', 'false');
+        disclosure.focus();
+        renderCurrentDownloadRows();
+        return;
+    }
+    const feedbackToggle = event.target.closest('.current-download-feedback-toggle');
+    if (feedbackToggle) {
+        feedbackToggle.setAttribute('aria-expanded', String(feedbackToggle.getAttribute('aria-expanded') === 'false'));
+        return;
+    }
     const button = event.target.closest('[data-submission-recovery]');
     const record = button && downloadSubmissions.get(button.closest('[data-submission-key]').dataset.submissionKey);
     if (!record) return;
@@ -1963,6 +1984,7 @@ function resetTagSession() {
     clearTimeout(uploadProgressRenderTimer); uploadProgressRenderTimer = null;
     renderUploadRecovery();
     resetDownloadSubmissions();
+    currentDownloadDisclosure.clear();
     for (const entry of compatibilityCommands.values()) entry.timers.forEach(clearTimeout);
     compatibilityCommands.clear(); commandNotices.clear(); commandAnnouncements.clear();
     ++attemptRequest;
@@ -3308,7 +3330,10 @@ function downloadCommandStatusSlot(id, attemptId = null) {
 function refreshDownloadCommandPresentations(root = document) {
     for (const node of root.querySelectorAll('[data-download-command-status]')) {
         const html = downloadCommandStatusHtml(node.dataset.downloadCommandStatus, node.dataset.commandAttempt || null);
-        if (node.innerHTML !== html) node.innerHTML = html;
+        if (node.innerHTML !== html) {
+            node.innerHTML = html;
+            updateCurrentDownloadFeedback(node.closest('.current-download-row'));
+        }
     }
     for (const button of root.querySelectorAll('[data-download-command]')) {
         const pending = downloadCommandIntents(button.dataset.downloadId);
@@ -3456,7 +3481,10 @@ function removalStatusSlot(id) {
 function refreshRemovalPresentations(root = document) {
     for (const node of root.querySelectorAll('[data-removal-status]')) {
         const html = removalStatusHtml(node.dataset.removalStatus);
-        if (node.innerHTML !== html) node.innerHTML = html;
+        if (node.innerHTML !== html) {
+            node.innerHTML = html;
+            updateCurrentDownloadFeedback(node.closest('.current-download-row'));
+        }
     }
     for (const row of root.querySelectorAll('[data-row-id]')) {
         const blocked = removalBlocksWrites(row.dataset.rowId);
@@ -4105,7 +4133,7 @@ function resumeDeferredHistoryFetch() {
 
 document.addEventListener('pointerdown', (ev) => {
     const target = ev.target.closest && ev.target.closest(
-        '#activeList .row-actions button, #historyList .row-actions button, #historyList .history-card-caption .kebab-btn');
+        '#activeList .current-download-summary button, #historyList .row-actions button, #historyList .history-card-caption .kebab-btn');
     if (target) heldRowActionPointers.add(ev.pointerId);
 }, true);
 
@@ -5706,17 +5734,48 @@ function renderHistoryCard(info) {
                 </article>`;
 }
 
-function renderItem(info, inHistoryView = false) {
-    if (inHistoryView) return renderHistoryCard(info);
+function renderCurrentDownloadRow({ id, title, status, actions = '', details, feedback, waiting = false, submission = false, attributes = '' }) {
+    const expanded = currentDownloadDisclosure.get(String(id)) ?? !waiting;
+    const detailsId = `current-download-details-${id}`;
+    const feedbackId = `current-download-feedback-${id}`;
+    const submissionClass = submission ? ' download-submission-row' : '';
+    const toggle = !submission || feedback
+        ? `<button type="button" class="current-download-feedback-toggle" aria-expanded="false" aria-controls="${escapeAttr(feedbackId)}"${submission ? ' aria-label="Submission recovery actions" title="Submission recovery actions"' : ' hidden'}>${submission ? '' : '<span></span>'}<svg aria-hidden="true"><use href="#i-caret-down"/></svg></button>`
+        : '';
+    return `<div class="history-item current-download-row${submissionClass}" data-row-id="${escapeAttr(id)}" ${attributes}>
+        <div class="current-download-summary">
+            <button type="button" class="current-download-disclosure" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeAttr(title)}" aria-expanded="${expanded}" aria-controls="${escapeAttr(detailsId)}"><svg aria-hidden="true"><use href="#i-caret-down"/></svg></button>
+            <div class="item-title current-download-title" title="${escapeAttr(title)}">${escapeHtml(title)}</div>
+            <div class="current-download-status">${status}${submission ? '' : toggle}</div>
+            <div class="row-actions current-download-actions">${actions}${submission ? toggle : ''}</div>
+        </div>
+        <div class="current-download-feedback" id="${escapeAttr(feedbackId)}">${feedback}</div>
+        <div class="current-download-details" id="${escapeAttr(detailsId)}"${expanded ? '' : ' hidden'}>${details}</div>
+    </div>`;
+}
 
+function updateCurrentDownloadFeedback(row) {
+    const button = row?.querySelector('.current-download-status .current-download-feedback-toggle');
+    if (!button) return;
+    // Command and removal updates can change these slots without reconciling the row.
+    const feedback = row.querySelector('.current-download-feedback');
+    const message = feedback.querySelector('[data-removal-state] > span:not(.options-spinner)')
+        || feedback.querySelector('[data-download-command-status] .download-command-message > span, [data-download-command-status] > span')
+        || feedback.querySelector('.upload-request-status > span');
+    const text = message?.textContent || '';
+    const label = button.querySelector('span');
+    if (label.textContent !== text) label.textContent = text;
+    button.title = text;
+    button.hidden = !text;
+    if (!text) button.setAttribute('aria-expanded', 'false');
+}
+
+function renderCurrentDownload(info) {
     const id = info.id;
     const isRunning = RUNNING_STATUSES.has(info.status);
     const isPaused = info.status === 'paused';
-    const isCancelled = info.status === 'cancelled';
-    const isTerminal = TERMINAL_STATUSES.has(info.status);
-    const isFinished = info.status === 'finished';
     const isUpload = info.source_type === 'upload';
-    const isCurrentTabStopped = !inHistoryView && (isCancelled || info.status === 'interrupted');
+    const isStopped = TERMINAL_STATUSES.has(info.status);
 
     // URLs stay in data attributes and are read through dataset by the
     // delegated click handler. Putting them inside inline JavaScript would
@@ -5731,10 +5790,9 @@ function renderItem(info, inHistoryView = false) {
         primary = `<button class="stop-btn icon-only" data-download-command="stop" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="stopDownload('${id}', this.dataset.commandAttempt || null)" aria-label="Stop" title="Stop">${renderActionProgressIcon('i-pause', info)}</button>`;
     } else if (isPaused) {
         primary = `<button class="continue-btn" data-download-command="unpause" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="unpauseDownload('${id}', this.dataset.commandAttempt || null)">${renderActionProgressIcon('i-play', info)}Resume</button>`;
-    } else if (!isUpload && info.browser_authenticated
-            && (isCancelled || info.status === 'interrupted')) {
+    } else if (!isUpload && isStopped && info.browser_authenticated) {
         primary = '<span class="firefox-resend" title="Open the source page while signed in, then click the VDL Companion toolbar action.">Re-send from Firefox</span>';
-    } else if (!isUpload && (isCancelled || info.status === 'interrupted')) {
+    } else if (!isUpload && isStopped) {
         primary = `<button class="continue-btn icon-only" data-download-command="resume" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-url-action="continue" data-download-id="${id}" ${urlData} aria-label="Continue" title="Continue">${renderActionProgressIcon('i-play', info)}</button>`;
     }
 
@@ -5750,26 +5808,11 @@ function renderItem(info, inHistoryView = false) {
         menuItems.push(`<button data-download-command="stop" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="stopDownload('${id}', this.dataset.commandAttempt || null)"><svg class="menu-icon"><use href="#i-stop"/></svg>Stop</button>`);
     }
 
-    if (isTerminal) {
-        if (!isUpload && !isFinished && !isCancelled && info.status !== 'interrupted') {
-            menuItems.push(`<button data-download-command="retry" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-url-action="reload" data-download-id="${id}" ${urlData}><svg class="menu-icon"><use href="#i-sync"/></svg>Reload</button>`);
-        }
-        if (!isUpload) {
-            menuItems.push(`<button data-url-action="copy" ${urlData}><svg class="menu-icon"><use href="#i-copy"/></svg>Copy URL</button>`);
-        }
-        menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}')"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
-    } else if (!isUpload) {
+    if (!isUpload) {
         menuItems.push(`<button data-url-action="copy" ${urlData}><svg class="menu-icon"><use href="#i-copy"/></svg>Copy URL</button>`);
     }
-
-    const hasPlay = isFinished && info.filename;
-    let playBtn = '';
-    if (hasPlay) {
-        const playLabel = displayFilename(info);
-        const playExt = info.filename.split('.').pop().toLowerCase();
-        // Filenames stay in data attributes so HTML entity decoding cannot
-        // turn stored text into executable inline JavaScript.
-        playBtn = `<button data-play-action data-download-id="${escapeAttr(id)}" data-play-label="${escapeAttr(playLabel)}" data-play-ext="${escapeAttr(playExt)}" aria-label="Play" title="Play"><svg class="icon"><use href="#i-camera"/></svg></button>`;
+    if (isStopped) {
+        menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}')"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
     }
 
     const kebabInner = menuItems.length ? `
@@ -5778,17 +5821,16 @@ function renderItem(info, inHistoryView = false) {
                     <div id="menu-${id}" class="kebab-menu">${menuItems.join('')}</div>
                 </div>` : '';
 
-    const leading = primary || playBtn;
-    const actions = (leading || menuItems.length)
-        ? `<div class="action-group">${leading}${kebabInner}</div>`
+    const actions = (primary || menuItems.length)
+        ? `<div class="action-group">${primary}${kebabInner}</div>`
         : '';
 
-    const isCurrentRow = !inHistoryView && CURRENT_TAB_STATUSES.has(info.status);
     const etaStr = isRunning ? formatEta(info.eta) : '';
     const downloadedPercent = itemProgressPercent(info);
-    const workerStatusLabel = ({ starting: 'Starting', downloading: 'Downloading', paused: 'Paused', cancelled: 'Cancelled', interrupted: 'Interrupted', finished: 'Finished', error: 'Failed' })[info.status] || info.status;
-    const downloadSummaryParts = [`<strong>Status:</strong> <span class="download-worker-status">${escapeHtml(workerStatusLabel)}</span>`];
-    if ((info.status === 'starting' && info.progress)
+    const waiting = info.status === 'starting' && info.progress === 'Waiting for a download slot';
+    const workerStatusLabel = waiting ? info.progress : ({ starting: 'Starting', downloading: 'Downloading', paused: 'Paused', cancelled: 'Cancelled', interrupted: 'Interrupted' })[info.status];
+    const downloadSummaryParts = [];
+    if ((info.status === 'starting' && info.progress && !waiting)
             || ((isRunning || isPaused) && String(info.progress).startsWith('Stopping download;'))) {
         downloadSummaryParts.push(escapeHtml(info.progress));
     }
@@ -5797,105 +5839,29 @@ function renderItem(info, inHistoryView = false) {
     if (summarySize) downloadSummaryParts.push(`<strong>Total size:</strong> ${summarySize}`);
     if (isUpload) downloadSummaryParts.push(`<strong>Bytes uploaded:</strong> ${formatBytes(info.downloaded_bytes) || '0 B'}`);
     else downloadSummaryParts.push(`<strong>Bytes downloaded:</strong> ${formatBytes(info.downloaded_bytes) || '0 B'}`);
-    if (info.resolution) downloadSummaryParts.push(`<strong>Quality:</strong> ${info.resolution}`);
+    if (info.resolution) downloadSummaryParts.push(`<strong>Quality:</strong> ${escapeHtml(info.resolution)}`);
     downloadSummaryParts.push(`<strong>${isUpload ? 'Uploaded' : 'Downloaded'}:</strong> ${downloadedPercent === null ? '&mdash;' : `${downloadedPercent}%`}`);
-    const downloadSummaryRow = isCurrentRow
-        ? `<div class="meta download-summary-row">
-                        <span>${downloadSummaryParts.join(' &middot; ')}</span>
-                        ${etaStr ? `<span class="eta-right">${etaStr}</span>` : ''}
-                    </div>`
-        : '';
-
-    let bottom = '';
-    if (!isRunning && !isCurrentTabStopped) {
-        if (!isFinished && info.status !== 'error' && !isPaused) {
-            let barClass = 'progress-bar-fill';
-            if (info.status === 'cancelled') barClass += ' cancelled';
-            else if (info.status === 'interrupted') barClass += ' interrupted';
-            let width = String(info.progress).replace('%', '');
-            if (isNaN(width)) width = 0;
-            bottom += `
-                        <div class="progress-bar-bg">
-                            <div class="${barClass}" style="width: ${width}%;"></div>
-                        </div>`;
-        }
-        const meta = [];
-        if (info.filename || renameIntent(id) || renameDrafts.has(id)) {
-            const base = displayFilename(info);
-            if (isFinished) {
-                meta.push(`<div class="file-meta-row"><strong>File:</strong>${renderRenameControl(id, base)}</div>`);
-            } else {
-                meta.push(`<div><strong>File:</strong> <span class="filename">${escapeHtml(base)}</span></div>`);
-            }
-        }
-        const sizeStr = formatBytes(info.filesize);
+    const requestedFormat = formatRequestedFormat(info);
+    const filename = displayFilename(info);
+    const meta = [];
+    if (isPaused) {
+        if (info.filename) meta.push(`<div><strong>File:</strong> <span class="filename">${escapeHtml(filename)}</span></div>`);
         const startedStr = formatDateTime(info.created_at);
-        const requestedFormat = formatRequestedFormat(info);
-        if (inHistoryView) {
-            const mediaParts = [];
-            if (info.resolution) mediaParts.push(`<strong>Quality:</strong> ${info.resolution}`);
-            if (sizeStr) mediaParts.push(`<strong>Size:</strong> ${sizeStr}`);
-            if (requestedFormat) mediaParts.push(`<strong>Requested format:</strong> ${escapeHtml(requestedFormat)}`);
-            if (mediaParts.length) {
-                meta.push(`<div class="history-media-row">${mediaParts.join(' &middot; ')}</div>`);
-            }
-
-            const timingParts = [];
-            if (startedStr) timingParts.push(`<strong>Started:</strong> ${startedStr}`);
-            const durationStr = formatDuration(info.created_at, info.finished_at);
-            if (durationStr) timingParts.push(`<strong>Duration:</strong> ${durationStr}`);
-            if (timingParts.length) {
-                meta.push(`<div class="history-timing-row">${timingParts.join(' &middot; ')}</div>`);
-            }
-        } else if (startedStr) {
-            meta.push(`<div><strong>Started:</strong> ${startedStr}</div>`);
-        }
-        if (!inHistoryView && requestedFormat) {
-            meta.push(`<div><strong>Requested format:</strong> ${escapeHtml(requestedFormat)}</div>`);
-        }
-        if (meta.length) bottom += `<div class="meta">${meta.join('')}</div>`;
+        if (startedStr) meta.push(`<div><strong>Started:</strong> ${startedStr}</div>`);
     }
+    if (requestedFormat) meta.push(`<div><strong>Requested format:</strong> ${escapeHtml(requestedFormat)}</div>`);
+    if (info.browser_authenticated) meta.push('<div><span class="firefox-session-label">Firefox session</span></div>');
 
-    let errorBlock = '';
-    if (info.status === 'error' && info.progress) {
-        const detail = String(info.progress);
-        const openAttr = openErrorIds.has(id) ? ' open' : '';
-        const showFormats = /--list-formats/i.test(detail);
-        errorBlock = `
-                    <details class="error-details"${openAttr} ontoggle="onErrorDetailsToggle('${id}', this)">
-                        <summary><svg class="chev"><use href="#i-chevron"/></svg><strong>Error details</strong></summary>
-                        <pre class="error-text">${escapeHtml(detail)}</pre>
-                        ${showFormats ? renderFormatsTable(info) : ''}
-                    </details>`;
-    }
-
-    let displayTitle = info.title || '';
-    if (!displayTitle && info.filename) {
-        const base = displayFilename(info);
-        displayTitle = base.replace(/\.[^.]+$/, '');
-    }
-    const authenticatedLabel = info.browser_authenticated
-        ? '<span class="firefox-session-label">Firefox session</span>'
-        : '';
-    const titleRow = displayTitle
-        ? `<div class="item-title" title="${escapeAttr(displayTitle)}">${escapeHtml(displayTitle)}${authenticatedLabel}${renameSurfaceStatus(info)}</div>`
-        : '';
-    const tagRow = renderTagControl(info);
-
-    return `
-                <div class="history-item" data-row-id="${id}">
-                    <div class="row-actions">${actions}</div>
-                    ${titleRow}
-                    ${renderFavoriteControl(info, true)}
-                    ${tagRow}
-                    ${bottom}
-                    ${downloadSummaryRow}
-                    ${uploadStatusSlot(id)}
-                    ${downloadCommandStatusSlot(id)}
-                    ${removalStatusSlot(id)}
-                    ${errorBlock}
-                </div>
-            `;
+    return renderCurrentDownloadRow({
+        id, title: info.title || filename || info.url || 'Download', waiting, actions,
+        status: `<span class="download-worker-status" title="${escapeAttr(workerStatusLabel)}">${escapeHtml(workerStatusLabel)}</span>`,
+        details: `${meta.length ? `<div class="meta">${meta.join('')}</div>` : ''}
+            <div class="meta download-summary-row">
+                <span>${downloadSummaryParts.join(' &middot; ')}</span>
+                ${etaStr ? `<span class="eta-right">${etaStr}</span>` : ''}
+            </div>`,
+        feedback: `${uploadStatusSlot(id)}${downloadCommandStatusSlot(id)}${removalStatusSlot(id)}`,
+    });
 }
 
 const DEFAULT_HISTORY_PAGE_SIZE = 10;
@@ -5913,6 +5879,7 @@ let historyOrderIds = [];
 let historyOrdering = 'favorites_first';
 let historyPageItems = [];
 let currentDownloadRows = [];
+const currentDownloadDisclosure = new Map();
 let _renderedActiveIds = new Set();
 let _renderedHistoryIds = new Set();
 const pendingActiveAnimations = new Set();
@@ -6813,7 +6780,6 @@ function renderCurrentProgress() {
     updateProgressIndicators(active);
     renderCurrentDownloadRows(active);
     const list = document.getElementById('activeList');
-    bindTagEditors(list);
     refreshDownloadCommandPresentations(list);
     refreshRemovalPresentations(list);
     renderUploadRecovery();
@@ -6938,7 +6904,7 @@ function renderDownloadCollections({ sortFavorites = false } = {}) {
     });
 
     renderCurrentDownloadRows(active);
-    reconcileCards(document.getElementById('historyList'), visiblePageItems, info => renderItem(info, true), 'data-row-id');
+    reconcileCards(document.getElementById('historyList'), visiblePageItems, renderHistoryCard, 'data-row-id');
     updateAssetViewport();
     refreshDownloadCommandPresentations();
     refreshRemovalPresentations();
@@ -6997,6 +6963,12 @@ function renderCurrentDownloadRows(active = null) {
     if (active) currentDownloadRows = active;
     const rows = currentDownloadRows.filter(info => !tagState.isFenced(String(info.id)));
     const currentIds = new Set(rows.map(info => String(info.id)));
+    const list = document.getElementById('activeList');
+    const focused = document.activeElement;
+    const focusedRow = focused?.matches('.current-download-disclosure') && list.contains(focused)
+        ? focused.closest('[data-row-id]') : null;
+    const focusedId = downloadSubmissions.get(focusedRow?.dataset.submissionKey)?.accepted?.download_id
+        || focusedRow?.dataset.rowId;
     for (const record of downloadSubmissions.values()) {
         const id = record.accepted?.download_id;
         if (id && ((active && record.currentRefreshed) || currentIds.has(id)
@@ -7007,14 +6979,20 @@ function renderCurrentDownloadRows(active = null) {
         }
     }
 
-    const list = document.getElementById('activeList');
-    reconcileCards(list, rows, row => row.submission ? renderDownloadSubmissionRow(row.submission) : renderItem(row), 'data-row-id');
     const ids = new Set(rows.map(row => String(row.id)));
+    for (const id of currentDownloadDisclosure.keys()) {
+        if (!ids.has(id)) currentDownloadDisclosure.delete(id);
+    }
+    reconcileCards(list, rows, row => row.submission ? renderDownloadSubmissionRow(row.submission) : renderCurrentDownload(row), 'data-row-id');
+    for (const row of list.children) updateCurrentDownloadFeedback(row);
     // A refresh can replace a newly inserted node before its animation starts.
     pendingActiveAnimations.forEach(id => {
         if (!ids.has(id)) pendingActiveAnimations.delete(id);
     });
     if (document.getElementById('currentDownloadsDrawer').open) {
+        if (focusedId && ids.has(String(focusedId)) && document.activeElement !== focused) {
+            list.querySelector(`[data-row-id="${CSS.escape(focusedId)}"] .current-download-disclosure`)?.focus();
+        }
         for (const id of ids) {
             if (!_renderedActiveIds.has(id) || pendingActiveAnimations.has(id)) {
                 const node = list.querySelector(`[data-row-id="${CSS.escape(id)}"]`);
@@ -9974,11 +9952,15 @@ const currentDownloadsDrawer = document.getElementById('currentDownloadsDrawer')
 currentDownloadsDrawer.addEventListener('close', () => {
     hideActionError();
     closeAllMenus();
+    for (const button of currentDownloadsDrawer.querySelectorAll('.current-download-feedback-toggle[aria-expanded="true"]')) {
+        button.setAttribute('aria-expanded', 'false');
+    }
     document.getElementById('currentDownloadsButton').setAttribute('aria-expanded', 'false');
     if (!newDownloadDialog.open) restoreDownloadFocus(currentDrawerReturnFocus);
     currentDrawerReturnFocus = null;
 });
 currentDownloadsDrawer.addEventListener('click', ev => {
+    if (ev.target !== currentDownloadsDrawer) return;
     const bounds = currentDownloadsDrawer.getBoundingClientRect();
     const outside = ev.clientX < bounds.left || ev.clientX > bounds.right
         || ev.clientY < bounds.top || ev.clientY > bounds.bottom;

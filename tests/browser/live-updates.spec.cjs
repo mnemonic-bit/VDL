@@ -65,7 +65,7 @@ test('SSE reconciliation renders Current metadata and moves finished rows to His
     await expect(summaryRow).toContainText('Quality: 720p');
     await expect(summaryRow).toContainText('Downloaded: 25%');
     await expect(summaryRow.locator('.eta-right')).toContainText('12s');
-    await expect(current.locator(':scope > .download-summary-row + .download-command-status')).toHaveCount(1);
+    await expect(current.locator('[data-download-command-status]')).toHaveCount(1);
     const etaRightDelta = await summaryRow.evaluate(element => {
         const eta = element.querySelector('.eta-right');
         return Math.abs(element.getBoundingClientRect().right - eta.getBoundingClientRect().right);

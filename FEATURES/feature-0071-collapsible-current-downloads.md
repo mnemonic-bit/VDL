@@ -1,7 +1,7 @@
 # Collapse Current Downloads rows
 
 **Source:** User request to simplify the Current Downloads list\
-**Status:** Proposed\
+**Status:** Implemented in version `0.72.0`\
 **Baseline:** Commit `9836f0a`, application version `0.70.1`
 
 ## Goal

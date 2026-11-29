@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test');
-const { reset, seed, refresh, openCurrent, switchAccount } = require('./support.cjs');
+const { reset, seed, refresh, switchAccount } = require('./support.cjs');
 
 const card = (page, id) => page.locator(`[data-row-id="${id}"]`);
 const star = row => row.locator('.favorite-toggle').first();
@@ -315,8 +315,8 @@ test('an unstarred filtered card stays in place until focus leaves the interacti
     await expect(card(page, 'favorite-filter-other')).toBeVisible();
 });
 
-test('favorite projections preserve rotation membership and Current controls use the same protocol', async ({ page }) => {
-    await ready(page, [{ id: 'favorite-rotation-a' }, { id: 'favorite-rotation-b' }, { id: 'favorite-current', status: 'cancelled' }]);
+test('favorite projections preserve rotation membership', async ({ page }) => {
+    await ready(page, [{ id: 'favorite-rotation-a' }, { id: 'favorite-rotation-b' }]);
     await page.request.post('/api/preferences', { data: { library_rotation_enabled: true, library_rotation_hours: 24 } });
     await refresh(page);
     const order = await ids(page);
@@ -344,15 +344,6 @@ test('favorite projections preserve rotation membership and Current controls use
     await page.locator('#accountMenuButton').focus();
     await expect.poll(() => ids(page)).toEqual(after.items.map(item => item.id));
     await expect(card(page, 'favorite-rotation-new')).toBeVisible();
-    await openCurrent(page);
-    const current = card(page, 'favorite-current');
-    const gate = gateFavorite(page, 'favorite-current');
-    await gate.installed;
-    await star(current).click();
-    await expect(star(current)).toHaveAttribute('aria-pressed', 'true');
-    await expect(feedback(current)).toContainText('Saving favorite');
-    await releaseNext(gate);
-    await expect(feedback(current)).toBeEmpty();
 });
 
 test('deletion and authentication reset fence late favorite acknowledgements', async ({ page }) => {

@@ -1,18 +1,16 @@
 const { test, expect } = require('@playwright/test');
-const { reset, seed, refresh, openCurrent } = require('./support.cjs');
+const { reset, seed, refresh } = require('./support.cjs');
 
-async function ready(page, id, { finished = false } = {}) {
-    await seed(page, { id, status: finished ? 'finished' : 'cancelled' });
+async function ready(page, id) {
+    await seed(page, { id, status: 'finished' });
     await refresh(page);
     await expect.poll(() => page.evaluate(() => hasTagProtocol())).toBe(true);
-    const row = page.locator(`[data-row-id="${id}"]`);
-    if (finished) {
-        // Firefox can scroll a clipped card during its entrance animation,
-        // moving the button between pointerdown and pointerup.
-        await expect(row).not.toHaveClass(/item-fade-in/);
-        await row.locator('.kebab-btn').click();
-        await row.getByRole('button', { name: 'Info', exact: true }).click();
-    } else await openCurrent(page);
+    const row = page.locator(`#historyList [data-row-id="${id}"]`);
+    // Firefox can scroll a clipped card during its entrance animation,
+    // moving the button between pointerdown and pointerup.
+    await expect(row).not.toHaveClass(/item-fade-in/);
+    await row.locator('.kebab-btn').click();
+    await row.getByRole('button', { name: 'Info', exact: true }).click();
     await row.getByText('Add tags', { exact: true }).click();
     return row;
 }
@@ -23,7 +21,7 @@ test.setTimeout(20_000);
 test('tags render immediately, queue and acknowledge with SSE blocked while retaining the input', async ({ page }, testInfo) => {
     await page.route('**/api/events', route => route.abort());
     await page.reload();
-    const row = await ready(page, 'immediate-tags', { finished: true });
+    const row = await ready(page, 'immediate-tags');
     const releases = [];
     const requests = [];
     await page.route('**/api/tags/immediate-tags', async route => {
@@ -122,7 +120,7 @@ test('a lost acknowledgement recovers its receipt without losing the next draft'
 
 test('unknown save survives leaving Info and never replaces newer typing', async ({ page }, testInfo) => {
     const id = `unknown-tag-${testInfo.repeatEachIndex}`;
-    const row = await ready(page, id, { finished: true });
+    const row = await ready(page, id);
     await page.route(`**/api/tags/${id}`, route => route.fulfill({ status: 500, contentType: 'application/json', body: '{}' }));
     const input = row.locator('.tag-entry-input');
     await input.fill('Uncertain');
@@ -246,7 +244,7 @@ test('deletion fences pending tags and a pre-deletion collection response cannot
     await expect.poll(() => Boolean(releaseWrite)).toBe(true);
     let releaseRead;
     let intercepted = false;
-    await page.route('**/api/current-downloads', async route => {
+    await page.route('**/api/library?*', async route => {
         if (intercepted) return route.continue();
         intercepted = true;
         const response = await route.fetch();

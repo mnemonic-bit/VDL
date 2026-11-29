@@ -215,6 +215,10 @@ test('explicit receipt checking resolves a committed unknown removal after its s
     const id = 'remove-check-closed';
     await ready(page, [{ id, status: 'cancelled' }]);
     await openCurrent(page);
+    const row = card(page, id);
+    const disclosure = row.locator('.current-download-disclosure');
+    await disclosure.click();
+    await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
     await missingReceipts(page);
     let writes = 0;
     await page.route(`**/api/remove/${id}`, async route => {
@@ -222,14 +226,18 @@ test('explicit receipt checking resolves a committed unknown removal after its s
         await route.fetch();
         await route.abort('failed');
     });
-    await removeThroughMenu(card(page, id));
-    await expect(status(card(page, id), id)).toContainText('Removal not confirmed');
+    await removeThroughMenu(row);
+    const feedback = row.locator('.current-download-feedback-toggle');
+    await expect(feedback).toBeVisible();
+    await expect(feedback).toContainText('Removal not confirmed');
+    await feedback.click();
+    await expect(recovery(row, 'check')).toBeVisible();
     await closeCurrent(page);
     await expect(summary(page)).toContainText('Removal not confirmed');
     await page.unroute('**/api/mutations/*');
     await recovery(summary(page), 'check').click();
     await expect(summary(page)).not.toContainText('Removal not confirmed');
-    await expect(card(page, id)).toHaveCount(0);
+    await expect(row).toHaveCount(0);
     expect(writes).toBe(1);
 });
 

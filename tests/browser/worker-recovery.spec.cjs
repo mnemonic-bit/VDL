@@ -18,11 +18,18 @@ for (const stage of [
         });
         await refresh(page);
         await openCurrent(page);
-        const summary = page.locator('[data-row-id="waiting-source"] .download-summary-row');
-        await expect(summary).toContainText(stage);
+        const row = page.locator('[data-row-id="waiting-source"]');
+        const summary = row.locator('.download-summary-row');
+        if (stage === 'Waiting for a download slot') {
+            await expect(row.locator('.download-worker-status')).toHaveText(stage);
+            await expect(summary).toBeHidden();
+            await row.locator('.current-download-disclosure').click();
+        } else {
+            await expect(summary).toContainText(stage);
+        }
         await expect(summary).toContainText('Bytes downloaded: 0 B');
         await expect(summary).toContainText('Downloaded: —');
-        await expect(page.locator('[data-row-id="waiting-source"]').getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
+        await expect(row.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
     });
 }
 
