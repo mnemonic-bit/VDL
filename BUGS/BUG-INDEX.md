@@ -502,6 +502,16 @@ Both Search fields submit after 2.5 seconds of inactivity or on Enter.
 The local Chromium and Firefox fixtures measured drawer closure and Search
 typing within 100 ms during a 2,000-row refresh.
 
+Issue 94 tracks intermittent delays before Library hover previews start.
+A paused Delete on another video delayed a cached montage for about 10.7
+seconds in Chromium and Firefox. Both operations acquire the same
+publication lock. The trigger in the reported deployment remains open.
+
+Issue 95 tracks media errors after clicking a Library preview. Chromium
+skipped a playable H.264 MOV because of its source type hint. Chromium and
+Firefox failed to play an MPEG-4 Part 2 MP4 even though its hover montage
+played. The trigger in the reported deployment remains open.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -597,6 +607,8 @@ typing within 100 ms during a 2,000-row refresh.
 - [Bug 0091 — Library rotation can lose the More actions click and queue behind media checks](bug-0091-library-rotation-info-click-and-storage-latency.md)
 - [Bug 0092 — Repeat current video reveals hidden playback controls](bug-0092-repeat-reveals-playback-controls.md)
 - [Bug 0093 — Library refresh delays clicks and Search typing](bug-0093-library-refresh-delays-clicks-and-search-typing.md)
+- [Bug 0094 — Library hover previews can stall before playback](bug-0094-library-hover-previews-stall-before-playback.md)
+- [Bug 0095 — Library preview can open the player with a media error](bug-0095-library-preview-opens-player-with-media-error.md)
 
 ## Accepted UI decisions
 
