@@ -30,21 +30,29 @@ test('tags render immediately, queue and acknowledge with SSE blocked while reta
         await route.continue();
     });
     const input = row.locator('.tag-entry-input');
+    const chipSpinners = row.locator('.tag-chip .tag-spinner');
+    const sendingChip = row.locator('.tag-chip[data-tag-state="sending"]');
+    await expect(chipSpinners).toHaveCount(0);
+    await input.fill('Music');
     await input.evaluate(element => {
         window.originalTagInput = element;
         element.addEventListener('keydown', event => {
-            if (event.key === 'Enter') window.tagFeedbackStarted = performance.now();
-        }, true);
-        window.addEventListener('keydown', event => {
-            if (event.key === 'Enter' && document.querySelector('.tag-spinner')) {
-                window.tagFeedbackMs = performance.now() - window.tagFeedbackStarted;
-            }
-        });
+            if (event.key !== 'Enter') return;
+            const startedAt = performance.now();
+            const tagKey = CSS.escape(tagSearchKey(element.value));
+            // The editor handles Enter before the event bubbles to window.
+            window.addEventListener('keydown', () => {
+                const spinner = element.closest('.tag-editor-shell')
+                    ?.querySelector(`.tag-chip[data-tag-key="${tagKey}"] .tag-spinner`);
+                if (spinner) window.tagFeedbackMs = performance.now() - startedAt;
+            }, { once: true });
+        }, { capture: true, once: true });
     });
-    await input.fill('Music');
     await input.press('Enter');
-    await expect(row.locator('.tag-chip[data-tag-state="sending"]')).toContainText('Music');
-    await expect(row.locator('.tag-spinner')).toHaveCount(1);
+    await expect(sendingChip).toContainText('Music');
+    await expect(chipSpinners).toHaveCount(1);
+    await expect(row.getByRole('button', { name: 'Play', exact: true })
+        .locator('.history-preview-waiting .tag-spinner')).toHaveCount(1);
     const feedbackMs = await page.evaluate(() => window.tagFeedbackMs);
     expect(feedbackMs).toBeLessThan(50);
     await testInfo.attach('local-feedback-latency', {
@@ -62,7 +70,7 @@ test('tags render immediately, queue and acknowledge with SSE blocked while reta
     await expect(input).toHaveValue('new draft');
     await expect(input).toBeFocused();
     expect(await input.evaluate(element => element === window.originalTagInput)).toBe(true);
-    const spinnerWidth = await row.locator('.tag-status-slot').first().evaluate(element => element.getBoundingClientRect().width);
+    const spinnerWidth = await sendingChip.locator('.tag-status-slot').evaluate(element => element.getBoundingClientRect().width);
     releases.shift()();
     await expect.poll(() => requests.length).toBe(2);
     await expect(row.locator('[data-remove-tag="Music"]')).toBeVisible();
@@ -71,7 +79,7 @@ test('tags render immediately, queue and acknowledge with SSE blocked while reta
     await expect(input).toBeFocused();
     releases.shift()();
     await expect(row.locator('[data-remove-tag="Tutorial"]')).toBeVisible();
-    await expect(row.locator('.tag-spinner')).toHaveCount(0);
+    await expect(chipSpinners).toHaveCount(0);
     await expect(input).toHaveValue('new draft');
     await input.press('Escape');
 });
@@ -92,8 +100,9 @@ test('a pending predecessor blocks Backspace and removal remains visible until a
     release();
     await expect(row.locator('[data-remove-tag="Pending"]')).toBeVisible();
     await row.locator('[data-remove-tag="Pending"]').click();
-    await expect(row.locator('.tag-chip-removing')).toContainText('Pending');
-    await expect(row.locator('.tag-spinner')).toHaveCount(1);
+    const removingChip = row.locator('.tag-chip.tag-chip-removing');
+    await expect(removingChip).toContainText('Pending');
+    await expect(removingChip.locator('.tag-spinner')).toHaveCount(1);
     release();
     await expect(row.locator('.tag-chip')).toHaveCount(0);
     await expect(input).toBeFocused();
@@ -221,12 +230,14 @@ test('pending chips keep a fixed status slot in dark theme with reduced motion',
     const input = row.locator('.tag-entry-input');
     await input.fill('<img src=x onerror=alert(1)>');
     await input.press('Enter');
-    await expect(row.locator('.tag-chip img')).toHaveCount(0);
-    await expect(row.locator('.tag-chip')).toContainText('<img src=x onerror=alert(1)>');
-    await expect(row.locator('.tag-spinner')).toHaveAttribute('aria-hidden', 'true');
-    await expect(row.locator('.tag-spinner')).toHaveCSS('animation-name', 'none');
+    const chip = row.locator('.tag-chip');
+    const spinner = chip.locator('.tag-spinner');
+    await expect(chip.locator('img')).toHaveCount(0);
+    await expect(chip).toContainText('<img src=x onerror=alert(1)>');
+    await expect(spinner).toHaveAttribute('aria-hidden', 'true');
+    await expect(spinner).toHaveCSS('animation-name', 'none');
     await expect(page.locator('#tagMutationStatus')).toContainText('Saving tag');
-    expect(await row.locator('.tag-status-slot').evaluate(element => element.getBoundingClientRect().width)).toBe(18);
+    expect(await chip.locator('.tag-status-slot').evaluate(element => element.getBoundingClientRect().width)).toBe(18);
     release();
     await expect(row.locator('.tag-remove')).toBeVisible();
     await input.press('Escape');

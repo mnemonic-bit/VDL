@@ -530,6 +530,10 @@ through reload and cached preview sequences that stall when replayed. A
 Chromium fixture reproduced both symptoms while an unrelated removal held
 the publication lock. The trigger in the reported deployment remains open.
 
+Issue 101 was fixed locally in version `1.0.7`. The Playwright tag-feedback
+tests check spinners and status slots inside tag chips. Hosted verification
+is pending.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -632,6 +636,7 @@ the publication lock. The trigger in the reported deployment remains open.
 - [Bug 0098 — History navigation scrolls out of view](bug-0098-history-navigation-scrolls-out-of-view.md)
 - [Bug 0099 — History video rows hide the full source URL](bug-0099-history-video-rows-hide-full-source-url.md)
 - [Bug 0100 — New download thumbnails and hover preview replay can stall](bug-0100-new-download-thumbnails-and-hover-replay-stall.md)
+- [Bug 0101 — Playwright tag-feedback tests match the History preview spinner](bug-0101-playwright-tag-feedback-matches-history-preview-spinner.md)
 
 ## Accepted UI decisions
 
