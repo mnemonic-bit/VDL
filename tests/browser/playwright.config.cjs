@@ -17,6 +17,6 @@ module.exports = defineConfig({
         trace: 'retain-on-failure',
         screenshot: 'only-on-failure',
     },
-    outputDir: 'test-results',
+    outputDir: process.env.VDL_BROWSER_OUTPUT_DIR || 'test-results',
     reporter: [['list']],
 });

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-import atexit
+from contextlib import contextmanager
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -28,43 +29,35 @@ def has_app(python):
     ).returncode == 0
 
 
+@contextmanager
 def start_fixture(port):
     python = os.environ.get("VDL_PYTHON") or shutil.which("python3")
-    env = os.environ.copy()
-    env.update({
-        "PORT": str(port),
-        "DOWNLOADS_DB": os.path.join(BROWSER_DIR, ".fixture-downloads.db"),
-        "DOWNLOADS_DIR": os.path.join(BROWSER_DIR, ".fixture-media"),
-        "FLASK_DEBUG": "0",
-        "PYTHONPATH": ROOT,
-    })
     if python and has_app(python):
-        os.makedirs(env["DOWNLOADS_DIR"], exist_ok=True)
-        process = subprocess.Popen(
-            [python, os.path.join(BROWSER_DIR, "fixture_app.py")],
-            cwd=ROOT,
-            env=env,
-        )
-
-        def cleanup():
-            process.terminate()
+        with tempfile.TemporaryDirectory(prefix="vdl-browser-") as fixture_dir:
+            env = os.environ.copy()
+            env.update({
+                "PORT": str(port),
+                "DOWNLOADS_DB": os.path.join(fixture_dir, "downloads.db"),
+                "DOWNLOADS_DIR": os.path.join(fixture_dir, "media"),
+                "FLASK_DEBUG": "0",
+                "PYTHONPATH": ROOT,
+            })
+            os.mkdir(env["DOWNLOADS_DIR"])
+            process = subprocess.Popen(
+                [python, os.path.join(BROWSER_DIR, "fixture_app.py")],
+                cwd=ROOT,
+                env=env,
+            )
             try:
-                process.wait(5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-            for path in (
-                env["DOWNLOADS_DB"], env["DOWNLOADS_DB"] + "-wal",
-                env["DOWNLOADS_DB"] + "-shm", env["DOWNLOADS_DIR"],
-            ):
-                if os.path.isdir(path):
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    try:
-                        os.unlink(path)
-                    except FileNotFoundError:
-                        pass
-
-        return process, cleanup
+                yield process
+            finally:
+                process.terminate()
+                try:
+                    process.wait(5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        return
 
     engine = os.environ.get("CONTAINER_ENGINE") or shutil.which("docker") or shutil.which("podman")
     if not engine:
@@ -84,10 +77,10 @@ def start_fixture(port):
     ]
     process = subprocess.Popen(command)
 
-    def cleanup():
+    try:
+        yield process
+    finally:
         subprocess.run([engine, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    return process, cleanup
 
 
 def wait_until_ready(process, base_url):
@@ -107,12 +100,11 @@ def wait_until_ready(process, base_url):
 def main():
     port = free_port()
     base_url = f"http://127.0.0.1:{port}"
-    process, cleanup = start_fixture(port)
-    atexit.register(cleanup)
-    try:
+    with start_fixture(port) as process:
         wait_until_ready(process, base_url)
         env = os.environ.copy()
         env["VDL_BROWSER_BASE_URL"] = base_url
+        env["VDL_BROWSER_OUTPUT_DIR"] = os.path.join(BROWSER_DIR, "test-results", f"run-{uuid.uuid4().hex}")
         local_playwright = os.path.join(BROWSER_DIR, "node_modules", ".bin", "playwright")
         playwright = os.environ.get("PLAYWRIGHT_CLI")
         if not playwright and os.path.isfile(local_playwright):
@@ -129,9 +121,6 @@ def main():
         )
         command.extend(["--config", "playwright.config.cjs", *sys.argv[1:]])
         return subprocess.run(command, cwd=BROWSER_DIR, env=env).returncode
-    finally:
-        cleanup()
-        atexit.unregister(cleanup)
 
 
 if __name__ == "__main__":

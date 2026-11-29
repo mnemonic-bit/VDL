@@ -39,6 +39,10 @@ uncertain, broaden explicitly, including all areas in the affected layers when
 necessary.
 
 During editing, rerun the failing native regression or the affected area/layer.
+Run each added or modified Playwright spec directly through
+`python3 tests/browser/run.py <spec>` before launching the wider browser
+selection. Proceed to the wider selection after those specs pass.
+
 After the change stabilizes, run the union of affected areas and relevant
 layers. Browser-visible changes require the relevant browser checks;
 decoding/merge changes require media checks; deployment/dependency changes
@@ -80,12 +84,20 @@ invalid command, map, or selection. Interruptions return a nonzero status.
 Skipped cases remain visible in native output and do not establish exercised
 behavior.
 
+### Local completion gate
+
 Report focused results separately from completion gates. Focused execution
 does not enforce coverage and cannot satisfy the completion requirement by
 itself. Run `./tests/run-all.sh --unit` and verify at least 90% `vdl.py` line
 coverage, using Python 3.12 for CI parity. Keep the existing broader CI/release
 checks. Rerun affected checks after implementation changes following a passed
 gate; an explanation-only edit does not require repeating a gate.
+
+For local verification, finish the focused runs before starting the full unit
+coverage gate. Run the gate by itself to give network fixtures and other
+timing-sensitive tests their normal execution budget. If a browser latency
+check fails during concurrent local runs, rerun that check by itself with the
+same thresholds.
 
 ## Commands
 
@@ -273,8 +285,10 @@ parity. Pending roadmap features have no absence assertions.
 - `scripts/network-smoke.sh` remains an explicitly nondeterministic external
   extractor diagnostic and is not part of any permanent tier.
 
-Failure screenshots and traces are generated under
-`tests/browser/test-results/` and are not golden inputs.
+`tests/browser/run.py` gives each invocation its own fixture state and writes
+Playwright diagnostics under `tests/browser/test-results/run-*/`. Pass
+`--output=<directory>` to choose a specific diagnostics directory. If running
+invocations concurrently, give each explicit `--output` a distinct directory.
 
 Feature 0051's initial tag delivery has deterministic production-module tests,
 transactional route tests, and browser tests with held mutation responses:
@@ -312,10 +326,9 @@ VDL_PYTHON=/path/to/python3.12 python3 tests/browser/run.py playlists-actions-fe
 VDL_TEST_BROWSER=firefox VDL_PYTHON=/path/to/python3.12 python3 tests/browser/run.py playlists-actions-feedback.spec.cjs playlists-feedback.spec.cjs playlists.spec.cjs
 ```
 
-Run the coverage gate separately from browser work so instrumentation of the
-large asset-queue regression has its normal execution budget. Deletion receipts
-recover the removed identity without returning its former private contents;
-they do not establish deletion of videos or media files.
+Deletion receipts recover the removed playlist identity. The playlist's
+former private contents stay private. Video and media-file deletion have
+separate verification checks.
 
 Feature 0055's playlist editor saves use the same production coordinator and
 actor-bound receipts while retaining integer playlist revisions:

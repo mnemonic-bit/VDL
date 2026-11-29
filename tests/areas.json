@@ -2005,7 +2005,7 @@
             ]
         },
         "test-tooling": {
-            "summary": "Test-area map schema, inventory ownership, deterministic planning, prerequisites, and adapters.",
+            "summary": "Test-area planning, prerequisites, browser runner isolation, and coverage.",
             "source_hints": [
                 {
                     "path": "tests/run-area.py",
@@ -2018,6 +2018,14 @@
                 {
                     "path": "tests/coverage_gate.py",
                     "scope": "Full Python coverage completion gate"
+                },
+                {
+                    "path": "tests/browser/run.py",
+                    "scope": "Browser fixture lifecycle and per-invocation diagnostic paths"
+                },
+                {
+                    "path": "tests/browser/playwright.config.cjs",
+                    "scope": "Playwright diagnostic output directory"
                 }
             ],
             "tests": {

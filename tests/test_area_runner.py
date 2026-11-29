@@ -417,6 +417,44 @@ class AdapterPlanTests(AreaFixture):
         self.assertIn('image', plan_text)
 
 
+class BrowserRunnerTests(unittest.TestCase):
+    def test_overlapping_invocations_keep_separate_fixtures_and_diagnostics(self):
+        spec = importlib.util.spec_from_file_location('vdl_browser_runner', ROOT / 'tests/browser/run.py')
+        browser_runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(browser_runner)
+        fixtures = []
+        outputs = []
+
+        def run_playwright(command, *, cwd, env):
+            fixture_env = spawn.call_args.kwargs['env']
+            database = Path(fixture_env['DOWNLOADS_DB'])
+            media = Path(fixture_env['DOWNLOADS_DIR'])
+            database.touch()
+            self.assertTrue(media.is_dir())
+            fixtures.append(database.parent)
+            outputs.append(Path(env['VDL_BROWSER_OUTPUT_DIR']))
+
+            if len(fixtures) == 1:
+                self.assertEqual(browser_runner.main(), 1)
+                self.assertTrue(database.exists())
+                self.assertTrue(media.is_dir())
+                self.assertFalse(fixtures[1].exists())
+            return subprocess.CompletedProcess(command, 1)
+
+        with (mock.patch.dict(os.environ, {'VDL_PYTHON': sys.executable, 'PLAYWRIGHT_CLI': 'playwright'}),
+              mock.patch.object(browser_runner, 'has_app', return_value=True),
+              mock.patch.object(browser_runner, 'wait_until_ready'),
+              mock.patch.object(sys, 'argv', ['run.py']),
+              mock.patch.object(subprocess, 'Popen') as spawn,
+              mock.patch.object(subprocess, 'run', side_effect=run_playwright)):
+            self.assertEqual(browser_runner.main(), 1)
+
+        self.assertEqual(len(set(fixtures)), 2)
+        self.assertEqual(len(set(outputs)), 2)
+        self.assertTrue(all(not fixture.exists() for fixture in fixtures))
+        self.assertTrue(all(output.parent == ROOT / 'tests/browser/test-results' for output in outputs))
+
+
 class RepositoryMapTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
