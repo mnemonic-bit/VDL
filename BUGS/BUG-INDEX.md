@@ -515,8 +515,8 @@ trigger in the reported deployment remains unconfirmed.
 Issue 96 was fixed locally in version `1.0.2`. History shows green Finished
 tags and red Failed tags with readable labels in Light and Dark themes.
 
-Issue 97 tracks History's rectangular Back to Library button. It should match
-the circular left-chevron button in Settings.
+Issue 97 was fixed locally in version `1.0.3`. History and Settings share the
+circular left-chevron button and its hover and keyboard focus styles.
 
 Issue 98 tracks History navigation that scrolls out of view. Back to Library
 and the available tabs should stay visible while History content scrolls.

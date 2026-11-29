@@ -384,7 +384,7 @@ body.settings-open { max-width: 1180px; }
 .current-downloads-button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .current-downloads-button svg { width: 18px; height: 18px; flex: none; }
 .current-downloads-button .badge { margin-left: 0; }
-.settings-back,
+.page-back-button,
 .new-download-close {
     display: inline-flex;
     align-items: center;
@@ -397,12 +397,14 @@ body.settings-open { max-width: 1180px; }
     border: 1px solid transparent;
     border-radius: 50%;
 }
-.settings-back:hover,
+.page-back-button:hover,
 .new-download-close:hover { color: var(--fg); background: var(--surface-3); border-color: var(--border-soft); }
-.settings-back:focus-visible,
+.page-back-button:focus-visible,
 .new-download-close:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
-.settings-back svg,
+.page-back-button svg,
 .new-download-close svg { width: 20px; height: 20px; }
+.page-back-button { flex: none; }
+.page-back-button svg { transform: rotate(90deg); }
 body.settings-open .header-search,
 body.settings-open .current-downloads-button,
 body.settings-open .playback-mode-control,
@@ -1557,8 +1559,6 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
     background: var(--bg);
 }
 .settings-page-header h1 { margin: 0; font-size: 1.7em; }
-.settings-back { flex: none; }
-.settings-back svg { transform: rotate(90deg); }
 .settings-search {
     position: relative;
     display: flex;
@@ -2214,11 +2214,12 @@ body.history-open .create-playlist-button { display: none; }
 .attempt-history-page[hidden], .attempt-history-page [hidden] { display: none; }
 .attempt-history-heading { display: flex; align-items: center; gap: 18px; margin-bottom: 20px; }
 .attempt-history-heading h1 { margin: 0; }
-.attempt-history-heading button, .attempt-actions button {
+.attempt-actions button {
     font: inherit; color: var(--fg); background: var(--surface-2);
     border: 1px solid var(--border); border-radius: 6px; padding: 7px 11px; cursor: pointer;
 }
-.attempt-history-page button:focus-visible, .attempt-history-page summary:focus-visible {
+.attempt-history-page button:focus-visible:where(:not(.page-back-button)),
+.attempt-history-page summary:focus-visible {
     outline: 2px solid var(--brand); outline-offset: 3px;
 }
 .attempt-history-list { display: flex; flex-direction: column; gap: 12px; }

@@ -44,6 +44,57 @@ test('Videos are the untabbed default; History owns Duplicates and restores Libr
     await expect(page.locator('#attemptHistoryPage')).toBeVisible();
 });
 
+for (const colorScheme of ['light', 'dark']) {
+    test(`History back button matches Settings and returns to Library in ${colorScheme} mode`, async ({ page }) => {
+        await page.emulateMedia({ colorScheme });
+        await openSettings(page);
+        await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+
+        const settingsBack = page.getByRole('button', { name: 'Back to videos', exact: true });
+        const historyBack = page.getByRole('button', { name: 'Back to Library', exact: true });
+        const library = page.getByRole('region', { name: 'Library', exact: true });
+        const history = page.getByRole('region', { name: 'History', exact: true });
+        const readStyles = (button, properties) => button.evaluate((element, names) => {
+            const style = getComputedStyle(element);
+            return Object.fromEntries(names.map(name => [name, style.getPropertyValue(name)]));
+        }, properties);
+        const buttonStyles = ['width', 'height', 'padding', 'border-radius', 'color', 'background-color', 'border-color'];
+        const focusStyles = ['outline-color', 'outline-style', 'outline-width', 'outline-offset'];
+        const iconStyles = ['width', 'height', 'transform'];
+
+        const settingsDefault = await readStyles(settingsBack, buttonStyles);
+        const settingsIcon = await readStyles(settingsBack.locator('svg'), iconStyles);
+        await settingsBack.hover();
+        const settingsHover = await readStyles(settingsBack, buttonStyles);
+        await page.mouse.move(0, 0);
+        await page.getByRole('searchbox', { name: 'Search settings' }).focus();
+        await page.keyboard.press('Shift+Tab');
+        await expect(settingsBack).toBeFocused();
+        const settingsFocus = await readStyles(settingsBack, focusStyles);
+        expect(settingsFocus['outline-style']).toBe('solid');
+        await settingsBack.click();
+
+        await openHistory(page);
+        await expect(historyBack).toBeVisible();
+        expect(await readStyles(historyBack, buttonStyles)).toEqual(settingsDefault);
+        await expect(historyBack.locator('svg use')).toHaveAttribute('href', '#i-chevron');
+        expect(await readStyles(historyBack.locator('svg'), iconStyles)).toEqual(settingsIcon);
+        await historyBack.hover();
+        expect(await readStyles(historyBack, buttonStyles)).toEqual(settingsHover);
+        await historyBack.click();
+        await expect(history).toBeHidden();
+        await expect(library).toBeVisible();
+
+        await openHistory(page);
+        await page.keyboard.press('Shift+Tab');
+        await expect(historyBack).toBeFocused();
+        expect(await readStyles(historyBack, focusStyles)).toEqual(settingsFocus);
+        await page.keyboard.press('Enter');
+        await expect(history).toBeHidden();
+        await expect(library).toBeVisible();
+    });
+}
+
 test('attempt status tags show readable outcome colors in both themes', async ({ page }) => {
     await seed(page, { id: 'success', status: 'finished', title: 'Completed download' });
     await seed(page, { id: 'failure', status: 'error', title: 'Failed download' });

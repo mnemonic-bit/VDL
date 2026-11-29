@@ -361,7 +361,9 @@
 
     <section id="attemptHistoryPage" class="attempt-history-page" aria-labelledby="attemptHistoryTitle" hidden>
         <div class="attempt-history-heading">
-            <button id="historyBackButton" type="button" onclick="closeAttemptHistory()">Back to Library</button>
+            <button id="historyBackButton" class="page-back-button" type="button" onclick="closeAttemptHistory()" aria-label="Back to Library">
+                <svg aria-hidden="true"><use href="#i-chevron"/></svg>
+            </button>
             <h1 id="attemptHistoryTitle" tabindex="-1">History</h1>
         </div>
         <div class="library-view-switch" role="tablist" aria-label="History views">
@@ -430,7 +432,7 @@
 
     <section id="settingsPage" class="settings-page" aria-labelledby="settingsTitle" hidden>
         <div class="settings-page-header">
-            <button id="settingsBackButton" class="settings-back" type="button" onclick="closeSettings()" aria-label="Back to videos">
+            <button id="settingsBackButton" class="page-back-button" type="button" onclick="closeSettings()" aria-label="Back to videos">
                 <svg aria-hidden="true"><use href="#i-chevron"/></svg>
             </button>
             <h1 id="settingsTitle">Settings</h1>

@@ -2,17 +2,14 @@
 
 **Severity:** Low
 
-**Status:** Open. Confirmed by source inspection in VDL `1.0.0`.
-Browser reproduction was `not_run`.
+**Status:** Fixed locally in VDL `1.0.3`. The Chromium regression reproduced
+the size and shape mismatch in Light and Dark themes on VDL `1.0.2`.
 
 ### Actual behavior
 
-The History header shows a rectangular **Back to Library** text button.
-The Settings header uses a circular icon button with a left-pointing chevron.
-[History button markup](../templates/index.html#L364)
-[History button styles](../static/styles.css#L2217)
-[Settings button markup](../templates/index.html#L433)
-[Settings button styles](../static/styles.css#L387)
+In VDL `1.0.2`, the History header shows a rectangular **Back to Library** text
+button. The Settings header uses a circular icon button with a left-pointing
+chevron.
 
 ### Reproduction
 
@@ -29,3 +26,11 @@ The Settings header uses a circular icon button with a left-pointing chevron.
 - **AC-2** In History, verify that the button has the accessible name
   **Back to Library**. Activate it by mouse and keyboard and verify that each
   activation returns to the Library.
+
+### Fix verification
+
+- **AC-1** and **AC-2** `passed` in Chromium and Firefox. The browser
+  regression compares the chevrons and the default, hover, and keyboard focus
+  styles in Light and Dark themes. It locates the History button by its
+  accessible name and verifies both mouse and keyboard activation.
+  [Attempt History browser spec](../tests/browser/attempt-history.spec.cjs#L47)
