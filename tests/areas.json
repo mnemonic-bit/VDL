@@ -1431,6 +1431,7 @@
                 "node": [],
                 "browser": [
                     "tests/browser/playback.spec.cjs",
+                    "tests/browser/playback-format.spec.cjs",
                     "tests/browser/custom-controls.spec.cjs",
                     "tests/browser/player-buffering-actions.spec.cjs",
                     "tests/browser/player-fullscreen-shortcut.spec.cjs",

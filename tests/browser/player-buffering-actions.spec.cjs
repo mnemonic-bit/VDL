@@ -198,7 +198,7 @@ test('media errors replace buffering with distinct usable recovery actions', asy
     await seed(page, { id: 'buffer-actions', name: 'broken.webm', status: 'finished', file: true });
     await refresh(page);
     await openVideo(page);
-    await expect(page.locator('#playerStatus')).toContainText('missing or uses an unsupported format');
+    await expect(page.locator('#playerStatus')).toContainText('browser may not support its format');
     await page.locator('#playerFullscreen').click();
     await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
     const bounds = await page.locator('#playerContainer').boundingBox();

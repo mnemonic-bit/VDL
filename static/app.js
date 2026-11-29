@@ -4568,6 +4568,16 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopHoverPreview();
 });
 
+function downloadVideoFile(id) {
+    const link = document.createElement('a');
+    link.href = '/api/file/' + encodeURIComponent(id) + '?download=1';
+    link.download = '';
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+}
+
 document.addEventListener('click', (ev) => {
     const favoriteAction = ev.target.closest('[data-favorite-action]');
     if (favoriteAction) toggleFavorite(favoriteAction);
@@ -4602,15 +4612,7 @@ document.addEventListener('click', (ev) => {
     const fileDownloadAction = ev.target.closest('[data-file-download-action]');
     if (fileDownloadAction) {
         closeAllMenus();
-        const link = document.createElement('a');
-        link.href = '/api/file/'
-            + encodeURIComponent(fileDownloadAction.dataset.downloadId)
-            + '?download=1';
-        link.download = '';
-        link.hidden = true;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        downloadVideoFile(fileDownloadAction.dataset.downloadId);
     }
     const urlAction = ev.target.closest('[data-url-action]');
     if (urlAction) {
@@ -7057,14 +7059,13 @@ let startVideosFullscreen = false;
 let skipVideoEdges = false;
 let playerStartedFullscreen = false;
 
-// MIME types for <source type="..."> — tells the browser the codec upfront so
-// it doesn't have to sniff, which is required for WEBM on some browsers.
+// Some browsers need a type hint for WebM. Leave MOV unhinted because
+// Chromium can reject video/quicktime before fetching a playable file.
 const _VIDEO_MIME = {
     mp4: 'video/mp4', m4v: 'video/mp4',
     webm: 'video/webm',
     mkv: 'video/x-matroska',
     ogg: 'video/ogg', ogv: 'video/ogg',
-    mov: 'video/quicktime',
     m4a: 'audio/mp4', mp3: 'audio/mpeg',
     opus: 'audio/ogg; codecs=opus',
     flac: 'audio/flac', wav: 'audio/wav',
@@ -8598,6 +8599,7 @@ function showPlayerTransition(message, actions = [], focusAction = null, { buffe
         skip: 'playerSkip',
         stop: 'playerStopEndless',
         settings: 'playerPlaybackSettings',
+        download: 'playerDownloadOriginal',
         close: 'playerTransitionClose',
     };
     // Repeated media events must not repeat the same live-region announcement.
@@ -8680,11 +8682,17 @@ function markPlaybackStarted(generation) {
     }
 }
 
-function handlePlaybackFailure(generation, message) {
+function handlePlaybackFailure(generation, message, { offerDownload = false } = {}) {
     if (generation !== endlessPlayback.loadGeneration
             || endlessPlayback.failedGeneration === generation) return;
     if (!endlessPlayback.active) {
-        if (playerIsOpen()) showPlayerTransition(message, ['close']);
+        if (!playerIsOpen()) return;
+        if (offerDownload) {
+            endlessPlayback.failedGeneration = generation;
+            showPlayerTransition(message, ['download', 'close']);
+        } else {
+            showPlayerTransition(message, ['close']);
+        }
         return;
     }
     clearPlaybackWatchdog();
@@ -8728,6 +8736,8 @@ function observePlaybackPromise(playback, generation) {
         error => {
             if (generation !== endlessPlayback.loadGeneration || playerPauseAborted(error)) return;
             if (!endlessPlayback.active) {
+                // A rejected play() can follow the source error for the same load.
+                if (endlessPlayback.failedGeneration === generation) return;
                 if (playerIsOpen()) showPlayerTransition(
                     error?.name === 'NotAllowedError' ? 'Your browser paused playback. Press Play to continue.'
                         : 'Playback could not start. Press Play to try again.', [],
@@ -8824,9 +8834,15 @@ function loadPlaybackItem(item, { automatic = false, seekSeconds = null, adopt =
         markPlaybackStarted(generation);
     });
     const onError = current(() => {
-        if (playerPreparation?.fade) failPlayerFade(playerPreparation);
-        else handlePlaybackFailure(
-            generation, 'This video is missing or uses an unsupported format.',
+        if (playerPreparation?.fade) {
+            failPlayerFade(playerPreparation);
+            return;
+        }
+        handlePlaybackFailure(
+            generation,
+            endlessPlayback.active ? 'This video is missing or uses an unsupported format.'
+                : 'This video could not be played. Your browser may not support its format, or the file may be unavailable.',
+            { offerDownload: true },
         );
     });
     video.addEventListener('loadedmetadata', onMetadata);
@@ -8849,9 +8865,6 @@ function loadPlaybackItem(item, { automatic = false, seekSeconds = null, adopt =
     }
 
     // Clear any previous <source> children and src attribute before reloading.
-    // Setting video.src directly doesn't carry a type hint; using a <source>
-    // element with an explicit type lets the browser decide playability before
-    // fetching, which is what makes WEBM work on browsers that need the hint.
     video.removeAttribute('src');
     video.innerHTML = '';
     const source = document.createElement('source');

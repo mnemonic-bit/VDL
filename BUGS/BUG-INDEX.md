@@ -507,10 +507,24 @@ A paused Delete on another video delayed a cached montage for about 10.7
 seconds in Chromium and Firefox. Both operations acquire the same
 publication lock. The trigger in the reported deployment remains open.
 
-Issue 95 tracks media errors after clicking a Library preview. Chromium
-skipped a playable H.264 MOV because of its source type hint. Chromium and
-Firefox failed to play an MPEG-4 Part 2 MP4 even though its hover montage
-played. The trigger in the reported deployment remains open.
+Issue 95 was fixed locally in version `1.0.1`. Chromium now fetches and plays
+the H.264 MOV fixture after clicking its Library preview. The single-video
+error panel explains browser format limitations and offers Download. The
+trigger in the reported deployment remains unconfirmed.
+
+Issue 96 tracks History status tags that use the same styling for successful
+and failed download attempts. Finished should have a green background, and
+Failed should have a red background.
+
+Issue 97 tracks History's rectangular Back to Library button. It should match
+the circular left-chevron button in Settings.
+
+Issue 98 tracks History navigation that scrolls out of view. Back to Library
+and the available tabs should stay visible while History content scrolls.
+
+Issue 99 tracks History video rows that show only the source hostname outside
+Details. The full URL should appear in the row with the Info dialog's trailing
+copy button. File name, size, and quality should appear in Details.
 
 ## Bug reports
 
@@ -609,6 +623,10 @@ played. The trigger in the reported deployment remains open.
 - [Bug 0093 — Library refresh delays clicks and Search typing](bug-0093-library-refresh-delays-clicks-and-search-typing.md)
 - [Bug 0094 — Library hover previews can stall before playback](bug-0094-library-hover-previews-stall-before-playback.md)
 - [Bug 0095 — Library preview can open the player with a media error](bug-0095-library-preview-opens-player-with-media-error.md)
+- [Bug 0096 — History status tags lack outcome colors](bug-0096-history-status-tags-lack-outcome-colors.md)
+- [Bug 0097 — History Back to Library button differs from Settings](bug-0097-history-back-button-differs-from-settings.md)
+- [Bug 0098 — History navigation scrolls out of view](bug-0098-history-navigation-scrolls-out-of-view.md)
+- [Bug 0099 — History video rows hide the full source URL](bug-0099-history-video-rows-hide-full-source-url.md)
 
 ## Accepted UI decisions
 

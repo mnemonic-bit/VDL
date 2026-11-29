@@ -2,9 +2,10 @@
 
 **Severity:** Medium
 
-**Status:** Open. Reproduced on VDL `0.72.1` (commit `d165712`) with headless
-Chromium `153.0.8010.12` and Firefox `155.0` on Debian 12. The browser, file
-format, and cause of the reporter's intermittent failures remain unconfirmed.
+**Status:** Fixed locally in VDL `1.0.1`. The controlled cases were reproduced
+on VDL `0.72.1` (commit `d165712`) with headless Chromium `153.0.8010.12` and
+Firefox `155.0` on Debian 12. The browser, file format, and cause of the
+reporter's intermittent failures remain unconfirmed.
 
 ### Actual behavior
 
@@ -93,3 +94,29 @@ remain open questions.
   missing file should still return HTTP 404. Both baseline checks `passed`.
   The existing `python -m unittest tests.test_playback -q` suite also
   `passed` all 10 tests.
+
+### Fix verification
+
+- **AC-1** `passed`. The shared player MIME hint table omits MOV so the
+  browser can fetch and inspect the stored file. The H.264 MOV played in
+  Chromium and Firefox after clicking the Library preview.
+- **AC-2** `passed`. The single-video error panel describes browser format
+  limitations and file availability. Its Download action uses the same
+  attachment route as the Library menu. Chromium and Firefox downloaded the
+  unsupported MP4 with its original filename and bytes after playback failed.
+- **AC-3** `passed`. The H.264 MP4 control played in both browsers after
+  closing the error panel. The existing
+  `test_non_finished_and_missing_files_are_not_playable` check returned
+  HTTP 404 after removal of a stored file.
+
+`python3 tests/browser/run.py playback-format.spec.cjs player-buffering-actions.spec.cjs`
+passed all 26 checks with the default Chromium configuration and all 26
+checks with `VDL_TEST_BROWSER=firefox`. The focused Python selection passed
+199 tests, including the missing-file check.
+
+The Python 3.12 unit gate (`./tests/run-all.sh --unit`) passed with 93.1%
+`vdl.py` line coverage. The gate ran 1,013 tests and skipped nine media tests,
+which passed in the separate media run.
+
+[Browser regressions](../tests/browser/playback-format.spec.cjs)
+[Playback route checks](../tests/test_playback.py)
