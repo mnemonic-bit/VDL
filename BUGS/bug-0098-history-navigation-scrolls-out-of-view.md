@@ -2,18 +2,15 @@
 
 **Severity:** Low
 
-**Status:** Open. Reported by the user and supported by source inspection in
-VDL `1.0.0`. Browser reproduction was `not_run`.
+**Status:** Fixed locally in VDL `1.0.4`. The Chromium regression reproduced
+the bug at desktop and mobile widths on VDL `1.0.3`.
 
 ### Actual behavior
 
-When a History view is long enough to scroll, the **Back to Library** button
-and the tab bar scroll out of view with the content. Users have to scroll back
-up to switch tabs or return to the Library. The tab bar shows **Download
-attempts**, **Duplicates**, and, for administrators, **Logs**.
-[History markup](../templates/index.html#L362)
-[History heading styles](../static/styles.css#L2215)
-[Tab bar styles](../static/styles.css#L1519)
+In VDL `1.0.3`, the **Back to Library** button and tab bar scroll out of view
+with the content. Users have to scroll back up to switch tabs or return to the
+Library. The tab bar shows **Download attempts**, **Duplicates**, and, for
+administrators, **Logs**.
 
 ### Reproduction
 
@@ -31,3 +28,11 @@ attempts**, **Duplicates**, and, for administrators, **Logs**.
 - **AC-2** From a scrolled position, select another tab and verify that its
   content opens. Scroll again and activate **Back to Library**. Verify that the
   Library opens without first scrolling to the top.
+
+### Fix verification
+
+- **AC-1** and **AC-2** `passed` in Chromium and Firefox at 1280 × 800 and
+  375 × 667. The browser regression scrolls all three tabs, checks that the
+  navigation stays fully visible below the app header, and clicks the tabs and
+  **Back to Library** from scrolled positions.
+  [Attempt History browser spec](../tests/browser/attempt-history.spec.cjs#L48)

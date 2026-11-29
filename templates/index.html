@@ -360,18 +360,20 @@
     </section>
 
     <section id="attemptHistoryPage" class="attempt-history-page" aria-labelledby="attemptHistoryTitle" hidden>
-        <div class="attempt-history-heading">
-            <button id="historyBackButton" class="page-back-button" type="button" onclick="closeAttemptHistory()" aria-label="Back to Library">
-                <svg aria-hidden="true"><use href="#i-chevron"/></svg>
-            </button>
-            <h1 id="attemptHistoryTitle" tabindex="-1">History</h1>
-        </div>
-        <div class="library-view-switch" role="tablist" aria-label="History views">
-            <button id="historyViewButton" type="button" role="tab" aria-selected="true" aria-controls="attemptHistoryMain" class="active">Download attempts</button>
-            <button id="duplicatesViewButton" type="button" role="tab" aria-selected="false" aria-controls="duplicatesPanel" tabindex="-1">Duplicates</button>
-            {% if is_admin %}
-            <button id="logsViewButton" type="button" role="tab" aria-selected="false" aria-controls="systemLogsPanel" tabindex="-1">Logs</button>
-            {% endif %}
+        <div class="attempt-history-navigation">
+            <div class="attempt-history-heading">
+                <button id="historyBackButton" class="page-back-button" type="button" onclick="closeAttemptHistory()" aria-label="Back to Library">
+                    <svg aria-hidden="true"><use href="#i-chevron"/></svg>
+                </button>
+                <h1 id="attemptHistoryTitle" tabindex="-1">History</h1>
+            </div>
+            <div class="library-view-switch" role="tablist" aria-label="History views">
+                <button id="historyViewButton" type="button" role="tab" aria-selected="true" aria-controls="attemptHistoryMain" class="active">Download attempts</button>
+                <button id="duplicatesViewButton" type="button" role="tab" aria-selected="false" aria-controls="duplicatesPanel" tabindex="-1">Duplicates</button>
+                {% if is_admin %}
+                <button id="logsViewButton" type="button" role="tab" aria-selected="false" aria-controls="systemLogsPanel" tabindex="-1">Logs</button>
+                {% endif %}
+            </div>
         </div>
         <section id="attemptHistoryMain" role="tabpanel" aria-labelledby="historyViewButton">
             <div id="attemptSearch" class="header-search" role="search">

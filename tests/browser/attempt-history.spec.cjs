@@ -44,6 +44,65 @@ test('Videos are the untabbed default; History owns Duplicates and restores Libr
     await expect(page.locator('#attemptHistoryPage')).toBeVisible();
 });
 
+for (const viewport of [{ width: 1280, height: 800 }, { width: 375, height: 667 }]) {
+    test(`History navigation stays in view while each tab scrolls at ${viewport.width}px`, async ({ page }) => {
+        await page.setViewportSize(viewport);
+        const count = 16;
+        for (let index = 0; index < count; index++) {
+            await seed(page, { id: `attempt-${index}`, status: 'error', title: `Download ${index}` });
+        }
+        const groups = Array.from({ length: count }, (_, index) => ({
+            byte_size: 100,
+            items: ['first', 'second'].map(member => ({
+                id: `duplicate-${index}-${member}`, title: `Duplicate ${index} ${member}`,
+            })),
+        }));
+        await page.route('**/api/duplicates', route => route.fulfill({ json: { groups } }));
+        const logs = Array.from({ length: count }, (_, index) => ({
+            id: count - index, created_at: 1793700000 - index, severity: 'info',
+            component: 'Preview cache', message: `Updated preview ${index}`,
+        }));
+        await page.route('**/api/system/logs?*', route => route.fulfill({ json: {
+            items: logs, page: 1, page_size: 50, total: count, pages: 1, snapshot_id: count,
+        } }));
+        await openHistory(page);
+
+        const history = page.getByRole('region', { name: 'History', exact: true });
+        const back = history.getByRole('button', { name: 'Back to Library' });
+        const views = [
+            { name: 'Download attempts', row: '.attempt-row' },
+            { name: 'Duplicates', row: '.duplicate-group' },
+            { name: 'Logs', row: '.system-log-entry' },
+        ];
+        const tabs = views.map(({ name }) => history.getByRole('tab', { name, exact: true }));
+        const appHeader = page.locator('.app-header');
+        const clickInPlace = async control => {
+            const { x, y, width, height } = await control.boundingBox();
+            await page.mouse.click(x + width / 2, y + height / 2);
+        };
+
+        for (const [index, { name, row }] of views.entries()) {
+            if (index > 0) await clickInPlace(tabs[index]);
+            await expect(tabs[index]).toHaveAttribute('aria-selected', 'true');
+            const panel = history.getByRole('tabpanel', { name, exact: true });
+            const rows = panel.locator(row);
+            await expect(rows).toHaveCount(count);
+            await rows.first().evaluate(element => element.scrollIntoView({ block: 'end' }));
+            const initialTop = (await rows.first().boundingBox()).y;
+            await rows.last().evaluate(element => element.scrollIntoView({ block: 'end' }));
+            await expect.poll(async () => (await rows.first().boundingBox()).y).toBeLessThan(initialTop - 100);
+            const header = await appHeader.boundingBox();
+            for (const control of [back, ...tabs]) {
+                await expect(control).toBeInViewport({ ratio: 1 });
+                expect((await control.boundingBox()).y).toBeGreaterThanOrEqual(header.y + header.height);
+            }
+        }
+
+        await clickInPlace(back);
+        await expect(page.getByRole('region', { name: 'Library', exact: true })).toBeVisible();
+    });
+}
+
 for (const colorScheme of ['light', 'dark']) {
     test(`History back button matches Settings and returns to Library in ${colorScheme} mode`, async ({ page }) => {
         await page.emulateMedia({ colorScheme });

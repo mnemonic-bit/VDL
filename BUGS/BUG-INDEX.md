@@ -518,12 +518,17 @@ tags and red Failed tags with readable labels in Light and Dark themes.
 Issue 97 was fixed locally in version `1.0.3`. History and Settings share the
 circular left-chevron button and its hover and keyboard focus styles.
 
-Issue 98 tracks History navigation that scrolls out of view. Back to Library
-and the available tabs should stay visible while History content scrolls.
+Issue 98 was fixed locally in version `1.0.4`. Back to Library and the
+available tabs stay visible below the app header while History content scrolls.
 
 Issue 99 tracks History video rows that show only the source hostname outside
 Details. The full URL should appear in the row with the Info dialog's trailing
 copy button. File name, size, and quality should appear in Details.
+
+Issue 100 tracks newly finished Library cards whose thumbnails stay blank
+through reload and cached preview sequences that stall when replayed. A
+Chromium fixture reproduced both symptoms while an unrelated removal held
+the publication lock. The trigger in the reported deployment remains open.
 
 ## Bug reports
 
@@ -626,6 +631,7 @@ copy button. File name, size, and quality should appear in Details.
 - [Bug 0097 — History Back to Library button differs from Settings](bug-0097-history-back-button-differs-from-settings.md)
 - [Bug 0098 — History navigation scrolls out of view](bug-0098-history-navigation-scrolls-out-of-view.md)
 - [Bug 0099 — History video rows hide the full source URL](bug-0099-history-video-rows-hide-full-source-url.md)
+- [Bug 0100 — New download thumbnails and hover preview replay can stall](bug-0100-new-download-thumbnails-and-hover-replay-stall.md)
 
 ## Accepted UI decisions
 

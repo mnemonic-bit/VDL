@@ -86,7 +86,14 @@ html[data-theme="dark"] {
     --player-backdrop: rgba(0,0,0,0.90);
 }
 html, body { background: var(--bg); color: var(--fg); }
-body { font-family: Arial, sans-serif; max-width: 800px; margin: 0 auto; padding: 92px 20px 90px; box-sizing: border-box; }
+body {
+    --app-header-min-height: 64px;
+    font-family: Arial, sans-serif;
+    max-width: 800px;
+    margin: 0 auto;
+    padding: 92px 20px 90px;
+    box-sizing: border-box;
+}
 body.settings-open { max-width: 1180px; }
 .auth-page { display: grid; place-items: center; min-height: 100vh; max-width: none; padding: 24px; }
 .auth-card {
@@ -117,7 +124,7 @@ body.settings-open { max-width: 1180px; }
     display: flex;
     align-items: center;
     justify-content: space-between;
-    min-height: 64px;
+    min-height: var(--app-header-min-height);
     padding: 10px 20px;
     background: var(--surface);
     border-bottom: 1px solid var(--border-soft);
@@ -1518,7 +1525,7 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
 .clear-btn:hover { background-color: var(--surface-hover); }
 .settings-page[hidden],
 .history-panel[hidden] { display: none; }
-.library-view-switch { display: flex; gap: 4px; margin-bottom: 18px; border-bottom: 1px solid var(--border); }
+.library-view-switch { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
 .library-view-switch button { padding: 9px 14px; color: var(--muted); background: transparent; border: 0; border-bottom: 2px solid transparent; font: inherit; cursor: pointer; }
 .library-view-switch button:hover { color: var(--fg); }
 .library-view-switch button.active { color: var(--fg); border-bottom-color: var(--brand); font-weight: 600; }
@@ -1974,8 +1981,8 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
     #playerFullscreen { margin-left: auto; }
 }
 @media (max-width: 560px) {
-    body { padding-top: 80px; }
-    .app-header { min-height: 56px; padding: 8px 12px; }
+    body { --app-header-min-height: 56px; padding-top: 80px; }
+    .app-header { padding: 8px 12px; }
     .app-title { font-size: 1.1em; }
     .header-search-toggle { width: 38px; height: 38px; }
     .endless-playback-button { width: 38px; min-height: 38px; height: 38px; padding: 0; justify-content: center; }
@@ -2212,6 +2219,13 @@ body.history-open .header-actions > .header-search,
 body.history-open .playback-mode-control,
 body.history-open .create-playlist-button { display: none; }
 .attempt-history-page[hidden], .attempt-history-page [hidden] { display: none; }
+.attempt-history-navigation {
+    position: sticky;
+    top: var(--app-header-min-height);
+    z-index: 4;
+    padding-bottom: 18px;
+    background: var(--bg);
+}
 .attempt-history-heading { display: flex; align-items: center; gap: 18px; margin-bottom: 20px; }
 .attempt-history-heading h1 { margin: 0; }
 .attempt-actions button {
