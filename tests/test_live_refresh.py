@@ -110,14 +110,14 @@ class LiveRefreshBackendTest(AppCase):
         assets = vdl._get_asset_queue()
         with mock.patch.object(vdl, 'generate_video_thumbnail', side_effect=generate), \
                 concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            work = pool.submit(assets.step)
+            work = pool.submit(assets._step_thumbnail)
             try:
                 self.assertTrue(entered.wait(2))
                 for method in (other_client.get, other_client.head):
                     second = method('/api/thumbnail/thumbnail')
                     self.assertEqual(second.status_code, 202)
                     self.assertEqual(second.headers['Cache-Control'], 'no-store')
-                self.assertFalse(assets.step())
+                self.assertFalse(assets._step_thumbnail())
                 self.assertEqual(calls, [media])
             finally:
                 release.set()
@@ -131,22 +131,19 @@ class LiveRefreshBackendTest(AppCase):
         assets = vdl._get_asset_queue()
         clock = mock.Mock(return_value=100)
         assets.clock = clock
-        with mock.patch.object(vdl, 'generate_video_thumbnail', return_value=False) as generate, \
-                mock.patch.object(vdl, 'generate_video_preview', return_value=False):
-            self.assertTrue(assets.step())
+        with mock.patch.object(vdl, 'generate_video_thumbnail', return_value=False) as generate:
+            self.assertTrue(assets._step_thumbnail())
             self.assertEqual(self.client.get('/api/thumbnail/thumbnail').status_code, 202)
             clock.return_value = 110
-            self.assertTrue(assets.step())  # Independent montage attempt.
-            self.assertFalse(assets.step())
+            self.assertFalse(assets._step_thumbnail())
             self.assertEqual(generate.call_count, 1)
             for instant in (140, 440):
                 clock.return_value = instant
-                self.assertTrue(assets.step())
-                self.assertTrue(assets.step())
+                self.assertTrue(assets._step_thumbnail())
             self.assertEqual(generate.call_count, 3)
             self.assertEqual(self.client.get('/api/thumbnail/thumbnail').status_code, 404)
             clock.return_value = 100000
-            self.assertFalse(assets.step())
+            self.assertFalse(assets._step_thumbnail())
             self.assertEqual(generate.call_count, 3)
 
     def test_thumbnail_and_montage_requests_deduplicate_persistent_tasks(self):
@@ -162,10 +159,11 @@ class LiveRefreshBackendTest(AppCase):
             thumbnail.assert_not_called()
             montage.assert_not_called()
         with vdl.db() as conn:
-            rows = conn.execute('SELECT kind, state, attempts FROM generated_assets').fetchall()
-        self.assertEqual(len(rows), 6)
-        self.assertEqual({row['state'] for row in rows}, {'queued'})
-        self.assertEqual({row['attempts'] for row in rows}, {0})
+            thumbnails = conn.execute(
+                "SELECT state,attempts FROM generated_assets WHERE kind='thumbnail'"
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in thumbnails], [('queued', 0)] * 3)
+        self.assertEqual(vdl._get_asset_queue().maintenance_status()['waiting'], 3)
 
     def test_backfill_batch_constructs_the_allowlist_once(self):
         for index in range(5):

@@ -88,14 +88,14 @@ class SchemaMigrationTest(unittest.TestCase):
                     "extension_request_id",
                     "duration_seconds", "media_metadata_probed",
                     "display_filename", "ingest_source_path", "tags_revision", "rename_revision",
-                    "command_revision", "removal_revision",
+                    "command_revision", "removal_revision", "preview_state", "preview_version",
                 })
                 self.assertTrue({
                     "tags", "download_tags", "app_config", "roles", "users",
                     "user_roles", "ingest_receipts", "media_hashes",
                     "extension_tokens", "playlists", "playlist_items",
                     "playlist_progress", "rename_operations", "download_commands",
-                    "removal_operations",
+                    "removal_operations", "preview_jobs", "preview_queue",
                 }.issubset(tables))
                 self.assertIn("write_sequence", playlist_progress_columns)
                 self.assertIn("name", user_columns)
@@ -111,6 +111,9 @@ class SchemaMigrationTest(unittest.TestCase):
                     vdl.db_get_download("legacy1")["status"],
                     "interrupted",
                 )
+                preview = vdl.db_get_download("legacy1")
+                self.assertEqual((preview["preview_state"], preview["preview_version"]),
+                                 ("pending", None))
                 self.assertIs(vdl.db_get_download("legacy1")["favorite"], False)
                 self.assertEqual(vdl.db_get_download("legacy1")["favorite_revision"], "0")
                 self.assertEqual(vdl.db_get_download("legacy1")["visibility_revision"], "0")

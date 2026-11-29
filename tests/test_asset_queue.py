@@ -66,7 +66,7 @@ class AssetQueueTests(unittest.TestCase):
         entry = {'id': name, 'filename': path, 'status': 'finished'}
         self.entries[name] = entry
         with self.db() as conn:
-            conn.execute('INSERT INTO downloads VALUES (?,?)', (name, 'finished'))
+            conn.execute('INSERT INTO downloads(id,status) VALUES (?,?)', (name, 'finished'))
         if register:
             self.queue.register(entry)
         return entry
@@ -81,16 +81,15 @@ class AssetQueueTests(unittest.TestCase):
             count += 1
         return count
 
-    def test_independent_tasks_deduplicate_and_preserve_enqueue_order(self):
+    def test_thumbnail_registration_deduplicates_and_preserves_enqueue_order(self):
         entry = self.add('first')
         self.queue.register(entry)
         self.add('second')
-        self.assertEqual(len(self.rows()), 4)
-        self.assertEqual(self.drain(), 4)
-        self.assertEqual(self.generated, [('first.mp4', 'thumbnail'), ('first.mp4', 'montage'),
-                                          ('second.mp4', 'thumbnail'), ('second.mp4', 'montage')])
-        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'ready', 'montage': 'ready'})
-        self.assertEqual(self.notifications.count('first'), 2)
+        self.assertEqual(len(self.rows()), 2)
+        self.assertEqual(self.drain(), 2)
+        self.assertEqual(self.generated, [('first.mp4', 'thumbnail'), ('second.mp4', 'thumbnail')])
+        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'ready', 'montage': 'pending'})
+        self.assertEqual(self.notifications.count('first'), 1)
 
     def test_priority_tiers_view_order_stale_requests_and_same_set(self):
         for name in ('background', 'page1', 'page2', 'page3'):
@@ -99,10 +98,10 @@ class AssetQueueTests(unittest.TestCase):
         self.queue.replace_demand('user-b', 'tab-b', 1, ['page3'])
         self.queue.replace_demand('user-a', 'tab-a', 2, ['page1', 'page2'], 'page2')
         self.assertFalse(self.queue.replace_demand('user-b', 'tab-b', 1, ['background']))
-        self.drain(6)
+        self.assertEqual(self.drain(), 4)
         self.assertEqual(self.generated, [('page3.mp4', 'thumbnail'), ('page1.mp4', 'thumbnail'),
-                                          ('page2.mp4', 'thumbnail'), ('page2.mp4', 'montage'),
-                                          ('page3.mp4', 'montage'), ('page1.mp4', 'montage')])
+                                          ('page2.mp4', 'thumbnail'), ('background.mp4', 'thumbnail')])
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
 
     def test_replacing_tab_leaves_other_tabs_and_expiry_restores_background(self):
         for name in ('old', 'other', 'new'):
@@ -135,8 +134,9 @@ class AssetQueueTests(unittest.TestCase):
                 raise OSError('missing tool ' + 'x' * 400)
             return self.generate(kind, source, target)
         self.queue.generate = generator
-        self.queue.step()
-        self.queue.step()
+        self.assertTrue(self.queue.step())
+        self.queue.request_preview(entry)
+        self.assertTrue(self.queue.step())
         self.assertFalse(self.queue.step())
         self.assertEqual(self.rows()[0]['retry_at'], 1030)
         self.now = 1030
@@ -192,7 +192,7 @@ class AssetQueueTests(unittest.TestCase):
         failure['recovery_unavailable'] = False
         self.assertTrue(self.queue.step())
         self.assertEqual((self.rows()[0]['state'], self.rows()[0]['retry_at']), ('queued', 1030))
-        self.assertEqual(self.generated[-1], ('busy.mp4', 'montage'))
+        self.assertEqual(self.generated[-1], ('other.mp4', 'thumbnail'))
         self.drain()
         self.assertEqual({row['state'] for row in self.rows()[1:]}, {'ready'})
 
@@ -203,7 +203,7 @@ class AssetQueueTests(unittest.TestCase):
         self.now = 1330
         self.assertTrue(self.queue.step())
         self.assertFalse(self.queue.step())
-        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'failed', 'montage': 'ready'})
+        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'failed', 'montage': 'pending'})
         self.assertEqual(self.rows()[0]['attempts'], 3)
         self.assertEqual(self.generated.count(('busy.mp4', 'thumbnail')), 3)
         self.assertFalse(any('asset-tmp' in path for path in os.listdir(self.directory.name)))
@@ -227,16 +227,15 @@ class AssetQueueTests(unittest.TestCase):
         self.assertEqual(self.rows(), [])
         self.assertFalse(self.queue._deferred_failures)
 
-    def test_identity_change_requeues_both_kinds_without_serving_stale_assets(self):
+    def test_identity_change_requeues_thumbnail_without_serving_stale_assets(self):
         entry = self.add('changed')
         self.drain()
         with open(entry['filename'], 'ab') as output:
             output.write(b'changed')
         self.assertEqual(self.queue.readiness_many([entry])['changed'],
-                         {'thumbnail': 'queued', 'montage': 'queued'})
+                         {'thumbnail': 'queued', 'montage': 'pending'})
         self.queue.register(entry)
         self.assertFalse(os.path.exists(self.path(entry, 'thumbnail')))
-        self.assertFalse(os.path.exists(self.path(entry, 'montage')))
         self.drain()
         self.assertEqual(self.rows()[0]['attempts'], 1)
 
@@ -255,6 +254,12 @@ class AssetQueueTests(unittest.TestCase):
         for kind in ('thumbnail', 'montage'):
             with open(self.path(entry, kind), 'wb') as output:
                 output.write(b'cached')
+        with self.db() as conn:
+            conn.execute(
+                "INSERT INTO generated_assets(download_id,kind,version,source,state) "
+                "VALUES (?,'montage',?,?,'ready')",
+                (entry['id'], self.queue.versions['montage'], self.queue._identity(entry['filename'])),
+            )
         self.assertEqual(self.queue.register(entry), {'thumbnail': 'ready', 'montage': 'ready'})
         self.assertEqual(self.drain(), 0)
 
@@ -266,27 +271,28 @@ class AssetQueueTests(unittest.TestCase):
         registered = []
         first_generation = []
         elapsed = [0.0]
-        original_register = self.queue.register
+        original_register = self.queue._register_thumbnail
 
-        def slow_register(entry):
-            if threading.current_thread().name == 'vdl-assets':
+        def slow_register(entry, **kwargs):
+            if threading.current_thread() is self.queue._thumbnail_thread:
                 if not registered:
                     entered.set()
                     if not release.wait(3):
                         raise RuntimeError('Startup test did not release registration')
-                result = original_register(entry)
+                result = original_register(entry, **kwargs)
                 registered.append(entry['id'])
                 # Model a successful slow commit without wall-clock sleeps.
                 elapsed[0] += 0.3
                 return result
-            return original_register(entry)
+            return original_register(entry, **kwargs)
 
         def generate(kind, source, target):
             first_generation.append((len(registered), elapsed[0]))
             self.queue._stop.set()
+            self.queue._wake_workers()
             return self.generate(kind, source, target)
 
-        self.queue.register = slow_register
+        self.queue._register_thumbnail = slow_register
         self.queue.generate = generate
         with mock.patch('asset_generation.time.monotonic', side_effect=lambda: elapsed[0]):
             thread = self.queue.start()
@@ -297,7 +303,9 @@ class AssetQueueTests(unittest.TestCase):
             finally:
                 release.set()
                 thread.join(5)
+                self.queue._thumbnail_thread.join(5)
         self.assertFalse(thread.is_alive())
+        self.assertFalse(self.queue._thumbnail_thread.is_alive())
         self.assertEqual(self.generated, [('visible.mp4', 'thumbnail')])
         self.assertEqual(self.queue.readiness(visible)['thumbnail'], 'ready')
         self.assertEqual(first_generation, [(1, 0.3)])
@@ -329,15 +337,14 @@ class AssetQueueTests(unittest.TestCase):
         self.assertTrue(transactions)
         self.assertFalse(any(transactions), 'Unchanged registrations opened write transactions')
         self.assertFalse(replacement.step())
-        self.assertEqual(len(self.generated), 2)
-        for kind in ('thumbnail', 'montage'):
-            with open(self.path(cached, kind), 'rb') as stream:
-                self.assertEqual(stream.read(), b'generated')
+        self.assertEqual(len(self.generated), 1)
+        with open(self.path(cached, 'thumbnail'), 'rb') as stream:
+            self.assertEqual(stream.read(), b'generated')
 
     def test_slow_reconciliation_resumes_after_last_successful_registration(self):
         entries = [self.add(f'scan{index}', register=False) for index in range(3)]
         elapsed = [0.0]
-        original_register = self.queue.register
+        original_register = self.queue._register_thumbnail
         registered = []
 
         def slow_register(entry):
@@ -346,7 +353,7 @@ class AssetQueueTests(unittest.TestCase):
             elapsed[0] += 0.3
             return result
 
-        self.queue.register = slow_register
+        self.queue._register_thumbnail = slow_register
         with mock.patch('asset_generation.time.monotonic', side_effect=lambda: elapsed[0]):
             for entry in entries:
                 self.assertTrue(self.queue.reconcile_batch())
@@ -356,16 +363,16 @@ class AssetQueueTests(unittest.TestCase):
         self.assertEqual(registered, [entry['id'] for entry in entries])
         self.drain()
         self.assertEqual({row['state'] for row in self.rows()}, {'ready'})
-        self.assertEqual(len(self.generated), 6)
+        self.assertEqual(len(self.generated), 3)
 
     def test_failed_scan_registration_is_retried_before_advancing(self):
         entry = self.add('retry-scan', register=False)
-        with mock.patch.object(self.queue, 'register', side_effect=sqlite3.OperationalError('locked')):
+        with mock.patch.object(self.queue, '_register_thumbnail', side_effect=sqlite3.OperationalError('locked')):
             with self.assertRaises(sqlite3.OperationalError):
                 self.queue.reconcile_batch()
         self.assertTrue(self.queue.reconcile_batch())
-        self.assertEqual(self.drain(), 2)
-        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'ready', 'montage': 'ready'})
+        self.assertEqual(self.drain(), 1)
+        self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'ready', 'montage': 'pending'})
 
     def test_blocked_generation_serialization_deletion_and_next_priority(self):
         first = self.add('first')
@@ -399,7 +406,9 @@ class AssetQueueTests(unittest.TestCase):
     def test_visible_thumbnail_generates_during_montage_with_two_task_limit(self):
         background = self.add('background')
         self.assertTrue(self.queue.step())
+        self.queue.request_preview(background)
         later = self.add('later')
+        self.queue.request_preview(later)
         visible = [self.add(name) for name in ('visible1', 'visible2')]
         montage_started, release_montage = threading.Event(), threading.Event()
         thumbnail_started, release_thumbnail = threading.Event(), threading.Event()
@@ -444,7 +453,6 @@ class AssetQueueTests(unittest.TestCase):
             release_thumbnail.set()
             self.assertTrue(thumbnails_ready.wait(2), 'Visible thumbnails were not published during the montage')
             self.assertFalse(os.path.exists(self.path(background, 'montage')))
-            self.assertFalse(os.path.exists(self.path(later, 'thumbnail')))
         finally:
             release_thumbnail.set()
             release_montage.set()
@@ -532,7 +540,7 @@ class AssetQueueTests(unittest.TestCase):
             conn.execute("UPDATE generated_assets SET state='failed',attempts=3")
         replacement = self.make_queue(versions={'thumbnail': 3, 'montage': 5})
         replacement.register(entry)
-        self.assertEqual({row['version'] for row in self.rows()}, {3, 5})
+        self.assertEqual({row['version'] for row in self.rows()}, {3})
         self.assertEqual({row['attempts'] for row in self.rows()}, {0})
 
     def test_bounded_reconciliation_and_single_unattended_worker_for_1500_videos(self):
@@ -563,14 +571,15 @@ class AssetQueueTests(unittest.TestCase):
         while time.monotonic() < deadline:
             with self.db() as conn:
                 counts = conn.execute("SELECT COUNT(*),SUM(state='ready') FROM generated_assets").fetchone()
-            if counts[0] == 3000 and counts[1] == 3000:
+            if counts[0] == 1500 and counts[1] == 1500:
                 break
             time.sleep(.02)
         self.queue.stop()
-        self.assertEqual(tuple(counts), (3000, 3000))
+        self.assertEqual(tuple(counts), (1500, 1500))
         self.assertEqual(maximum, 1)
-        self.assertEqual(len(self.generated), 3000)
-        self.assertEqual(self.queue.readiness_many(entries[-10:])[entries[-1]['id']]['montage'], 'ready')
+        self.assertEqual(len(self.generated), 1500)
+        self.assertEqual(self.queue.readiness_many(entries[-10:])[entries[-1]['id']]['montage'], 'pending')
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
 
     def test_passive_reconciliation_does_not_renew_or_promote_expiring_demand(self):
         self.add('first')

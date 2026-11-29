@@ -71,7 +71,7 @@ class DownloadLifecycleTest(AppCase):
         self.assertEqual(Path(destination).stat().st_ino, inode)
         self.assertFalse(staged.exists())
 
-    def test_url_publication_queues_both_assets_without_extraction(self):
+    def test_url_publication_queues_only_thumbnail_without_extraction(self):
         FakeYoutubeDL.reset()
         download_id = self.insert('queued-url')
         with mock.patch.object(vdl.yt_dlp, 'YoutubeDL', FakeYoutubeDL), \
@@ -87,7 +87,7 @@ class DownloadLifecycleTest(AppCase):
             rows = conn.execute('SELECT kind,state FROM generated_assets WHERE download_id=? '
                                 'ORDER BY sequence', (download_id,)).fetchall()
         self.assertEqual([(row['kind'], row['state']) for row in rows],
-                         [('thumbnail', 'queued'), ('montage', 'queued')])
+                         [('thumbnail', 'queued')])
 
     def test_unknown_size_progress_exposes_live_metadata_and_indeterminate_state(self):
         download_id = self.insert("unknown1")

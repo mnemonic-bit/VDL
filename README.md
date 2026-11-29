@@ -7,15 +7,13 @@ organising entries with tags, and playing completed media.
 Live progress arrives over Server-Sent Events without browser polling.
 The UI and media APIs require a signed-in user.
 
-Completed videos automatically queue a thumbnail and hover montage, including
-uploads, mounted-file imports, and existing Library items found at startup.
-One shared queue prepares both kinds of preview across all users, even with
-no browser connected. Opening a Library page promotes its thumbnails, and
-intentional hover promotes that video's montage. A second generation slot
-lets a visible thumbnail proceed while a montage is running. The Library
-shows **Preparing preview** until a thumbnail is ready and updates it in place.
-Preview failures leave normal video playback available. Queue progress and
-bounded retries survive application restarts.
+Completed videos automatically queue a static thumbnail. When the server
+receives a thumbnail request, it also checks whether the video needs a hover
+preview sequence. Intentional hover gives the sequence priority. If a sequence
+is still being prepared, the card shows a spinner and starts playback when the
+sequence is ready. An older playable sequence can play during replacement.
+Accepted work and bounded retries survive application restarts. Administrators
+can see the current workload and individual outcomes in **History → Logs**.
 
 [![Latest release](https://img.shields.io/github/v/release/mnemonic-bit/VDL?display_name=tag&sort=semver)](https://github.com/mnemonic-bit/VDL/releases/latest)
 [![Main pipeline](https://github.com/mnemonic-bit/VDL/actions/workflows/main.yml/badge.svg?branch=main&event=push)](https://github.com/mnemonic-bit/VDL/actions/workflows/main.yml?query=branch%3Amain+event%3Apush)
@@ -175,17 +173,18 @@ the account menu for a separate list of acquisition attempts, or select its
 The Current downloads drawer remains available from both pages.
 
 Administrators also have a **Logs** tab in History. Its System logs show
-preview-cache maintenance progress, warnings, and restart checkpoints, with
-independent text and severity filters and pagination. Events and maintenance
-state live in `DOWNLOADS_DB`, so retaining the existing data volume preserves
-them across container replacements. Clear History does not erase these logs.
+one entry per published preview sequence or terminal job outcome, with text
+and severity filters and pagination. The status above the logs shows how many
+sequence jobs are waiting or generating. Jobs and logs live in `DOWNLOADS_DB`,
+so retaining the data volume preserves them across container replacements.
+Clear History keeps these logs.
 
 An unchanged video's verified old hover preview remains playable while the
-shared asset worker prepares the current recipe. Intentional hover promotes
-that upgrade; a background pass also upgrades caches after an initial
-30-second grace period, with at least 30 seconds between upgrade attempts.
-Active hovers keep their selected sequence until they end. Legacy caches
-without recorded source provenance are retained but cannot be served safely.
+asset worker prepares the current recipe. Thumbnail requests queue missing or
+outdated previews, with missing previews served first. Intentional hover gives
+a sequence priority for the next available encode. Active hovers keep their
+selected sequence until they end. The server requires recorded source
+provenance to serve a legacy sequence.
 
 After a current static thumbnail is published, the worker retires verified
 older JPEGs. Bounded startup discovery also finds leftovers from earlier

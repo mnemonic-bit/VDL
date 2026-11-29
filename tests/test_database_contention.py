@@ -320,10 +320,10 @@ class DatabaseContentionTest(AppCase):
         self.assertEqual(failures, [])
         self.assertEqual(len(logs.output), 1)
         diagnostic = logs.output[0]
-        for field in ('operation=register', 'thread_name=vdl-assets', 'phase=commit',
+        for field in ('operation=_register_thumbnail', 'thread_name=vdl-assets', 'phase=commit',
                       'execution_seconds=0.000', 'commit_seconds=0.300', 'result=ok code=None'):
             self.assertIn(field, diagnostic)
-        self.assertEqual(queue.readiness(entry), {'thumbnail': 'queued', 'montage': 'queued'})
+        self.assertEqual(queue.readiness(entry), {'thumbnail': 'queued', 'montage': 'pending'})
 
     def test_locked_authentication_never_calls_endpoint_or_retries_lookup(self):
         error = sqlite3.OperationalError('private diagnostic')

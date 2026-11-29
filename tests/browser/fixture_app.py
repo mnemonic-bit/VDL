@@ -223,22 +223,26 @@ def test_row():
     if updates:
         vdl.db_update_download(download_id, **updates)
     if filename and data.get("montage"):
-        with open(vdl._preview_path(vdl.db_get_download(download_id)), "wb") as montage:
+        entry = vdl.db_get_download(download_id)
+        preview_path = vdl._preview_path(entry)
+        with open(preview_path, "wb") as montage:
             montage.write(b"cached-montage")
+        queue = vdl._get_asset_queue()
+        with vdl._db_lock, vdl.db() as connection:
+            queue.maintenance.add_delivery(connection, entry, queue._identity(filename),
+                                           vdl._PREVIEW_CACHE_VERSION, preview_path)
+            queue.previews.set_state(connection, download_id, "ready", vdl._PREVIEW_CACHE_VERSION)
     if filename and data.get("thumbnail"):
         thumbnail_path = vdl._thumbnail_path(vdl.db_get_download(download_id))
         with open(thumbnail_path, "wb") as image:
             image.write(fixture_thumbnail if data["thumbnail"] == "decodable" else b"\xff\xd8cached-frame\xff\xd9")
-    # Mark explicit fixture sidecars against the newly published source. Normal
-    # publication registers work before these deterministic test bytes are added.
-    for kind, flag in (("thumbnail", "thumbnail"), ("montage", "montage")):
-        if filename and data.get(flag):
-            with vdl._db_lock, vdl.db() as connection:
-                connection.execute(
-                    "UPDATE generated_assets SET state='ready', source=? "
-                    "WHERE download_id=? AND kind=?",
-                    (vdl.AssetQueue._identity(filename), download_id, kind),
-                )
+        # Publication registers the thumbnail before the fixture writes its bytes.
+        with vdl._db_lock, vdl.db() as connection:
+            connection.execute(
+                "UPDATE generated_assets SET state='ready', source=? "
+                "WHERE download_id=? AND kind='thumbnail'",
+                (vdl.AssetQueue._identity(filename), download_id),
+            )
     if data.get("visibility") in ("public", "private"):
         vdl.db_set_download_visibility(download_id, data["visibility"])
     if data.get("source_type") in ("upload", "download"):

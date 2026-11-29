@@ -9,9 +9,9 @@ async function openLogs(page) {
 
 async function installLogs(page, { fail = false } = {}) {
     const calls = [];
-    const state = { fail, extra: false };
+    const state = { fail, extra: false, waiting: 49, generating: 1 };
     await page.route('**/api/preview-maintenance', route => route.fulfill({ json: {
-        state: 'running', discovery_complete: true, counters: { updated: 3, left: 49, failed: 1, skipped: 0 },
+        waiting: state.waiting, generating: state.generating,
     } }));
     await page.route('**/api/system/logs?*', async route => {
         const query = new URL(route.request().url()).searchParams;
@@ -48,7 +48,7 @@ test('History Logs render escaped events and accessible independent filters in b
     await installLogs(page);
     await openLogs(page);
     await expect(page.locator('#systemLogsPanel')).toBeVisible();
-    await expect(page.locator('#previewMaintenanceStatus')).toContainText('3 updated, 49 left, 1 failed');
+    await expect(page.locator('#previewMaintenanceStatus')).toHaveText('Preview queue has 49 waiting and 1 generating.');
     await expect(page.locator('.system-log-entry')).toHaveCount(50);
     await expect(page.locator('.system-log-entry').first()).toContainText('<script>private()</script>');
     expect(await page.locator('#systemLogsList script').count()).toBe(0);
@@ -80,6 +80,8 @@ test('maintenance hints, reconnect, and focus retain older page and focused cont
     await page.locator('.system-log-entry').first().evaluate(node => { window.__retainedLog = node; });
     await page.locator('#systemLogsRefresh').focus();
     state.extra = true;
+    state.waiting = 1;
+    state.generating = 0;
     for (const event of ['maintenance', 'ready', 'focus']) {
         const previous = calls.length;
         await page.evaluate(event => {
@@ -87,6 +89,7 @@ test('maintenance hints, reconnect, and focus retain older page and focused cont
             else window.__logStreams.at(-1).dispatchEvent(new MessageEvent(event, { data: '{}' }));
         }, event);
         await expect.poll(() => calls.length).toBeGreaterThan(previous);
+        await expect(page.locator('#previewMaintenanceStatus')).toHaveText('Preview queue has 1 waiting and 0 generating.');
         await expect(page.locator('#systemLogPageInfo')).toHaveText('Page 2 of 2');
         expect(calls.at(-1).snapshot_id).toBe('52');
         await expect(page.locator('#systemLogsRefresh')).toBeFocused();
@@ -115,9 +118,25 @@ test('legacy hover keeps the selected identity until pointer leaves after public
         return route.fulfill({ json: { available: true } });
     });
     let delivery = { available: true, current: false, identity: 'legacy-id', url: '/api/preview/legacy-hover?asset=legacy-id' };
+    const readiness = () => ({ thumbnail: 'queued', montage: delivery.current ? 'ready' : 'queued', montage_delivery: delivery });
+    await page.route('**/api/library?include_order=true', async route => {
+        const response = await route.fetch();
+        const library = await response.json();
+        const row = library.items.find(entry => entry.id === 'legacy-hover');
+        if (row) row.assets = readiness();
+        return route.fulfill({ response, json: library });
+    });
     await page.route('**/api/assets/demand', route => {
         const demand = route.request().postDataJSON();
-        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, { thumbnail: 'queued', montage: delivery.current ? 'ready' : 'queued', montage_delivery: delivery }])) } });
+        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, readiness()])) } });
+    });
+    let releaseFirstRequest;
+    let requestCount = 0;
+    const firstRequest = new Promise(resolve => { releaseFirstRequest = resolve; });
+    await page.route('**/api/preview/legacy-hover/demand', async route => {
+        const asset = readiness();
+        if (++requestCount === 1) await firstRequest;
+        return route.fulfill({ json: { assets: { 'legacy-hover': asset } } });
     });
     await seed(page, { id: 'legacy-hover', status: 'finished' });
     await refresh(page);
@@ -128,11 +147,16 @@ test('legacy hover keeps the selected identity until pointer leaves after public
         HTMLMediaElement.prototype.play = function () { window.__previewPlayCalls++; this.dispatchEvent(new Event('playing')); return Promise.resolve(); };
     });
     const preview = page.locator('[data-row-id="legacy-hover"] .history-preview');
-    await preview.hover();
-    await expect(preview.locator('video')).toHaveAttribute('src', '/api/preview/legacy-hover?asset=legacy-id');
-    delivery = { available: true, current: true, identity: 'current-id', url: '/api/preview/legacy-hover?asset=current-id' };
-    await page.evaluate(() => window.__logStreams.at(-1).dispatchEvent(new MessageEvent('assets', { data: '{}' })));
-    await page.waitForTimeout(400);
+    try {
+        await expect.poll(() => page.evaluate(() => montageDelivery('legacy-hover')?.identity)).toBe('legacy-id');
+        await preview.hover();
+        await expect.poll(() => requestCount).toBe(1);
+        await expect(preview.locator('video')).toHaveAttribute('src', '/api/preview/legacy-hover?asset=legacy-id');
+        await expect(preview.locator('.history-preview-waiting')).toBeHidden();
+        delivery = { available: true, current: true, identity: 'current-id', url: '/api/preview/legacy-hover?asset=current-id' };
+        await page.evaluate(() => window.__logStreams.at(-1).dispatchEvent(new MessageEvent('assets', { data: '{}' })));
+        await expect.poll(() => page.evaluate(() => montageDelivery('legacy-hover')?.identity)).toBe('current-id');
+    } finally { releaseFirstRequest(); }
     await expect(preview.locator('video')).toHaveAttribute('src', '/api/preview/legacy-hover?asset=legacy-id');
     expect(await page.evaluate(() => window.__previewPlayCalls)).toBe(1);
     await page.clock.fastForward(31000);
@@ -167,15 +191,21 @@ test('normal accounts cannot see Logs or fetch installation maintenance data', a
 test('expired card identity reconciles once and starts the replacement during the same hover', async ({ page }) => {
     let identity = 'expired';
     const calls = [];
+    const directCalls = [];
+    const readiness = () => ({
+        thumbnail: 'queued', montage: 'ready', montage_delivery: {
+            available: true, current: identity === 'replacement', identity,
+            url: `/api/preview/stale-hover?asset=${identity}`,
+        },
+    });
     await page.route('**/api/assets/demand', route => {
         const demand = route.request().postDataJSON();
         calls.push(demand);
-        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, {
-            thumbnail: 'queued', montage: 'ready', montage_delivery: {
-                available: true, current: identity === 'replacement', identity,
-                url: `/api/preview/stale-hover?asset=${identity}`,
-            },
-        }])) } });
+        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, readiness()])) } });
+    });
+    await page.route('**/api/preview/stale-hover/demand', route => {
+        directCalls.push(route.request().method());
+        return route.fulfill({ json: { assets: { 'stale-hover': readiness() } } });
     });
     await seed(page, { id: 'stale-hover', status: 'finished' });
     await refresh(page);
@@ -198,5 +228,6 @@ test('expired card identity reconciles once and starts the replacement during th
     const previous = calls.length;
     await page.waitForTimeout(500);
     expect(calls).toHaveLength(previous);
+    expect(directCalls).toEqual(['POST']);
     expect(await page.evaluate(() => window.__stalePlayCalls)).toBe(2);
 });

@@ -32,10 +32,14 @@ class PreviewMaintenanceApiTest(AppCase):
         return queue, entry, legacy
 
     def demand(self, download_id, revision=1, hovered=True):
-        return self.client.post('/api/assets/demand', json={
-            'tab_id': 'maintenance-test', 'revision': revision,
-            'ids': [download_id], 'hovered_id': download_id if hovered else None,
-        }).get_json()['assets'][download_id]
+        if hovered:
+            response = self.client.post(f'/api/preview/{download_id}/demand')
+        else:
+            response = self.client.post('/api/assets/demand', json={
+                'tab_id': 'maintenance-test', 'revision': revision, 'ids': [download_id],
+            })
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()['assets'][download_id]
 
     def test_logs_and_status_require_an_administrator(self):
         vdl.db_create_user('maintenance-user', 'user-password', 'normal')
@@ -119,7 +123,7 @@ class PreviewMaintenanceApiTest(AppCase):
         with mock.patch.object(vdl, 'generate_video_preview') as generate:
             demand = self.demand(entry['id'], hovered=False)
             library = self.client.get('/api/library').get_json()[0]['assets']
-            self.assertEqual(demand['montage'], 'queued')
+            self.assertEqual(demand['montage'], 'ready')
             self.assertEqual(demand['montage_delivery'], library['montage_delivery'])
             selected = demand['montage_delivery']
             self.assertTrue(selected['available'])
@@ -134,8 +138,13 @@ class PreviewMaintenanceApiTest(AppCase):
             cached = self.client.get(selected['url'], headers={'If-None-Match': etag})
             self.assertEqual(cached.status_code, 304)
             cached.close()
+            self.assertEqual(self.client.post(f"/api/preview/{entry['id']}/lease",
+                                              json={'asset': selected['identity']}).status_code, 204)
             self.assertTrue(os.path.isfile(legacy))
             generate.assert_not_called()
+        self.assertEqual(queue.maintenance_status()['waiting'], 0)
+        with vdl.db() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM preview_queue').fetchone()[0], 0)
         self.assertEqual(vdl.db_get_download(entry['id'])['view_count'], 0)
 
     def test_published_replacement_does_not_change_an_existing_playback_identity(self):
@@ -144,8 +153,12 @@ class PreviewMaintenanceApiTest(AppCase):
         response = self.client.get(selected['url'], headers={'Range': 'bytes=0-9'})
         old_etag = response.headers['ETag']
         response.close()
+        self.assertEqual(self.client.post(f"/api/preview/{entry['id']}/lease",
+                                          json={'asset': selected['identity']}).status_code, 204)
+        with vdl.db() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM preview_queue').fetchone()[0], 1)
 
-        def generate(_source, destination):
+        def generate(_source, destination, **_kwargs):
             with open(destination, 'wb') as output:
                 output.write(b'new published sequence' * 10)
             return True
@@ -180,7 +193,7 @@ class PreviewMaintenanceApiTest(AppCase):
         self.assertFalse(latest['current'])
         self.assertFalse(os.path.exists(vdl._preview_path(entry)))
         self.assertTrue(os.path.exists(legacy))
-        self.assertEqual(queue.maintenance_status()['updated'], 0)
+        self.assertEqual(queue.maintenance_status()['waiting'], 0)
         response = self.client.get(selected['url'], headers={'Range': 'bytes=10-19'})
         self.assertEqual(response.status_code, 206)
         self.assertEqual(response.data, bytes(range(10, 20)))
@@ -202,7 +215,8 @@ class PreviewMaintenanceApiTest(AppCase):
         readiness = self.demand(entry['id'], revision=2)
         self.assertEqual(readiness['thumbnail'], 'ready')
         self.assertFalse(readiness['montage_delivery']['available'])
-        self.assertEqual(self.client.get('/api/preview/' + entry['id']).status_code, 202)
+        self.assertEqual(readiness['montage'], 'unavailable')
+        self.assertEqual(self.client.get('/api/preview/' + entry['id']).status_code, 404)
         self.assertTrue(os.path.isfile(vdl._thumbnail_path(entry)))
         self.assertFalse(os.path.exists(vdl._preview_path(entry)))
 
@@ -261,13 +275,13 @@ class PreviewMaintenanceApiTest(AppCase):
             for revision, elapsed in enumerate((0, 30, 300), start=1):
                 now[0] += elapsed
                 self.demand(entry['id'], revision=revision)
-                self.assertTrue(queue.step())
+                self.assertTrue(queue._step_preview())
             self.assertEqual(encode.call_count, 3)
             for revision in (4, 5):
                 readiness = self.demand(entry['id'], revision=revision)
                 self.assertEqual(readiness['montage'], 'failed')
                 self.assertTrue(readiness['montage_delivery']['available'])
-                self.assertFalse(queue.step())
+                self.assertFalse(queue._step_preview())
             self.assertEqual(encode.call_count, 3)
         response = self.client.get(readiness['montage_delivery']['url'])
         self.assertEqual(response.status_code, 200)
@@ -275,7 +289,14 @@ class PreviewMaintenanceApiTest(AppCase):
         response.close()
         self.assertTrue(os.path.isfile(legacy))
         events = self.client.get('/api/system/logs').get_json()['items']
-        self.assertTrue(any(row['severity'] == 'error' for row in events))
+        self.assertEqual([row['event_type'] for row in events], ['preview_failed'])
+        self.assertEqual(events[0]['severity'], 'error')
+        self.assertEqual(events[0]['target'], vdl._PREVIEW_CACHE_VERSION)
+        self.assertEqual(events[0]['data']['reason'], 'retries_exhausted')
+        self.assertIn('retries were exhausted', events[0]['message'])
+        row = vdl.db_get_download(entry['id'])
+        self.assertEqual((row['preview_state'], row['preview_version']),
+                         ('failed', vdl._PREVIEW_CACHE_VERSION - 1))
         serialized = json.dumps(events)
         for detail in ('private.invalid', 'secret', '/private/absolute', 'Cookie:'):
             self.assertNotIn(detail, serialized)
@@ -297,7 +318,10 @@ class PreviewMaintenanceApiTest(AppCase):
         self.assertEqual(self.client.get(url).status_code, 404)
 
     def test_clear_attempts_and_remove_media_preserve_historical_system_logs(self):
-        _queue, entry, _legacy = self.legacy_cache()
+        queue, entry, _legacy = self.legacy_cache()
+        self.demand(entry['id'])
+        with mock.patch.object(vdl, 'ffprobe_video_duration', return_value=15.999):
+            self.assertTrue(queue.step())
         before = self.client.get('/api/system/logs').get_json()['items']
         self.assertTrue(before)
         self.assertEqual(self.client.post('/api/clear').status_code, 200)

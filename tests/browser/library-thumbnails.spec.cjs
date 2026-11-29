@@ -61,6 +61,7 @@ test('paging to a cold Library thumbnail loads it while a background montage is 
     await seed(page, { id: montage, status: 'finished', thumbnail: 'decodable' });
     const held = await armHold(page, 'montage', `${montage}.mp4`);
     try {
+        expect((await page.request.get(`/api/thumbnail/${montage}`)).status()).toBe(200);
         await expect.poll(held.active).toBe(true);
         await seed(page, { id: cold, status: 'finished' });
         for (let index = 2; index <= 5; index++) {

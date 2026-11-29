@@ -139,7 +139,7 @@ class ThumbnailTest(AppCase):
             pending = self.client.get("/api/thumbnail/test0001")
             self.assertEqual(pending.status_code, 202)
             generator.assert_not_called()
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
             first = self.client.get("/api/thumbnail/test0001")
             second = self.client.get("/api/thumbnail/test0001")
         self.assertEqual(first.status_code, 200)
@@ -180,7 +180,7 @@ class ThumbnailTest(AppCase):
         with mock.patch.object(vdl, "generate_video_thumbnail", side_effect=generate) as generator:
             self.assertEqual(self.client.get("/api/thumbnail/test0001?v=2").status_code, 202)
             generator.assert_not_called()
-            vdl._get_asset_queue().step()
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
             first = self.client.get("/api/thumbnail/test0001?v=2")
             second = self.client.get("/api/thumbnail/test0001?v=2")
         self.assertEqual(first.data, b"new-frame")
@@ -199,7 +199,7 @@ class ThumbnailTest(AppCase):
             image.write(b"old-frame")
         with mock.patch.object(vdl, "generate_video_thumbnail", return_value=False):
             self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
         vdl._get_asset_queue().maintenance.cleanup()
         self.assertFalse(os.path.exists(vdl._thumbnail_path(entry)))
         with open(old_path, "rb") as image:
@@ -220,7 +220,7 @@ class ThumbnailTest(AppCase):
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         with mock.patch.object(vdl, "generate_video_thumbnail", side_effect=generate), \
                 mock.patch("asset_generation.os.replace", side_effect=OSError("disk full")):
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
         vdl._get_asset_queue().maintenance.cleanup()
         self.assertFalse(os.path.exists(vdl._thumbnail_path(entry)))
         self.assertTrue(os.path.exists(old_path))
@@ -261,7 +261,7 @@ class ThumbnailTest(AppCase):
 
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         with mock.patch.object(vdl, "generate_video_thumbnail", side_effect=generate):
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
         vdl._get_asset_queue().maintenance.cleanup()
         self.assertFalse(os.path.exists(vdl._thumbnail_path(entry)))
         self.assertTrue(os.path.exists(old_path))
@@ -283,7 +283,7 @@ class ThumbnailTest(AppCase):
 
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         with mock.patch.object(vdl, "generate_video_thumbnail", side_effect=generate):
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
         vdl._get_asset_queue().maintenance.cleanup()
         with open(old_path, "rb") as image:
             self.assertEqual(image.read(), b"unrelated-replacement")
@@ -304,7 +304,7 @@ class ThumbnailTest(AppCase):
 
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         with mock.patch.object(vdl, "generate_video_thumbnail", side_effect=generate):
-            self.assertTrue(vdl._get_asset_queue().step())
+            self.assertTrue(vdl._get_asset_queue()._step_thumbnail())
         vdl._get_asset_queue().maintenance.cleanup()
         self.assertTrue(os.path.islink(old_path))
         with open(target, "rb") as image:

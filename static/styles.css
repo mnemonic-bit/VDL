@@ -35,6 +35,7 @@
     --favorite-outline: #9aa0a6;
     --favorite-hover-bg: rgba(0,0,0,0.52);
     --quality-4k-bg: rgba(31,138,59,0.52);
+    --preview-waiting-bg: rgba(105,105,105,0.42);
     --tab-bg:       #ffffff;
     --drop-backdrop: rgba(255,255,255,0.94);
     --drop-panel:   rgba(31,138,59,0.10);
@@ -77,6 +78,7 @@ html[data-theme="dark"] {
     --favorite-outline: #9aa0a6;
     --favorite-hover-bg: rgba(0,0,0,0.62);
     --quality-4k-bg: rgba(31,138,59,0.62);
+    --preview-waiting-bg: rgba(105,105,105,0.54);
     --tab-bg:       #23272d;
     --drop-backdrop: rgba(26,29,33,0.94);
     --drop-panel:   rgba(31,138,59,0.18);
@@ -743,7 +745,19 @@ img[data-asset-state]:not([src]) { visibility: hidden; }
     pointer-events: none;
     transition: opacity 0.15s ease;
 }
-.history-preview.preview-loading { cursor: progress; }
+.history-preview.preview-loading,
+.history-preview.preview-waiting { cursor: progress; }
+.history-preview-waiting.tag-status-slot {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    display: none;
+    width: auto;
+    height: auto;
+    background: var(--preview-waiting-bg);
+    pointer-events: none;
+}
+.preview-waiting .history-preview-waiting { display: flex; }
 .history-preview.preview-playing .history-preview-video { opacity: 1; }
 .history-preview-label,
 .playlist-preview-meta {

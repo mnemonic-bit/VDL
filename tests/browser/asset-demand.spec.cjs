@@ -136,14 +136,32 @@ test('endless demand follows the viewport and clearing Library sends an empty se
     expect(calls.at(-1).interaction).toBe(true);
 });
 
-test('montage readiness starts only a still-intentional hover and never records a view', async ({ page }) => {
+test('the waiting spinner follows intentional hover, retry and terminal readiness', async ({ page }) => {
     const calls = [];
-    let ready = false;
+    let montage = 'pending';
+    const readiness = () => ({
+        thumbnail: 'queued', montage,
+        montage_delivery: montage === 'ready'
+            ? { available: true, current: true, identity: 'ready', url: '/api/preview/late-hover?asset=ready' }
+            : { available: false },
+    });
     await page.route('**/api/assets/demand', async route => {
         const demand = route.request().postDataJSON();
-        calls.push(demand);
-        const state = { thumbnail: 'queued', montage: ready ? 'ready' : 'queued' };
-        await route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, state])) } });
+        await route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, readiness()])) } });
+    });
+    let heldDemand;
+    function holdNextDemand() {
+        let release;
+        heldDemand = new Promise(resolve => { release = resolve; });
+        return release;
+    }
+    await page.route('**/api/preview/late-hover/demand', async route => {
+        calls.push(route.request().method());
+        const gate = heldDemand;
+        const asset = readiness();
+        heldDemand = null;
+        await gate;
+        await route.fulfill({ json: { assets: { 'late-hover': asset } } });
     });
     await seed(page, { id: 'late-hover', status: 'finished' });
     await refresh(page);
@@ -158,11 +176,26 @@ test('montage readiness starts only a still-intentional hover and never records 
         };
     });
     const preview = page.locator('[data-row-id="late-hover"] .history-preview');
-    await preview.hover();
-    await expect.poll(() => calls.at(-1).hovered_id).toBe('late-hover');
-    await expect(preview.locator('video')).not.toHaveAttribute('src', /./);
-    await page.locator('.app-header').hover();
-    ready = true;
+    const spinner = preview.locator('.history-preview-waiting');
+    const announcement = page.locator('#hoverPreviewStatus');
+    const acceptFirstDemand = holdNextDemand();
+    try {
+        await preview.hover();
+        await expect.poll(() => calls).toEqual(['POST']);
+        await expect(spinner).toBeVisible();
+        await expect(spinner).toHaveCSS('background-color', /rgba\((\d+), \1, \1, 0\.\d+\)/);
+        await expect(spinner).toHaveCSS('align-items', 'center');
+        await expect(spinner).toHaveCSS('justify-content', 'center');
+        await expect(announcement).toHaveText('Preparing hover preview…');
+        await expect(preview.locator('video')).not.toHaveAttribute('src', /./);
+        await page.locator('.app-header').hover();
+        await expect(spinner).toBeHidden();
+        await expect(announcement).toBeEmpty();
+    } finally {
+        montage = 'queued';
+        acceptFirstDemand();
+    }
+    montage = 'ready';
     await emitAssets(page);
     await page.waitForTimeout(250);
     expect(await page.evaluate(() => window.__assetPlayCalls)).toBe(0);
@@ -170,13 +203,39 @@ test('montage readiness starts only a still-intentional hover and never records 
     await expect(preview).toHaveClass(/preview-playing/);
     expect(await page.evaluate(() => window.__assetPlayCalls)).toBe(1);
     await page.locator('.app-header').hover();
-    ready = false;
-    await emitAssets(page, { 'late-hover': { thumbnail: 'queued', montage: 'queued' } });
+    montage = 'queued';
+    await emitAssets(page, { 'late-hover': readiness() });
+    const acceptThirdDemand = holdNextDemand();
+    try {
+        await preview.hover();
+        await expect.poll(() => calls.length).toBe(3);
+        for (const state of ['generating', 'queued', 'generating']) {
+            montage = state;
+            await emitAssets(page, { 'late-hover': readiness() });
+            await expect(spinner).toBeVisible();
+        }
+        montage = 'ready';
+        await emitAssets(page, { 'late-hover': readiness() });
+        await expect(preview).toHaveClass(/preview-playing/);
+        await expect(spinner).toBeHidden();
+        await expect(announcement).toBeEmpty();
+    } finally {
+        acceptThirdDemand();
+    }
+    expect(await page.evaluate(() => window.__assetPlayCalls)).toBe(2);
+
+    await page.locator('.app-header').hover();
+    montage = 'queued';
+    await emitAssets(page, { 'late-hover': readiness() });
     await preview.hover();
-    await expect.poll(() => calls.at(-1).hovered_id).toBe('late-hover');
-    ready = true;
-    await emitAssets(page);
-    await expect(preview).toHaveClass(/preview-playing/);
+    await expect.poll(() => calls.length).toBe(4);
+    await expect(spinner).toBeVisible();
+    montage = 'unavailable';
+    await emitAssets(page, { 'late-hover': readiness() });
+    await expect(spinner).toBeHidden();
+    await expect(announcement).toBeEmpty();
+    await expect(preview.locator('video')).not.toHaveAttribute('src', /./);
+    await expect(preview.locator('.history-preview-fallback')).toBeVisible();
     expect(await page.evaluate(() => window.__assetPlayCalls)).toBe(2);
     const rows = await page.request.get('/api/library').then(response => response.json());
     expect(rows.find(info => info.id === 'late-hover').view_count).toBe(0);

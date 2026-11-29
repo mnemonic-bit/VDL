@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 from zlib import adler32
 
 import download_history
-from asset_generation import AssetQueue
+from asset_generation import AssetQueue, PreviewUnavailable
 
 from download_bandwidth import SharedBandwidth, govern_download, canonical_mbps
 
@@ -8234,13 +8234,15 @@ def _preview_segments(duration):
     ]
 
 
-def generate_video_preview(media_path, preview_path):
+def generate_video_preview(media_path, preview_path, *, report_unavailable=False):
     """Create a compact silent montage from evenly spaced video excerpts."""
     duration = ffprobe_video_duration(media_path)
     if duration is None:
         return False
     segments = _preview_segments(duration)
     if not segments:
+        if report_unavailable:
+            raise PreviewUnavailable('Zero usable excerpts')
         return False
 
     temporary_path = f"{preview_path}.{uuid.uuid4().hex}.tmp.mp4"
@@ -11070,7 +11072,7 @@ def events():
                     entries = []
                     for download_id in (payload or {}).get('ids', [])[:200]:
                         entry = db_get_download(download_id)
-                        if (entry is not None and _asset_eligible(entry)
+                        if (entry is not None
                                 and (entry.get('visibility') == 'public'
                                      or entry.get('owner_user_id') == user_id
                                      or 'admin' in user['roles'])):
@@ -11236,9 +11238,9 @@ def _asset_path(entry, kind):
 
 
 def _generate_asset(kind, source, destination):
-    generator = (generate_video_thumbnail if kind == 'thumbnail'
-                 else generate_video_preview)
-    return generator(source, destination)
+    if kind == 'thumbnail':
+        return generate_video_thumbnail(source, destination)
+    return generate_video_preview(source, destination, report_unavailable=True)
 
 
 def _notify_assets(ids):
@@ -11304,7 +11306,7 @@ def _register_media_assets(download_id):
         if entry is not None:
             _get_asset_queue().register(entry)
     except (OSError, sqlite3.Error) as error:
-        app.logger.warning('Unable to queue previews for %s: %s', download_id, error)
+        app.logger.warning('Unable to queue thumbnail for %s: %s', download_id, error)
 
 
 def _asset_demand_owner():
@@ -11344,23 +11346,51 @@ def asset_demand():
                 and (not isinstance(hovered, str) or hovered not in ids))):
         return jsonify(error='Invalid asset demand'), 400
     entries = []
+    ineligible = []
     for download_id in ids:
         entry = _visible_download(download_id)
-        if entry is not None and _asset_eligible(entry):
-            entries.append(entry)
+        if entry is not None:
+            (entries if _asset_eligible(entry) else ineligible).append(entry)
     accepted_ids = [entry['id'] for entry in entries]
     assets = _get_asset_queue()
     accepted = assets.replace_demand(
         _asset_demand_owner(), tab, revision, accepted_ids,
         hovered if hovered in accepted_ids else None, renew=interaction,
     )
-    readiness = {}
+    readiness = _asset_readiness_many(ineligible) if ineligible else {}
     for entry in entries:
         state = assets.register(entry)
         if state:
             state['montage_delivery'] = _asset_delivery_metadata(assets, entry)
         readiness[entry['id']] = state
     return jsonify(assets=readiness, accepted=accepted)
+
+
+def _request_preview(assets, entry, *, direct=False):
+    def authorize(conn):
+        actor = _tag_actor(conn)
+        if actor is None:
+            abort(401)
+        current = _tag_visible_row(conn, entry['id'], actor)
+        if current is None:
+            abort(404)
+        return dict(current)
+
+    return assets.request_preview(entry, direct=direct, authorize=authorize)
+
+
+@app.route('/api/preview/<download_id>/demand', methods=['POST'])
+def demand_preview(download_id):
+    entry = _visible_download(download_id)
+    if entry is None or not _asset_eligible(entry):
+        abort(404)
+    assets = _get_asset_queue()
+    montage = _request_preview(assets, entry, direct=True)
+    readiness = _asset_readiness_many([entry]).get(download_id, {})
+    readiness.setdefault('montage', montage)
+    response = jsonify(assets={download_id: readiness})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 def _try_stream_cached_thumbnail(download_id, assets):
@@ -11407,6 +11437,9 @@ def _try_stream_cached_thumbnail(download_id, assets):
             except OSError:
                 return None
 
+        if request.method == 'GET':
+            _request_preview(assets, entry)
+
         # Use the same validators as the path-based send_file response.
         etag = f'{info.st_mtime}-{info.st_size}-{adler32(path.encode()) & 0xFFFFFFFF}'
         response = send_file(thumbnail, mimetype='image/jpeg', download_name=os.path.basename(path),
@@ -11449,14 +11482,18 @@ def _stream_cached_asset_locked(download_id, kind):
     if not _asset_eligible(entry):
         abort(404)
     assets = _get_asset_queue()
+    identity = request.args.get('asset') if kind == 'montage' else None
+    if identity is not None and not re.fullmatch(r'[a-f0-9]{32}', identity):
+        abort(404)
+    if request.method == 'GET':
+        if kind == 'thumbnail':
+            _request_preview(assets, entry)
+        elif identity is None and 'Range' not in request.headers:
+            _request_preview(assets, entry, direct=True)
     readiness = assets.register(entry)
     if kind not in readiness:
         abort(404)
-    identity = None
     if kind == 'montage':
-        identity = request.args.get('asset')
-        if identity is not None and not re.fullmatch(r'[a-f0-9]{32}', identity):
-            abort(404)
         selected = assets.delivery(entry, identity=identity, lease=True)
         if selected.get('available'):
             path = selected['path']
@@ -11464,7 +11501,7 @@ def _stream_cached_asset_locked(download_id, kind):
         elif identity is not None:
             abort(404)
         else:
-            return Response(status=404 if readiness[kind] == 'failed' else 202,
+            return Response(status=404 if readiness[kind] in ('failed', 'unavailable') else 202,
                             headers={'Cache-Control': 'no-store'})
     elif readiness[kind] != 'ready':
         return Response(status=404 if readiness[kind] == 'failed' else 202,
@@ -11541,7 +11578,9 @@ def system_logs():
 @app.route('/api/preview-maintenance', methods=['GET'])
 @admin_required
 def preview_maintenance():
-    return jsonify(_get_asset_queue().maintenance_status())
+    response = jsonify(_get_asset_queue().maintenance_status())
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 PREFERENCE_FIELDS = frozenset({

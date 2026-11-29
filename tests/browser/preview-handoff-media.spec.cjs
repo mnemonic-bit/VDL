@@ -26,14 +26,16 @@ test('native MP4 pins the untrimmed preview until the next hover selects only it
     });
     await reset(page);
     let identity = 'legacy';
+    const readiness = () => ({
+        thumbnail: 'queued', montage: identity === 'legacy' ? 'queued' : 'ready',
+        montage_delivery: { available: true, current: identity === 'current', identity,
+            url: `/api/preview/native-hover?asset=${identity}` },
+    });
     await page.route('**/api/assets/demand', route => {
         const demand = route.request().postDataJSON();
-        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, {
-            thumbnail: 'queued', montage: identity === 'legacy' ? 'queued' : 'ready',
-            montage_delivery: { available: true, current: identity === 'current', identity,
-                url: `/api/preview/native-hover?asset=${identity}` },
-        }])) } });
+        return route.fulfill({ json: { assets: Object.fromEntries(demand.ids.map(id => [id, readiness()])) } });
     });
+    await page.route('**/api/preview/native-hover/demand', route => route.fulfill({ json: { assets: { 'native-hover': readiness() } } }));
     await page.route('**/api/preview/native-hover?*', route => {
         const montage = montages[new URL(route.request().url()).searchParams.get('asset')];
         const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || '');

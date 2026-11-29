@@ -1,4 +1,4 @@
-"""Cache-upgrade invariants with synthetic files, a fake clock and one dispatcher."""
+"""Browser-demand scheduling and preview delivery with a fake clock."""
 import os
 import sqlite3
 import threading
@@ -16,12 +16,15 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
     rows = support.AssetQueueTests.rows
     drain = support.AssetQueueTests.drain
 
-    def path(self, entry, kind):
-        suffix = '.thumbnail' if kind == 'thumbnail' else '.preview-v6.mp4'
+    def path(self, entry, kind, *, version=6):
+        suffix = '.thumbnail' if kind == 'thumbnail' else f'.preview-v{version}.mp4'
         return os.path.join(os.path.dirname(entry['filename']), entry['id'] + suffix)
 
     def make_queue(self, generate=None, versions=None):
-        return support.AssetQueueTests.make_queue(self, generate, versions or {'thumbnail': 2, 'montage': 6})
+        versions = versions or {'thumbnail': 2, 'montage': 6}
+        queue = support.AssetQueueTests.make_queue(self, generate, versions)
+        queue.asset_path = lambda entry, kind: self.path(entry, kind, version=versions[kind])
+        return queue
 
     def legacy(self, name='legacy', *, known=True):
         entry = self.add(name, register=False)
@@ -37,31 +40,89 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.queue.register(entry)
         return entry, path
 
-    def finish_discovery(self):
-        while self.queue.reconcile_batch():
-            pass
+    def outcome_events(self, queue=None):
+        return (queue or self.queue).system_logs()['items']
 
-    def test_fallback_is_playable_and_visible_demand_does_not_bypass_grace(self):
-        entry, path = self.legacy()
-        delivery = self.queue.delivery(entry)
-        self.assertTrue(delivery['available'])
-        self.assertFalse(delivery['current'])
-        self.assertEqual(delivery['path'], path)
-        self.queue.replace_demand('user', 'tab', 1, ['legacy'])
-        self.assertFalse(self.queue.step())
-        self.now += 29
-        self.assertFalse(self.queue.step())
-        self.now += 1
-        self.assertTrue(self.queue.step())
-        self.assertTrue(self.queue.delivery(entry)['current'])
-        self.now += 121
-        self.queue.maintenance.cleanup()
-        self.assertFalse(os.path.exists(path))
+    def download_state(self, entry):
+        with self.db() as conn:
+            return tuple(conn.execute('SELECT preview_state,preview_version FROM downloads WHERE id=?',
+                                      (entry['id'],)).fetchone())
 
-    def test_hover_bypasses_grace_but_keeps_active_old_reader_pinned(self):
+    def test_cached_thumbnails_queue_missing_before_stale_and_keep_fifo(self):
+        stale, stale_path = self.legacy('stale')
+        first = self.add('first', register=False)
+        second = self.add('second', register=False)
+        current, _ = self.legacy('current')
+        with open(self.path(current, 'montage'), 'wb') as output:
+            output.write(b'current preview')
+        with self.db() as conn:
+            conn.execute(
+                "INSERT INTO generated_assets(download_id,kind,version,source,state) "
+                "VALUES (?,'montage',6,?,'ready')",
+                (current['id'], self.queue._identity(current['filename'])),
+            )
+
+        self.assertEqual(self.queue.delivery(stale)['path'], stale_path)
+        for entry in (stale, first, second, first):
+            self.assertEqual(self.queue.request_preview(entry), 'queued')
+        self.assertEqual(self.queue.request_preview(current), 'ready')
+        self.assertEqual(self.download_state(current), ('ready', 6))
+        self.assertEqual(self.download_state(stale), ('queued', 5))
+        self.assertEqual(self.download_state(first), ('queued', None))
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 3)
+        self.assertEqual(self.drain(), 3)
+        self.assertEqual(self.generated, [('first.mp4', 'montage'), ('second.mp4', 'montage'),
+                                          ('stale.mp4', 'montage')])
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
+        self.assertEqual([event['event_type'] for event in self.outcome_events()],
+                         ['preview_published'] * 3)
+
+    def test_latest_direct_requests_run_first_after_active_encode(self):
+        active, first, promoted = [self.add(name, register=False)
+                                   for name in ('active', 'first', 'promoted')]
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(kind, source, target):
+            if source == active['filename']:
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError('Test did not release the active encode')
+            return self.generate(kind, source, target)
+
+        statuses = []
+        self.queue.notify_maintenance = lambda: statuses.append(self.queue.maintenance_status())
+        self.queue.generate = blocked
+        self.queue.request_preview(active, direct=True)
+        thread = threading.Thread(target=self.queue.step)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertIn({'waiting': 0, 'generating': 1}, statuses)
+            self.queue.request_preview(first)
+            self.queue.request_preview(promoted)
+            self.queue.request_preview(promoted, direct=True)
+            self.queue.request_preview(first, direct=True)
+            self.queue.request_preview(promoted, direct=True)
+            status = self.queue.maintenance_status()
+            self.assertEqual((status['waiting'], status['generating']), (2, 1))
+            self.assertFalse(self.queue.step())
+            self.assertEqual(self.outcome_events(), [])
+        finally:
+            release.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.drain()
+        self.assertFalse(self.queue.step())
+        self.assertEqual(self.generated, [('active.mp4', 'montage'), ('promoted.mp4', 'montage'),
+                                          ('first.mp4', 'montage')])
+        self.assertEqual([event['event_type'] for event in self.outcome_events()],
+                         ['preview_published'] * 3)
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
+
+    def test_hover_requests_replacement_and_keeps_active_old_reader_pinned(self):
         entry, path = self.legacy()
         old = self.queue.delivery(entry, lease=True)
-        self.queue.replace_demand('user', 'tab', 1, ['legacy'], 'legacy')
+        self.queue.request_preview(entry, direct=True)
         self.assertTrue(self.queue.step())
         self.assertNotEqual(self.queue.delivery(entry)['identity'], old['identity'])
         self.assertEqual(self.queue.delivery(entry, old['identity'], lease=True)['path'], path)
@@ -85,7 +146,7 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
             return self.generate(kind, source, target)
 
         self.queue.generate = blocked
-        self.queue.replace_demand('user', 'tab', 1, [entry['id']], entry['id'])
+        self.queue.request_preview(entry, direct=True)
         thread = threading.Thread(target=self.queue.step)
         thread.start()
         try:
@@ -114,89 +175,91 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
     def test_missing_provenance_never_adopts_an_old_named_file(self):
         entry, path = self.legacy(known=False)
         self.assertFalse(self.queue.delivery(entry)['available'])
-        self.assertEqual(self.queue.maintenance_status()['state'], 'idle')
-        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
+        self.assertFalse(self.queue.step())
         self.assertTrue(os.path.exists(path), 'Unverified ownership is retained, not guessed')
 
     def test_failed_upgrade_keeps_fallback_and_hover_does_not_reset_backoff(self):
         entry, path = self.legacy()
         self.queue.generate = lambda *_args: False
-        self.queue.replace_demand('user', 'tab', 1, ['legacy'], 'legacy')
-        for attempt, advance in ((1, 30), (2, 300), (3, 10000)):
+        self.queue.request_preview(entry, direct=True)
+        for advance in (30, 300, 10000):
             self.assertTrue(self.queue.step())
             self.assertTrue(self.queue.delivery(entry)['available'])
             self.queue.register(entry)
-            self.queue.replace_demand('user', 'tab', attempt + 1, ['legacy'], 'legacy')
+            self.queue.request_preview(entry, direct=True)
             self.assertFalse(self.queue.step())
             self.now += advance
-        self.finish_discovery()
-        self.assertEqual(self.queue.maintenance_status()['failed'], 1)
-        self.assertEqual(self.queue.maintenance_status()['left'], 0)
-        self.assertEqual(self.queue.maintenance_status()['state'], 'completed_with_warnings')
+        self.assertEqual(self.queue.readiness(entry)['montage'], 'failed')
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
         self.assertTrue(os.path.exists(path))
-        self.assertIn('upgrade_failed', [item['event_type'] for item in self.queue.system_logs()['items']])
-
-    def test_automatic_cooldown_is_persisted_and_unrelated_work_runs(self):
-        self.legacy('first')
-        self.legacy('second')
-        self.now += 30
-        self.assertTrue(self.queue.step())
-        self.assertFalse(self.queue.step())
-        replacement = self.make_queue()
+        self.assertEqual([event['event_type'] for event in self.outcome_events()], ['preview_failed'])
+        replacement = self.make_queue(versions={'thumbnail': 2, 'montage': 7})
+        replacement._recover()
         self.assertFalse(replacement.step())
-        self.queue = replacement
-        self.add('new')
-        self.assertEqual(self.drain(), 2)
-        self.now += 29
-        self.assertFalse(self.queue.step())
-        self.now += 1
-        self.assertTrue(self.queue.step())
-        self.assertEqual(self.queue.maintenance_status()['updated'], 2)
+        self.assertEqual(replacement.request_preview(entry), 'queued')
+        self.assertTrue(replacement.step())
+        self.assertEqual(self.download_state(entry), ('ready', 7))
 
-    def test_due_upgrade_gets_fairness_turn_after_eight_foreground_tasks(self):
-        self.legacy()
-        visible = [self.add(f'page{i}') for i in range(10)]
-        self.queue.replace_demand('user', 'tab', 1, [entry['id'] for entry in visible])
-        self.now += 30
-        for _ in range(9):
-            self.queue.step()
-        self.assertEqual(self.generated[8], ('legacy.mp4', 'montage'))
+    def test_retry_backoff_yields_to_other_jobs_and_survives_restart(self):
+        first = self.add('first', register=False)
+        second = self.add('second', register=False)
+
+        def generate(kind, source, target):
+            if source == first['filename'] and self.now == 1000:
+                return False
+            return self.generate(kind, source, target)
+
+        self.queue.generate = generate
+        self.queue.request_preview(first, direct=True)
+        self.queue.request_preview(second)
+        self.assertTrue(self.queue.step())
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.generated, [('second.mp4', 'montage')])
+        replacement = self.make_queue(generate)
+        replacement._recover()
+        self.assertEqual(replacement.maintenance_status()['waiting'], 1)
+        replacement.request_preview(first, direct=True)
+        self.now += 29
+        self.assertFalse(replacement.step())
+        self.now += 1
+        self.assertTrue(replacement.step())
+        self.assertEqual(self.generated[-1], ('first.mp4', 'montage'))
 
     def test_publication_commit_failure_recovers_without_second_encode(self):
         entry, path = self.legacy()
-        self.queue.replace_demand('user', 'tab', 1, ['legacy'], 'legacy')
-        original = self.queue._commit_publication
+        self.queue.request_preview(entry, direct=True)
         with mock.patch.object(self.queue, '_commit_publication', side_effect=sqlite3.OperationalError('full')):
             self.assertTrue(self.queue.step())
         self.assertTrue(os.path.exists(path))
         replacement = self.make_queue()
         replacement._recover()
         self.assertEqual(len(self.generated), 1)
-        self.assertEqual(replacement.maintenance_status()['updated'], 1)
+        self.assertEqual([event['event_type'] for event in self.outcome_events(replacement)], ['preview_published'])
         self.assertTrue(replacement.delivery(entry)['current'])
         replacement._recover()
-        self.assertEqual(replacement.maintenance_status()['updated'], 1)
+        self.assertEqual([event['event_type'] for event in self.outcome_events(replacement)], ['preview_published'])
 
     def test_publication_replace_failure_preserves_old_sequence(self):
         entry, path = self.legacy()
-        self.now += 30
+        self.queue.request_preview(entry)
         with mock.patch('asset_generation.os.replace', side_effect=OSError('no space')):
             self.queue.step()
         self.assertEqual(self.queue.delivery(entry)['path'], path)
-        self.assertEqual(self.queue.maintenance_status()['updated'], 0)
-        self.assertEqual(self.queue.maintenance_status()['left'], 1)
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 1)
 
     def test_validation_failure_never_retires_old_sequence(self):
         entry, path = self.legacy()
         self.queue.validate = lambda *_args: False
-        self.now += 30
+        self.queue.request_preview(entry)
         self.queue.step()
         self.assertEqual(self.queue.delivery(entry)['path'], path)
-        self.assertEqual(self.queue.maintenance_status()['updated'], 0)
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
 
     def test_cleanup_failure_is_separate_and_retried_without_generation(self):
         entry, path = self.legacy()
-        self.now += 30
+        self.queue.request_preview(entry)
         original_remove = os.remove
         def deny_old(candidate):
             if candidate == path:
@@ -205,7 +268,7 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         with mock.patch('preview_maintenance.os.remove', side_effect=deny_old):
             self.queue.step()
         self.assertTrue(self.queue.delivery(entry)['current'])
-        self.assertEqual(self.queue.maintenance_status()['updated'], 1)
+        self.assertEqual([event['event_type'] for event in self.outcome_events()], ['preview_published'])
         self.assertTrue(os.path.exists(path))
         self.now += 121
         with mock.patch('preview_maintenance.os.remove', side_effect=deny_old):
@@ -214,18 +277,18 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.assertFalse(self.queue.step())
         self.assertFalse(os.path.exists(path))
         self.assertEqual(len(self.generated), 1)
-        self.assertIn('cleanup_failed', [item['event_type'] for item in self.queue.system_logs()['items']])
+        self.assertEqual([event['event_type'] for event in self.outcome_events()], ['preview_published'])
 
-    def test_change_source_revokes_old_identity_and_skips_old_membership(self):
+    def test_change_source_revokes_old_identity_until_new_demand(self):
         entry, path = self.legacy()
         old = self.queue.delivery(entry, lease=True)
         with open(entry['filename'], 'ab') as output:
             output.write(b'changed source')
         self.assertFalse(self.queue.delivery(entry, old['identity'])['available'])
         self.queue.register(entry)
-        self.finish_discovery()
-        self.assertEqual(self.queue.maintenance_status()['skipped'], 1)
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
         self.assertFalse(self.queue.delivery(entry)['available'])
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
 
     def test_invalidation_revokes_lease_without_erasing_log_history(self):
         entry, path = self.legacy()
@@ -234,20 +297,56 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.queue.invalidate(['legacy'])
         self.assertFalse(self.queue.delivery(entry, old['identity'])['available'])
         self.assertGreaterEqual(self.queue.system_logs()['total'], before)
-        self.assertEqual(self.queue.maintenance_status()['skipped'], 1)
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
 
-    def test_graceful_pause_and_abrupt_restart_have_distinct_durable_events(self):
-        self.legacy()
+    def test_restart_at_new_recipe_preserves_accepted_order_without_backfill(self):
+        stale, _ = self.legacy('stale')
+        first, second, untouched = [self.add(name, register=False)
+                                   for name in ('first', 'second', 'untouched')]
+        self.queue.request_preview(stale)
+        self.queue.request_preview(first)
+        self.queue.request_preview(second)
+        self.queue.request_preview(second, direct=True)
+        task, worked, _ = self.queue.previews.next()
+        self.assertTrue(worked)
+        self.assertEqual(task['download_id'], second['id'])
         self.queue.stop()
-        self.assertEqual(self.queue.maintenance_status()['state'], 'paused')
-        replacement = self.make_queue()
-        replacement._recover()
-        self.assertEqual(replacement.system_logs()['items'][0]['event_type'], 'resuming')
-        replacement = self.make_queue()
-        replacement._recover()
-        self.assertEqual(replacement.system_logs()['items'][0]['event_type'], 'interrupted')
 
-    def test_shutdown_during_encode_does_not_publish_or_accept_new_work(self):
+        self.queue = self.make_queue(versions={'thumbnail': 2, 'montage': 7})
+        self.queue._recover()
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 3)
+        self.assertTrue(self.queue.delivery(stale)['available'])
+        self.assertFalse(self.queue.delivery(stale)['current'])
+        self.drain()
+        self.assertFalse(self.queue.step())
+        self.assertEqual(self.generated, [('second.mp4', 'montage'), ('first.mp4', 'montage'),
+                                          ('stale.mp4', 'montage')])
+        self.assertTrue(all(self.queue.delivery(entry)['current'] for entry in (stale, first, second)))
+        self.assertFalse(self.queue.delivery(untouched)['available'])
+        self.assertEqual(self.queue.readiness(untouched)['montage'], 'pending')
+
+    def test_migration_carries_forward_intentional_hover_without_backfill(self):
+        demanded = self.add('demanded', register=False)
+        automatic = self.add('automatic', register=False)
+        with self.db() as conn:
+            for entry in (demanded, automatic):
+                conn.execute(
+                    "INSERT INTO generated_assets(download_id,kind,version,source,state) "
+                    "VALUES (?,'montage',5,?,'queued')",
+                    (entry['id'], self.queue._identity(entry['filename'])),
+                )
+            conn.execute("INSERT INTO asset_demand_tabs VALUES ('owner','tab',1,'hover',1,1000)")
+            conn.execute("INSERT INTO asset_demands VALUES ('owner','tab','demanded','montage',2,0)")
+            conn.execute("INSERT INTO asset_demands VALUES ('owner','tab','automatic','montage',3,1)")
+        self.queue._recover()
+        self.assertEqual(self.queue.maintenance_status(), {'waiting': 1, 'generating': 0})
+        self.assertTrue(self.queue.step())
+        self.assertFalse(self.queue.step())
+        self.assertEqual(self.generated, [('demanded.mp4', 'montage')])
+        self.assertTrue(self.queue.delivery(demanded)['current'])
+        self.assertEqual(self.queue.readiness(automatic)['montage'], 'pending')
+
+    def test_shutdown_during_encode_recovers_accepted_work_without_publication(self):
         entry, path = self.legacy()
         entered, release = threading.Event(), threading.Event()
         def blocked(kind, source, target):
@@ -255,71 +354,149 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
             release.wait(3)
             return self.generate(kind, source, target)
         self.queue.generate = blocked
-        self.now += 30
+        self.queue.request_preview(entry)
         thread = threading.Thread(target=self.queue.step)
         thread.start()
         self.assertTrue(entered.wait(2))
         self.queue.stop()
         release.set()
         thread.join(3)
-        self.assertEqual(self.queue.maintenance_status()['updated'], 0)
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
         self.assertEqual(self.queue.delivery(entry)['path'], path)
         self.assertFalse(self.queue.step())
         replacement = self.make_queue()
         replacement._recover()
-        self.assertEqual([r for r in self.rows() if r['kind']=='montage'][0]['attempts'], 1)
-        self.assertEqual(replacement.maintenance_status()['left'], 1)
+        self.assertEqual(replacement.maintenance_status()['waiting'], 1)
+        self.assertTrue(replacement.step())
+        self.assertTrue(replacement.delivery(entry)['current'])
+        self.assertEqual([event['event_type'] for event in self.outcome_events(replacement)], ['preview_published'])
 
-    def test_last_interrupted_attempt_exhausts_member_on_recovery(self):
-        self.legacy()
+    def test_publications_and_terminal_outcomes_replace_pass_reports(self):
+        first = self.add('first', register=False)
+        missing = self.add('missing', register=False)
         with self.db() as conn:
-            conn.execute("UPDATE generated_assets SET attempts=2 WHERE kind='montage'")
-        self.now += 30
-        self.queue._claim(self.queue._candidate())
-        replacement = self.make_queue()
-        replacement._recover()
-        self.assertEqual(replacement.maintenance_status()['failed'], 1)
-        self.assertEqual(replacement.maintenance_status()['left'], 0)
-
-    def test_partial_discovery_never_finishes_early_and_completion_once(self):
-        self.legacy()
-        self.now += 30
+            conn.execute(
+                "INSERT INTO system_logs(timestamp,severity,event_type,component,lifecycle_state,"
+                "message,data,counters) VALUES ('2026-01-01T00:00:00Z','info','finished',"
+                "'Preview cache','completed','Historical pass recorded.','{}','{}')"
+            )
+        for entry in (first, missing):
+            self.queue.request_preview(entry)
+        os.remove(missing['filename'])
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 1)
         self.queue.step()
-        self.assertFalse(self.queue.maintenance_status()['discovery_complete'])
-        self.assertEqual(self.queue.maintenance_status()['state'], 'running')
-        self.finish_discovery()
-        self.assertEqual(self.queue.maintenance_status()['state'], 'completed')
-        events = self.queue.system_logs()['items']
-        self.assertEqual(sum(event['event_type']=='finished' for event in events), 1)
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
         replacement = self.make_queue()
         replacement._recover()
-        while replacement.reconcile_batch():
-            pass
-        self.assertTrue(replacement.maintenance_status()['discovery_complete'])
-        self.assertEqual(replacement.system_logs()['total'], len(events))
-
-    def test_progress_logs_coalesce_and_filters_precede_anchored_pagination(self):
-        for name in ('one', 'two', 'three'):
-            self.legacy(name)
-        self.now += 30
-        self.finish_discovery()
-        for name in ('one', 'two', 'three'):
-            self.queue.replace_demand('user', 'tab', int(self.now), [name], name)
-            self.queue.step()
-            self.now += 1
-        logs = self.queue.system_logs(page_size=1)
-        snapshot = logs['snapshot_id']
-        self.assertGreater(logs['total'], 1)
-        second = self.queue.system_logs(page=2, page_size=1, snapshot_id=snapshot)
+        self.assertFalse(replacement.step())
+        logs = replacement.system_logs(page_size=1)
+        self.assertEqual(logs['total'], 3)
+        second = replacement.system_logs(page=2, page_size=1, snapshot_id=logs['snapshot_id'])
         self.assertNotEqual(logs['items'][0]['id'], second['items'][0]['id'])
-        self.assertEqual(self.queue.system_logs(text='Finished updating')['total'], 1)
-        self.assertEqual(self.queue.system_logs(severity='error')['total'], 0)
-        self.assertLessEqual(self.queue.system_logs(page_size=1000)['page_size'], 100)
+        self.assertEqual(replacement.system_logs(text='Historical pass recorded')['total'], 1)
+        self.assertCountEqual([event['event_type'] for event in self.outcome_events(replacement)],
+                              ['preview_published', 'preview_unavailable', 'finished'])
+
+    def test_changed_source_during_encode_requires_new_demand(self):
+        entry = self.add('changed', register=False)
+
+        def replace(kind, source, target):
+            result = self.generate(kind, source, target)
+            with open(source, 'ab') as output:
+                output.write(b'replaced source')
+            return result
+
+        self.queue.generate = replace
+        self.queue.request_preview(entry)
+        self.assertTrue(self.queue.step())
+        self.assertFalse(os.path.exists(self.path(entry, 'montage')))
+        self.assertFalse(self.queue.delivery(entry)['available'])
+        self.assertFalse(self.queue.step())
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
+        self.queue.generate = self.generate
+        self.queue.request_preview(entry, direct=True)
+        self.assertTrue(self.queue.step())
+        self.assertTrue(self.queue.delivery(entry)['current'])
+
+    def test_source_replaced_after_sync_does_not_publish_encoded_bytes(self):
+        entry = self.add('replaced', register=False)
+        sync_file = self.queue._sync_file
+
+        def sync_then_replace(path):
+            sync_file(path)
+            replacement = entry['filename'] + '.replacement'
+            with open(replacement, 'wb') as output:
+                output.write(b'replacement source')
+            os.replace(replacement, entry['filename'])
+
+        self.queue.request_preview(entry)
+        with mock.patch.object(self.queue, '_sync_file', side_effect=sync_then_replace):
+            self.assertTrue(self.queue.step())
+        self.assertFalse(os.path.exists(self.path(entry, 'montage')))
+        self.assertFalse(self.queue.delivery(entry)['available'])
+        self.assertEqual(self.download_state(entry), ('pending', None))
+        self.assertFalse(self.queue.step())
+        events = self.outcome_events()
+        self.assertEqual([event['event_type'] for event in events], ['preview_unavailable'])
+        self.assertEqual(events[0]['data']['reason'], 'source_replaced')
+
+    def test_lost_current_cache_repairs_on_demand(self):
+        entry = self.add('lost', register=False)
+        self.queue.request_preview(entry)
+        self.assertTrue(self.queue.step())
+        os.remove(self.path(entry, 'montage'))
+        self.assertFalse(self.queue.delivery(entry)['available'])
+        self.assertFalse(self.queue.step())
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
+        self.assertEqual(self.download_state(entry), ('queued', None))
+        self.assertTrue(self.queue.step())
+        self.assertTrue(self.queue.delivery(entry)['current'])
+        self.assertEqual(self.download_state(entry), ('ready', 6))
+        self.assertEqual([event['event_type'] for event in self.outcome_events()],
+                         ['preview_published'] * 2)
+
+    def test_restored_queued_source_can_be_requested_again(self):
+        entry = self.add('missing', register=False)
+        self.queue.request_preview(entry)
+        moved = entry['filename'] + '.moved'
+        os.rename(entry['filename'], moved)
+        self.queue.step()
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 0)
+        self.assertEqual([event['event_type'] for event in self.outcome_events()],
+                         ['preview_unavailable'])
+        self.assertEqual(self.generated, [])
+        os.rename(moved, entry['filename'])
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
+        self.assertTrue(self.queue.step())
+        self.assertTrue(self.queue.delivery(entry)['current'])
+
+    def test_zero_excerpts_is_terminal_until_recipe_changes(self):
+        from asset_generation import PreviewUnavailable
+
+        entry = self.add('short', register=False)
+        generate = mock.Mock(side_effect=PreviewUnavailable('Zero usable excerpts'))
+        self.queue.generate = generate
+        self.queue.request_preview(entry, direct=True)
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.readiness_many([entry])[entry['id']]['montage'], 'unavailable')
+        for _ in range(3):
+            self.assertEqual(self.queue.request_preview(entry, direct=True), 'unavailable')
+            self.assertFalse(self.queue.step())
+        generate.assert_called_once()
+        self.assertEqual([event['event_type'] for event in self.outcome_events()],
+                         ['preview_unavailable'])
+        replacement = self.make_queue(versions={'thumbnail': 2, 'montage': 7})
+        replacement._recover()
+        self.assertFalse(replacement.step())
+        self.assertEqual(replacement.request_preview(entry, direct=True), 'queued')
+        self.assertTrue(replacement.step())
+        self.assertTrue(replacement.delivery(entry)['current'])
 
     def test_lost_replacement_reactivates_valid_legacy_even_after_retirement_grace(self):
         entry, path = self.legacy()
         old = self.queue.delivery(entry, lease=True)
-        self.now += 30
+        self.queue.request_preview(entry)
         self.queue.step()
         os.remove(self.path(entry, 'montage'))
         self.now += 121
@@ -330,9 +507,8 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
 
     def test_cleanup_failed_batch_does_not_starve_later_owned_files(self):
         entries = [self.legacy(name) for name in ('one', 'two')]
-        self.now += 30
-        for index, (entry, path) in enumerate(entries):
-            self.queue.replace_demand('user', 'tab', index + 1, [entry['id']], entry['id'])
+        for entry, _path in entries:
+            self.queue.request_preview(entry, direct=True)
             self.queue.step()
         self.now += 121
         self.queue.BATCH_SIZE = 1
@@ -363,28 +539,28 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.queue.register(entry)
         self.assertEqual(self.queue.delivery(entry, metadata['identity'], lease=True)['identity'], metadata['identity'])
 
-    def test_failed_file_sync_preserves_fallback_and_unfinished_credit(self):
+    def test_failed_file_sync_preserves_fallback_and_keeps_retry_waiting(self):
         entry, path = self.legacy()
-        self.now += 30
+        self.queue.request_preview(entry)
         with mock.patch('asset_generation.os.fsync', side_effect=OSError('disk failure')):
             self.queue.step()
         self.assertEqual(self.queue.delivery(entry)['path'], path)
-        self.assertEqual(self.queue.maintenance_status()['updated'], 0)
-        self.assertEqual(self.queue.maintenance_status()['left'], 1)
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
+        self.assertEqual(self.queue.maintenance_status()['waiting'], 1)
 
-    def test_directory_sync_failure_recovers_journal_before_counting_updated(self):
+    def test_directory_sync_failure_recovers_journal_before_logging_publication(self):
         entry, path = self.legacy()
-        self.now += 30
+        self.queue.request_preview(entry)
         with mock.patch.object(self.queue, '_sync_directory', side_effect=OSError('disk failure')):
             self.queue.step()
         self.assertEqual(self.queue.delivery(entry)['path'], path)
-        self.assertEqual(self.queue.maintenance_status()['updated'], 0)
+        self.assertFalse(any(event['event_type'] == 'preview_published' for event in self.outcome_events()))
         replacement = self.make_queue()
         replacement._recover()
         self.assertEqual(len(self.generated), 1)
-        self.assertEqual(replacement.maintenance_status()['updated'], 1)
+        self.assertEqual([event['event_type'] for event in self.outcome_events(replacement)], ['preview_published'])
 
-    def test_legacy_lazy_adoption_before_startup_discovery(self):
+    def test_legacy_lazy_adoption_without_startup_discovery(self):
         entry = self.add('lazy', register=False)
         old = self.path(entry, 'montage').replace('preview-v6', 'preview-v5')
         with open(old, 'wb') as output:

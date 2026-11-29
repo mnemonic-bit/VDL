@@ -223,6 +223,8 @@ class RealMediaIntegrationTest(AppCase):
             finished_at=time.time(),
         )
 
+        thumbnail = self.client.get("/api/thumbnail/preview1")
+        self.assertEqual(thumbnail.status_code, 202)
         pending = self.client.get("/api/preview/preview1")
         self.assertEqual(pending.status_code, 202)
         commands = []

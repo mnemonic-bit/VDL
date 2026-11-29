@@ -1,8 +1,4 @@
-"""Persistent preparation of Library thumbnail and montage assets.
-
-The queue keeps demand separate from enqueue order. Callers publish media first,
-then register it; a bounded startup reconciliation closes a missed-register gap.
-"""
+"""Persistent preparation of Library thumbnails and requested preview sequences."""
 import glob
 import errno
 import json
@@ -12,6 +8,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from preview_jobs import PreviewJobs, PreviewUnavailable
 from preview_maintenance import PreviewMaintenance
 from cache_retirement import CacheRetirement
 
@@ -45,20 +42,20 @@ class AssetQueue:
         self.notify_maintenance = notify_maintenance or (lambda: None)
         self.cache_retirement = CacheRetirement(self)
         self.maintenance = PreviewMaintenance(self)
+        self.previews = PreviewJobs(self)
         self._shutdown = False
         self._maintenance_changed = False
         # Removal uses the same order: publication guard, then database lock.
         self.publication_lock = threading.RLock()
         self._generation_lock = threading.Lock()
-        self._dispatch_lock = threading.Lock()
+        self._thumbnail_generation_lock = threading.Lock()
         self._service_lock = threading.Lock()
         self._wake = threading.Event()
         self._thumbnail_wake = threading.Event()
         self._stop = threading.Event()
+        self._recovered = threading.Event()
         self._thread = None
         self._thumbnail_thread = None
-        self._montage_running = False
-        self._thumbnail_demand_until = 0
         self._foreground_count = 0
         self._scan_cursor = 0
         self._scan_done = False
@@ -66,11 +63,7 @@ class AssetQueue:
 
     def _wake_workers(self):
         self._wake.set()
-        self._wake_thumbnail_worker()
-
-    def _wake_thumbnail_worker(self):
-        if self._montage_running and self._thumbnail_demand_until > self.clock():
-            self._thumbnail_wake.set()
+        self._thumbnail_wake.set()
 
     @staticmethod
     def init_schema(conn):
@@ -113,8 +106,11 @@ class AssetQueue:
                 PRIMARY KEY(owner,tab,download_id,kind),
                 FOREIGN KEY(owner,tab) REFERENCES asset_demand_tabs(owner,tab) ON DELETE CASCADE
             );
+            CREATE INDEX IF NOT EXISTS legacy_preview_demand
+                ON asset_demands(download_id) WHERE kind='montage' AND tier=2;
         """)
 
+        PreviewJobs.init_schema(conn)
         PreviewMaintenance.init_schema(conn)
         CacheRetirement.init_schema(conn)
 
@@ -124,29 +120,19 @@ class AssetQueue:
         return path.replace(f"preview-v{current}.", f"preview-v{version}.")
 
     def delivery(self, entry, identity=None, lease=False):
-        selected = self.maintenance.delivery(entry, identity=identity, lease=lease)
-        if not selected['available'] and identity is None:
-            # First reads can precede bounded startup discovery. Adopt only
-            # provenance-backed legacy or the owned current recipe sidecar.
-            with self.db() as conn:
-                known = conn.execute("SELECT 1 FROM generated_assets WHERE download_id=? AND kind='montage' AND state='ready'",
-                                     (entry['id'],)).fetchone()
-            if known or self._nonempty(self.asset_path(entry, 'montage')):
-                try:
-                    self.register(entry, blocking=False)
-                except RegistrationBusy:
-                    return selected
-                selected = self.maintenance.delivery(entry, lease=lease)
-        return selected
+        return self.maintenance.delivery(entry, identity=identity, lease=lease)
+
+    def request_preview(self, entry, *, direct=False, authorize=None):
+        return self.previews.request(entry, direct=direct, authorize=authorize)
 
     def maintenance_status(self):
-        return self.maintenance.status()
+        return self.previews.status()
 
     def system_logs(self, **kwargs):
         return self.maintenance.logs(**kwargs)
 
-    def _maintenance_hint(self):
-        if not self._maintenance_changed:
+    def _maintenance_hint(self, *, changed=False):
+        if not changed and not self._maintenance_changed:
             return
         self._maintenance_changed = False
         try:
@@ -176,7 +162,9 @@ class AssetQueue:
             pass
 
     def _resolve(self, download_id):
-        entry = self.get_entry(download_id)
+        return self._source(self.get_entry(download_id))
+
+    def _source(self, entry):
         if entry is None or not self.eligible(entry):
             return None
         try:
@@ -185,17 +173,15 @@ class AssetQueue:
             return None
         return entry, identity
 
-    def _discard_ineligible(self, download_id):
+    def _discard_ineligible_thumbnail(self, download_id):
         entry = self.get_entry(download_id)
         if entry is not None:
-            for kind in self.versions:
-                path = self.asset_path(entry, kind)
-                if path and self.confined(path):
-                    self._remove(path)
+            path = self.asset_path(entry, 'thumbnail')
+            if path and self.confined(path):
+                self._remove(path)
         with self.db_lock, self.db() as conn:
-            conn.execute('DELETE FROM generated_assets WHERE download_id=?', (download_id,))
-            self.maintenance.skip(conn, download_id)
-            conn.execute('DELETE FROM preview_deliveries WHERE download_id=?', (download_id,))
+            conn.execute("DELETE FROM generated_assets WHERE download_id=? AND kind='thumbnail'",
+                         (download_id,))
 
     @contextmanager
     def _registration_lock(self, blocking, lock=None):
@@ -208,129 +194,105 @@ class AssetQueue:
         finally:
             lock.release()
 
-    def register(self, entry, *, blocking=True):
-        """Register both kinds without decoding, preserving failure budgets."""
+    def _register_thumbnail(self, entry, *, blocking=True):
         download_id = entry['id']
+        kind = 'thumbnail'
+        version = self.versions[kind]
         with self._registration_lock(blocking, self.publication_lock):
             resolved = self._resolve(download_id)
             if resolved is None:
-                if not blocking:
-                    return {}
-                self._discard_ineligible(download_id)
+                if blocking:
+                    self._discard_ineligible_thumbnail(download_id)
                 return {}
             current, identity = resolved
-            paths = {kind: self.asset_path(current, kind) for kind in self.versions}
-            files = {kind: self._nonempty(path) for kind, path in paths.items()}
-            file_identities = {kind: self._identity(path) for kind, path in paths.items() if files[kind]}
-            with self.db() as snapshot:
-                all_records = snapshot.execute('SELECT * FROM generated_assets WHERE download_id=?', (download_id,)).fetchall()
-            records_by_kind = {kind: [row for row in all_records if row['kind'] == kind] for kind in self.versions}
-            legacy_files = []
-            for record in records_by_kind.get('montage', []):
-                if (record['version'] < self.versions['montage'] and record['source'] == identity
-                        and record['state'] == 'ready'):
-                    old_path = self.legacy_path(current, 'montage', record['version'])
-                    if old_path != paths['montage'] and self._nonempty(old_path) and self.confined(old_path):
-                        legacy_files.append((record['version'], old_path, self._identity(old_path)))
-            result = {}
+            path = self.asset_path(current, kind)
+            exists = self._nonempty(path)
             with self._registration_lock(blocking), self.db() as conn:
                 if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
                                 (download_id,)).fetchone():
                     return {}
-                self.maintenance.skip(conn, download_id, identity)
-                for kind, version in self.versions.items():
-                    records = records_by_kind[kind]
-                    previous = records[0] if records else None
-                    if previous is not None and previous['source'] != identity:
-                        self._remove(paths[kind])
-                        files[kind] = False
-                    # Preserve original source provenance before retiring queue records.
-                    legacy = False
-                    if kind == 'montage':
-                        for old_version, old_path, old_identity in legacy_files:
-                            self.maintenance.add_delivery(conn, current, identity, old_version, old_path, old_identity)
-                            legacy = True
-                        if legacy:
-                            self.maintenance.member(conn, download_id, identity)
-                    if any(record['version'] != version for record in records):
-                        conn.execute('DELETE FROM generated_assets WHERE download_id=? '
-                                     'AND kind=? AND version<>?', (download_id, kind, version))
-                    row = next((record for record in records if record['version'] == version), None)
-                    if row is not None and row['source'] != identity:
-                        self._remove(paths[kind])
-                        files[kind] = False
-                        conn.execute('DELETE FROM generated_assets WHERE sequence=?',
-                                     (row['sequence'],))
-                        row = None
-                    if row is None:
-                        state = 'ready' if files[kind] else 'queued'
-                        conn.execute('INSERT INTO generated_assets '
-                                     '(download_id,kind,version,source,state) VALUES (?,?,?,?,?)',
-                                     (download_id, kind, version, identity, state))
-                    else:
-                        state = row['state']
-                        if state == 'queued' and row['attempts'] == 0 and files[kind]:
-                            state = 'ready'
-                            conn.execute("UPDATE generated_assets SET state='ready' WHERE sequence=?",
-                                         (row['sequence'],))
-                        if state == 'ready' and not files[kind]:
-                            state = 'failed' if row['attempts'] >= 3 else 'queued'
-                            conn.execute('UPDATE generated_assets SET state=?,retry_at=0 '
-                                         'WHERE sequence=?', (state, row['sequence']))
-                        # A completed attempt is the only way an existing task
-                        # may bless a sidecar after its identity was recorded.
-                    if kind == 'montage' and state == 'ready':
-                        serving = self.maintenance.add_delivery(conn, current, identity, version, paths[kind], file_identities.get(kind))
-                        if legacy:
-                            conn.execute('UPDATE preview_deliveries SET selected=0,lease_until=MAX(lease_until,?) '
-                                         'WHERE download_id=? AND identity<>?',
-                                         (self.clock() + self.maintenance.LEASE_SECONDS, download_id, serving))
-                            self.maintenance.outcome(conn, dict(kind=kind, download_id=download_id, source=identity), 'updated')
-                    result[kind] = state
-            # Retain an identity snapshot before replacement so an unrelated
-            # file subsequently placed at a legacy name cannot be retired.
+                records = conn.execute('SELECT * FROM generated_assets WHERE download_id=? AND kind=?',
+                                       (download_id, kind)).fetchall()
+                if any(row['source'] != identity for row in records):
+                    self._remove(path)
+                    exists = False
+                if any(row['version'] != version or row['source'] != identity for row in records):
+                    conn.execute('DELETE FROM generated_assets WHERE download_id=? AND kind=? '
+                                 'AND (version<>? OR source<>?)', (download_id, kind, version, identity))
+                row = next((row for row in records if row['version'] == version and row['source'] == identity), None)
+                if row is None:
+                    state = 'ready' if exists else 'queued'
+                    conn.execute('INSERT INTO generated_assets (download_id,kind,version,source,state) VALUES (?,?,?,?,?)',
+                                 (download_id, kind, version, identity, state))
+                else:
+                    state = row['state']
+                    if state == 'queued' and row['attempts'] == 0 and exists:
+                        state = 'ready'
+                    elif state == 'ready' and not exists:
+                        state = 'failed' if row['attempts'] >= 3 else 'queued'
+                    if state != row['state']:
+                        conn.execute('UPDATE generated_assets SET state=?,retry_at=0 WHERE sequence=?',
+                                     (state, row['sequence']))
             if blocking:
                 self.cache_retirement.discover(current)
-        self._wake_workers()
-        self._maintenance_hint()
+        self._thumbnail_wake.set()
+        return {'thumbnail': state}
+
+    def register(self, entry, *, blocking=True):
+        """Register the static thumbnail and report passive preview readiness."""
+        result = self._register_thumbnail(entry, blocking=blocking)
+        if result:
+            result['montage'] = self.readiness_many([entry]).get(entry['id'], {}).get('montage', 'pending')
         return result
 
     def readiness(self, entry):
         return self.register(entry)
 
     def readiness_many(self, entries, *, include_delivery=False):
-        """Read a collection's readiness with one database snapshot, no writes."""
+        """Read a collection's readiness with one database snapshot and no writes."""
         entries = list(entries)
         result = {}
         with self.db() as conn:
             records = {}
-            records_by_id = {}
+            jobs = {}
             deliveries = {}
             invalidated = set()
+            previews = {}
+            conn.execute('BEGIN')
             for offset in range(0, len(entries), self.BATCH_SIZE):
                 ids = [entry['id'] for entry in entries[offset:offset + self.BATCH_SIZE]]
                 placeholders = ','.join('?' for _ in ids)
                 for row in conn.execute('SELECT * FROM generated_assets WHERE download_id IN (' + placeholders + ')', ids):
-                    records[(row['download_id'], row['kind'], row['version'])] = dict(row)
-                    records_by_id.setdefault(row['download_id'], []).append(dict(row))
-                if include_delivery:
-                    for row in conn.execute('SELECT * FROM preview_deliveries WHERE download_id IN (' + placeholders + ')', ids):
-                        deliveries.setdefault(row['download_id'], []).append(dict(row))
-                    invalidated.update(row[0] for row in conn.execute('SELECT download_id FROM asset_invalidations WHERE download_id IN (' + placeholders + ')', ids))
+                    records.setdefault(row['download_id'], []).append(row)
+                for row in conn.execute('SELECT * FROM preview_deliveries WHERE download_id IN (' + placeholders + ')', ids):
+                    deliveries.setdefault(row['download_id'], []).append(row)
+                for row in conn.execute('SELECT * FROM preview_jobs WHERE version=? AND download_id IN (' + placeholders + ')',
+                                        (self.versions['montage'], *ids)):
+                    jobs[(row['download_id'], row['source'])] = row
+                for row in conn.execute('SELECT id,preview_state FROM downloads WHERE id IN (' + placeholders + ')', ids):
+                    previews[row['id']] = row['preview_state']
+                invalidated.update(row[0] for row in conn.execute('SELECT download_id FROM asset_invalidations WHERE download_id IN (' + placeholders + ')', ids))
         for entry in entries:
-            if not self.eligible(entry):
-                continue
-            try:
-                identity = self._identity(entry['filename'])
-            except (OSError, KeyError, TypeError):
-                continue
+            download_id = entry['id']
+            empty = {'available': False, 'current': False, 'identity': None}
             states = {}
-            for kind, version in self.versions.items():
-                row = records.get((entry['id'], kind, version))
-                valid = self._nonempty(self.asset_path(entry, kind))
+            resolved = None if download_id in invalidated else self._source(entry)
+            if resolved is None:
+                previous = previews.get(download_id, 'pending')
+                if previous != 'pending':
+                    states['montage'] = previous if previous != 'ready' else 'unavailable'
+                if not states:
+                    continue
+                selected = empty
+            else:
+                _, source = resolved
+                known = records.get(download_id, [])
+                version = self.versions['thumbnail']
+                row = next((item for item in known if item['kind'] == 'thumbnail' and item['version'] == version), None)
+                valid = self._nonempty(self.asset_path(entry, 'thumbnail'))
                 if row is None:
                     state = 'ready' if valid else 'queued'
-                elif row['source'] != identity:
+                elif row['source'] != source:
                     state = 'queued'
                 elif row['state'] == 'ready' and not valid:
                     state = 'failed' if row['attempts'] >= 3 else 'queued'
@@ -338,11 +300,14 @@ class AssetQueue:
                     state = 'ready'
                 else:
                     state = row['state']
-                states[kind] = state
+                states['thumbnail'] = state
+                selected = self.maintenance.delivery_metadata(entry, source, known, deliveries.get(download_id, []))
+                job = jobs.get((download_id, source))
+                states['montage'] = ('ready' if selected['current'] else
+                                     self.previews.state(job, selected if selected['available'] else None))
             if include_delivery:
-                states['montage_delivery'] = (dict(available=False, current=False, identity=None) if entry['id'] in invalidated else
-                    self.maintenance.delivery_metadata(entry, identity, records_by_id.get(entry['id'], []), deliveries.get(entry['id'], [])))
-            result[entry['id']] = states
+                states['montage_delivery'] = selected
+            result[download_id] = states
         return result
 
     def cached_thumbnail_ready(self, conn, entry):
@@ -374,7 +339,15 @@ class AssetQueue:
                     for download_id in ids:
                         connection.execute('INSERT OR IGNORE INTO asset_invalidations '
                                            'SELECT id FROM downloads WHERE id=?', (download_id,))
-                        self.maintenance.skip(connection, download_id)
+                        active = connection.execute(
+                            "SELECT * FROM preview_jobs WHERE download_id=? AND state IN ('queued','generating')",
+                            (download_id,),
+                        ).fetchall()
+                        for job in active:
+                            self.maintenance.log_outcome(connection, job, 'unavailable', 'source_ineligible')
+                            self._maintenance_changed = True
+                        self.previews.set_state(connection, download_id, 'unavailable' if active else 'pending', None)
+                        connection.execute('DELETE FROM preview_jobs WHERE download_id=?', (download_id,))
                         connection.execute('DELETE FROM preview_deliveries WHERE download_id=?', (download_id,))
                         connection.execute('DELETE FROM preview_publications WHERE download_id=?', (download_id,))
                         connection.execute('DELETE FROM generated_assets WHERE download_id=?',
@@ -426,15 +399,8 @@ class AssetQueue:
             conn.execute('DELETE FROM asset_demands WHERE owner=? AND tab=?', (owner, tab))
             conn.executemany('INSERT INTO asset_demands '
                              '(owner,tab,download_id,kind,tier,position) VALUES (?,?,?,?,?,?)',
-                             [(owner, tab, download_id, kind,
-                               1 if kind == 'thumbnail' else (2 if download_id == hovered else 3), position)
-                              for position, download_id in enumerate(ids)
-                              for kind in self.versions])
-            if ids:
-                # A cleared tab may leave this hint behind until it expires.
-                # Dispatch still consults current demand in SQLite.
-                self._thumbnail_demand_until = max(self._thumbnail_demand_until,
-                                                   now + self.DEMAND_SECONDS)
+                             [(owner, tab, download_id, 'thumbnail', 1, position)
+                              for position, download_id in enumerate(ids)])
         self._wake_workers()
         return True
 
@@ -443,51 +409,36 @@ class AssetQueue:
             conn.execute('DELETE FROM asset_demand_tabs WHERE owner=?', (str(owner),))
         self._wake_workers()
 
-    def _candidate(self, *, visible_thumbnails_only=False):
+    def _candidate(self):
         now = self.clock()
+        version = self.versions['thumbnail']
+        eligible = "a.kind='thumbnail' AND a.version=? AND a.state='queued' AND a.retry_at<=?"
+        args = (version, now)
         with self.db_lock, self.db() as conn:
-            conn.execute('DELETE FROM asset_demand_tabs WHERE touched<=?',
-                         (now - self.DEMAND_SECONDS,))
-            if visible_thumbnails_only:
-                row = conn.execute(
-                    "SELECT a.* FROM generated_assets a JOIN asset_demands d "
-                    "ON d.download_id=a.download_id AND d.kind=a.kind "
-                    "JOIN asset_demand_tabs t ON t.owner=d.owner AND t.tab=d.tab "
-                    "WHERE a.kind='thumbnail' AND a.version=? AND a.state='queued' AND a.retry_at<=? "
-                    "ORDER BY t.changed DESC,d.position,a.sequence LIMIT 1",
-                    (self.versions['thumbnail'], now),
-                ).fetchone()
-                return dict(row) if row else None
-            # SQL excludes cooling upgrades before LIMIT, so a delayed oldest
-            # task cannot hold the rest of the shared queue hostage.
-            eligible = ("a.state='queued' AND a.retry_at<=? AND a.version=CASE a.kind "
-                        "WHEN 'montage' THEN ? ELSE ? END AND (NOT EXISTS ("
-                        "SELECT 1 FROM preview_members m JOIN preview_campaigns c ON c.id=m.campaign_id "
-                        "WHERE m.download_id=a.download_id AND m.source=a.source AND m.state='left' "
-                        "AND c.target=a.version AND a.kind='montage') OR EXISTS ("
-                        "SELECT 1 FROM asset_demands h WHERE h.download_id=a.download_id "
-                        "AND h.kind=a.kind AND h.tier=2) OR EXISTS (SELECT 1 FROM preview_campaigns c "
-                        "WHERE c.target=a.version AND c.next_at<=?))")
-            args = (now, self.versions['montage'], self.versions['thumbnail'], now)
-            # A visible legacy sequence remains background work. Only intentional
-            # hover grants its target a foreground tier.
-            foreground = ("EXISTS (SELECT 1 FROM asset_demands d WHERE d.download_id=a.download_id "
-                          "AND d.kind=a.kind AND (d.tier<>3 OR NOT EXISTS (SELECT 1 FROM preview_members m "
-                          "JOIN preview_campaigns c ON c.id=m.campaign_id WHERE m.download_id=a.download_id "
-                          "AND m.source=a.source AND m.state='left' AND c.target=a.version AND a.kind='montage')))")
-            if self._foreground_count >= 8:
+            # Visible thumbnails can use the second slot while preview work
+            # owns the first slot. Background thumbnails keep their old pacing.
+            visible_only = self.previews.occupies_worker(conn)
+            expiry = now - self.DEMAND_SECONDS
+            if not visible_only and self._foreground_count >= 8:
                 row = conn.execute('SELECT a.* FROM generated_assets a WHERE ' + eligible +
-                                   ' AND NOT ' + foreground + ' ORDER BY a.sequence LIMIT 1', args).fetchone()
+                                   ' AND NOT EXISTS (SELECT 1 FROM asset_demands d JOIN asset_demand_tabs t '
+                                   'ON t.owner=d.owner AND t.tab=d.tab WHERE d.download_id=a.download_id '
+                                   'AND d.kind=a.kind AND t.touched>?) ORDER BY a.sequence LIMIT 1',
+                                   (*args, expiry)).fetchone()
                 if row:
                     self._foreground_count = 0
                     return dict(row)
             row = conn.execute('SELECT a.* FROM generated_assets a JOIN asset_demands d '
                                'ON d.download_id=a.download_id AND d.kind=a.kind '
                                'JOIN asset_demand_tabs t ON t.owner=d.owner AND t.tab=d.tab WHERE ' + eligible +
-                               ' AND ' + foreground + ' ORDER BY d.tier,t.changed DESC,d.position,a.sequence LIMIT 1', args).fetchone()
+                               ' AND t.touched>? ORDER BY t.changed DESC,d.position,a.sequence LIMIT 1',
+                               (*args, expiry)).fetchone()
             if row:
-                self._foreground_count += 1
+                if not visible_only:
+                    self._foreground_count += 1
                 return dict(row)
+            if visible_only:
+                return None
             self._foreground_count = 0
             row = conn.execute('SELECT a.* FROM generated_assets a WHERE ' + eligible +
                                ' ORDER BY a.sequence LIMIT 1', args).fetchone()
@@ -499,21 +450,19 @@ class AssetQueue:
                 return None
             resolved = self._resolve(task['download_id'])
             if resolved is None:
-                self._discard_ineligible(task['download_id'])
+                self._discard_ineligible_thumbnail(task['download_id'])
                 return None
             entry, identity = resolved
             if identity != task['source'] or self.versions.get(task['kind']) != task['version']:
-                self.register(entry)
+                self._register_thumbnail(entry)
                 return None
             output = self.asset_path(entry, task['kind'])
             if task['attempts'] == 0 and self._nonempty(output):
-                self.register(entry)
+                self._register_thumbnail(entry)
                 return None
-            suffix = '.jpg' if task['kind'] == 'thumbnail' else '.mp4'
             token = uuid.uuid4().hex
-            temporary = f'{output}.{token}.asset-tmp{suffix}'
-            if task['kind'] == 'thumbnail':
-                self.cache_retirement.discover(entry)
+            temporary = f'{output}.{token}.asset-tmp.jpg'
+            self.cache_retirement.discover(entry)
             with self.db_lock, self.db() as conn:
                 updated = conn.execute(
                     "UPDATE generated_assets SET state='running',attempts=attempts+1,token=?,temporary_path=? "
@@ -529,8 +478,6 @@ class AssetQueue:
             return task
 
     def _finish(self, task, generated, failure):
-        if task['kind'] == 'montage':
-            return self._finish_montage(task, generated, failure)
         changed = False
         published = False
         with self.publication_lock:
@@ -599,205 +546,239 @@ class AssetQueue:
 
     def _finish_montage(self, task, generated, failure):
         with self.publication_lock:
+            if self._shutdown:
+                return
             resolved = self._resolve(task['download_id'])
+            reason = self.previews._reason(task['download_id'], resolved, task['source'])
             with self.db_lock, self.db() as conn:
-                owned = conn.execute("SELECT 1 FROM generated_assets WHERE sequence=? AND token=? AND state='running'",
-                                     (task['sequence'], task['token'])).fetchone()
-                if not owned:
+                if not self.previews.owned(conn, task):
                     return
-                if resolved is None or resolved[1] != task['source'] or task['version'] != self.versions['montage']:
-                    self.maintenance.skip(conn, task['download_id'], resolved[1] if resolved else None)
-                    conn.execute('DELETE FROM generated_assets WHERE sequence=?', (task['sequence'],))
-                    return
-                if self._shutdown:
+                if reason:
+                    self.previews.failure(conn, task, resolved, reason, failed_at=self.clock())
                     return
             entry, source = resolved
             output = self.asset_path(entry, 'montage')
+            temporary = task['temporary_path']
             try:
-                valid = (generated and self.confined(output) and self.confined(task['temporary_path'])
-                         and self.validate('montage', task['temporary_path']))
-            except Exception:
+                valid = (generated and self.confined(output) and self.confined(temporary)
+                         and not os.path.islink(temporary) and self._valid_preview(temporary))
+                if valid:
+                    self._sync_file(temporary)
+            except OSError:
                 valid = False
-            if valid:
-                try:
-                    self._sync_file(task['temporary_path'])
-                except OSError:
-                    valid = False
             if valid:
                 if self._shutdown:
                     return
-                file_identity = self._identity(task['temporary_path'])
+                file_identity = self._identity(temporary)
                 identity = uuid.uuid4().hex
                 with self.db_lock, self.db() as conn:
-                    conn.execute('INSERT OR REPLACE INTO preview_publications '
-                                 '(sequence,token,download_id,source,version,path,file_identity,identity) VALUES (?,?,?,?,?,?,?,?)',
-                                 (task['sequence'], task['token'], task['download_id'], source,
-                                  task['version'], output, file_identity, identity))
-                try:
-                    os.replace(task['temporary_path'], output)
-                except OSError:
-                    valid = False
-                else:
-                    self._sync_directory(output)
-                    with self.db_lock, self.db() as conn:
-                        self._commit_publication(conn, task, entry, output, file_identity, identity)
-            if not valid:
-                exhausted = task['attempts'] >= 3
-                delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
-                with self.db_lock, self.db() as conn:
-                    conn.execute('UPDATE generated_assets SET state=?,retry_at=?,failure=?,token=NULL,'
-                                 'temporary_path=NULL WHERE sequence=? AND token=?',
-                                 ('failed' if exhausted else 'queued', self.clock() + delay,
-                                  'Preview extraction failed', task['sequence'], task['token']))
-                    conn.execute('DELETE FROM preview_publications WHERE sequence=?', (task['sequence'],))
-                    self.maintenance.attempted(conn, task)
-                    if exhausted:
-                        self.maintenance.outcome(conn, task, 'failed')
-            self.maintenance.cleanup()
-        try:
-            self.notify([task['download_id']])
-        except Exception:
-            pass
-        self._maintenance_hint()
+                    # Negative keys leave the legacy generated_assets
+                    # sequence keys available for interrupted older versions.
+                    conn.execute('INSERT INTO preview_publications '
+                                 '(sequence,token,download_id,source,version,path,file_identity,identity,job_id) '
+                                 'VALUES (?,?,?,?,?,?,?,?,?)',
+                                 (-task['id'], task['token'], task['download_id'], source,
+                                  task['version'], output, file_identity, identity, task['id']))
+                resolved = self._resolve(task['download_id'])
+                reason = self.previews._reason(task['download_id'], resolved, source)
+                if not reason:
+                    try:
+                        os.replace(temporary, output)
+                    except OSError:
+                        pass
+                    else:
+                        self._sync_directory(output)
+                        resolved = self._resolve(task['download_id'])
+                        reason = self.previews._reason(task['download_id'], resolved, source)
+                        if not reason and self._has_identity(output, file_identity):
+                            with self.db_lock, self.db() as conn:
+                                self._commit_publication(conn, task, entry, output, file_identity, identity)
+                            return
+                        self._remove_if_owned(output, file_identity)
+            with self.db_lock, self.db() as conn:
+                self.previews.failure(conn, task, resolved, reason or failure or 'extraction_failed',
+                                      failed_at=self.clock())
+                conn.execute('DELETE FROM preview_publications WHERE job_id=?', (task['id'],))
 
     def _commit_publication(self, conn, task, entry, output, file_identity, identity):
         self.maintenance.add_delivery(conn, entry, task['source'], task['version'], output, file_identity, identity)
         conn.execute('UPDATE preview_deliveries SET selected=0,lease_until=MAX(lease_until,?) '
-                     'WHERE download_id=? AND identity<>?',
-                     (self.clock() + self.maintenance.LEASE_SECONDS, task['download_id'], identity))
-        conn.execute("UPDATE generated_assets SET state='ready',retry_at=0,failure='',token=NULL,temporary_path=NULL "
-                     'WHERE sequence=? AND token=?', (task['sequence'], task['token']))
-        self.maintenance.attempted(conn, task)
-        self.maintenance.outcome(conn, task, 'updated')
-        conn.execute('DELETE FROM preview_publications WHERE sequence=?', (task['sequence'],))
+                     'WHERE download_id=? AND version<=? AND identity<>?',
+                     (self.clock() + self.maintenance.LEASE_SECONDS, task['download_id'], task['version'], identity))
+        self.previews.finish(conn, task, (entry, task['source']), 'ready', '', published=True)
+        conn.execute('DELETE FROM preview_publications WHERE job_id=?', (task['id'],))
+
+    def _valid_preview(self, path):
+        try:
+            return self.validate('montage', path)
+        except Exception:
+            return False
+
+    def _has_identity(self, path, file_identity):
+        try:
+            return self.confined(path) and not os.path.islink(path) and self._identity(path) == file_identity
+        except OSError:
+            return False
+
+    def _remove_if_owned(self, path, file_identity):
+        if self._has_identity(path, file_identity):
+            self._remove(path)
 
     def _recover_publications(self):
-        with self.db() as conn:
-            rows = conn.execute('SELECT * FROM preview_publications ORDER BY sequence LIMIT ?', (self.BATCH_SIZE,)).fetchall()
-        for record in rows:
-            task = dict(record, kind='montage')
-            resolved = self._resolve(task['download_id'])
-            try:
-                valid = (resolved is not None and resolved[1] == task['source']
-                         and task['version'] == self.versions['montage'] and self.confined(task['path'])
-                         and task['path'] == self.asset_path(resolved[0], 'montage')
-                         and self._identity(task['path']) == task['file_identity']
-                         and self.validate('montage', task['path']))
-            except OSError:
-                valid = False
-            if valid:
-                self._sync_file(task['path'])
-                self._sync_directory(task['path'])
-            with self.db_lock, self.db() as conn:
-                owned = conn.execute("SELECT 1 FROM generated_assets WHERE sequence=? AND token=? AND state='running'",
-                                     (task['sequence'], task['token'])).fetchone()
-                if valid and owned:
-                    self._commit_publication(conn, task, resolved[0], task['path'], task['file_identity'], task['identity'])
-                else:
-                    conn.execute('DELETE FROM preview_publications WHERE sequence=?', (task['sequence'],))
-        if len(rows) == self.BATCH_SIZE:
-            self._recover_publications()
+        with self.publication_lock:
+            while True:
+                with self.db() as conn:
+                    rows = conn.execute('SELECT * FROM preview_publications ORDER BY sequence LIMIT ?',
+                                        (self.BATCH_SIZE,)).fetchall()
+                if not rows:
+                    return
+                for row in rows:
+                    self._recover_publication(row)
 
-    def _settle_deferred_failure(self, visible_thumbnails_only):
-        pending = self._deferred_failures.get(visible_thumbnails_only)
+    def _recover_publication(self, row):
+        resolved = self._resolve(row['download_id'])
+        try:
+            valid = (resolved is not None and resolved[1] == row['source']
+                     and row['path'] == self.legacy_path(resolved[0], 'montage', row['version'])
+                     and self._has_identity(row['path'], row['file_identity'])
+                     and self._valid_preview(row['path']))
+        except OSError:
+            valid = False
+        if valid:
+            self._sync_file(row['path'])
+            self._sync_directory(row['path'])
+            resolved = self._resolve(row['download_id'])
+            valid = (resolved is not None and resolved[1] == row['source']
+                     and row['path'] == self.legacy_path(resolved[0], 'montage', row['version'])
+                     and self._has_identity(row['path'], row['file_identity']))
+        if not valid:
+            self._remove_if_owned(row['path'], row['file_identity'])
+        with self.db_lock, self.db() as conn:
+            if row['job_id'] is not None:
+                task = dict(row, id=row['job_id'])
+                if valid and self.previews.owned(conn, task):
+                    self._commit_publication(conn, task, resolved[0], row['path'],
+                                             row['file_identity'], row['identity'])
+                    return
+            elif valid:
+                owned = conn.execute(
+                    "SELECT 1 FROM generated_assets WHERE sequence=? AND token=? AND state='running'",
+                    (row['sequence'], row['token']),
+                ).fetchone()
+                if owned:
+                    self.maintenance.add_delivery(conn, resolved[0], row['source'], row['version'],
+                                                  row['path'], row['file_identity'], row['identity'])
+                    conn.execute("UPDATE generated_assets SET state='ready',retry_at=0,failure='',"
+                                 "token=NULL,temporary_path=NULL WHERE sequence=?", (row['sequence'],))
+                    self.previews.set_state(conn, row['download_id'], 'ready', row['version'])
+            conn.execute('DELETE FROM preview_publications WHERE sequence=?', (row['sequence'],))
+
+    def _settle_deferred_failure(self, kind):
+        pending = self._deferred_failures.get(kind)
         if pending is None:
             return
         task, failure, failed_at = pending
-        if task['kind'] == 'montage':
+        if kind == 'montage':
             self._recover_publications()
-            with self.db() as conn:
-                row = conn.execute('SELECT state FROM generated_assets WHERE sequence=?', (task['sequence'],)).fetchone()
-            if row is None or row['state'] == 'ready':
-                del self._deferred_failures[visible_thumbnails_only]
-                return
-        exhausted = task['attempts'] >= 3
-        delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
-        # A finalization transaction can fail after extraction has completed.
-        # Keep just that owned task until its failure can be committed; decoder
-        # work must not repeat while the database remains unavailable.
-        with self.publication_lock, self.db_lock, self.db() as conn:
-            changed = conn.execute(
-                'UPDATE generated_assets SET state=?,retry_at=?,failure=?,token=NULL,'
-                "temporary_path=NULL WHERE sequence=? AND token=? AND state='running'",
-                ('failed' if exhausted else 'queued', failed_at + delay, failure,
-                 task['sequence'], task['token']),
-            ).rowcount
-            if changed and task['kind'] == 'montage':
-                self.maintenance.attempted(conn, task)
-                if exhausted:
-                    self.maintenance.outcome(conn, task, 'failed')
-        del self._deferred_failures[visible_thumbnails_only]
-        self._maintenance_hint()
-        if changed and exhausted:
+            with self.publication_lock:
+                resolved = self._resolve(task['download_id'])
+                reason = self.previews._reason(task['download_id'], resolved, task['source'])
+                with self.db_lock, self.db() as conn:
+                    if self.previews.owned(conn, task):
+                        self.previews.failure(conn, task, resolved, reason or failure or 'extraction_failed',
+                                              failed_at=failed_at)
+            self._notify_preview_change([task['download_id']], maintenance=True)
+        else:
+            exhausted = task['attempts'] >= 3
+            delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
+            with self.publication_lock, self.db_lock, self.db() as conn:
+                changed = conn.execute(
+                    'UPDATE generated_assets SET state=?,retry_at=?,failure=?,token=NULL,'
+                    "temporary_path=NULL WHERE sequence=? AND token=? AND state='running'",
+                    ('failed' if exhausted else 'queued', failed_at + delay, failure,
+                     task['sequence'], task['token']),
+                ).rowcount
+            if changed and exhausted:
+                self._notify_preview_change([task['download_id']])
+        del self._deferred_failures[kind]
+
+    def _notify_preview_change(self, ids, *, maintenance=False):
+        if ids:
             try:
-                self.notify([task['download_id']])
+                self.notify(ids)
             except Exception:
                 pass
+        self._maintenance_hint(changed=maintenance)
 
     def step(self):
-        """Run one task in the general worker."""
-        if not self._generation_lock.acquire(blocking=False):
+        """Run one eligible preview or thumbnail task for deterministic callers."""
+        if self._step_preview() or self._step_thumbnail():
+            return True
+        self.maintenance.cleanup()
+        return False
+
+    def _step_preview(self):
+        if self._shutdown or not self._generation_lock.acquire(blocking=False):
             return False
         try:
-            return self._step(visible_thumbnails_only=False)
+            self._settle_deferred_failure('montage')
+            task, worked, notifications = self.previews.next()
+            if task is not None:
+                self._maintenance_hint(changed=True)
+                self._execute(task)
+                self._thumbnail_wake.set()
+            else:
+                self._notify_preview_change(notifications, maintenance=bool(notifications))
+            return worked
         finally:
             self._generation_lock.release()
 
-    def _step(self, *, visible_thumbnails_only):
-        if self._shutdown:
+    def _step_thumbnail(self):
+        if self._shutdown or not self._thumbnail_generation_lock.acquire(blocking=False):
             return False
-        self._settle_deferred_failure(visible_thumbnails_only)
-        if not visible_thumbnails_only:
-            self.maintenance.cleanup()
-        with self._dispatch_lock:
-            if visible_thumbnails_only and (
-                not self._montage_running or self._thumbnail_demand_until <= self.clock()
-            ):
-                return False
-            task = self._candidate(visible_thumbnails_only=visible_thumbnails_only)
+        try:
+            self._settle_deferred_failure('thumbnail')
+            task = self._candidate()
             if task is None:
                 return False
             task = self._claim(task)
-            if task is None:
-                return True
-            if task['kind'] == 'montage':
-                self._montage_running = True
-                self._wake_thumbnail_worker()
-        try:
-            generated, failure = False, ''
-            try:
-                generated = bool(self.generate(task['kind'], task['entry']['filename'], task['temporary_path']))
-            except Exception as exc:
-                # A broken tool or corrupt file must not kill the dispatcher.
-                failure = 'Preview extraction failed'
-            try:
-                try:
-                    self._finish(task, generated, failure)
-                except (OSError, sqlite3.Error) as exc:
-                    self._deferred_failures[visible_thumbnails_only] = (
-                        task, f'{type(exc).__name__}: {exc}'[:240], self.clock(),
-                    )
-                    return True
-                current = self.get_entry(task['download_id'])
-                if current is not None:
-                    try:
-                        changed_source = self._identity(current['filename']) != task['source']
-                    except (OSError, KeyError, TypeError):
-                        changed_source = False
-                    if changed_source:
-                        self.register(current)
-            finally:
-                self._remove(task['temporary_path'])
-                for path in glob.glob(task['temporary_path'] + '.*.tmp.*'):
-                    self._remove(path)
+            if task is not None:
+                self._execute(task)
             return True
         finally:
-            if task['kind'] == 'montage':
-                with self._dispatch_lock:
-                    self._montage_running = False
+            self._thumbnail_generation_lock.release()
+
+    def _execute(self, task):
+        kind = task['kind']
+        generated, failure = False, ''
+        try:
+            generated = bool(self.generate(kind, task['entry']['filename'], task['temporary_path']))
+        except PreviewUnavailable:
+            failure = 'zero_excerpts'
+        except Exception:
+            # Decoder errors are recorded against the job's bounded budget.
+            failure = 'extraction_failed'
+        try:
+            try:
+                if kind == 'montage':
+                    self._finish_montage(task, generated, failure)
+                    self._notify_preview_change([task['download_id']], maintenance=True)
+                else:
+                    self._finish(task, generated, failure)
+                    current = self._resolve(task['download_id'])
+                    if current and current[1] != task['source']:
+                        self._register_thumbnail(current[0])
+            except (OSError, sqlite3.Error) as exc:
+                self._deferred_failures[kind] = (
+                    task, failure or f'{type(exc).__name__}: {exc}'[:240], self.clock(),
+                )
+        finally:
+            self._remove(task['temporary_path'])
+            for path in glob.glob(task['temporary_path'] + '.*.tmp.*'):
+                self._remove(path)
 
     def reconcile_batch(self):
-        """Read a bounded collection slice; stat files outside the DB write lock."""
+        """Find missing static thumbnails without discovering preview work."""
         if self._scan_done:
             return False
         deadline = time.monotonic() + self.RECONCILE_SECONDS
@@ -807,109 +788,93 @@ class AssetQueue:
                                 (self._scan_cursor, self.BATCH_SIZE)).fetchall()
         if not rows:
             self._scan_done = True
-            with self.db_lock, self.db() as conn:
-                self.maintenance.discovery(conn, self._scan_cursor, complete=True)
-            self._maintenance_hint()
             return False
         for row in rows:
             if self._stop.is_set():
                 return False
             entry = self.get_entry(row['id'])
             if entry is not None:
-                self.register(entry)
+                self._register_thumbnail(entry)
             self._scan_cursor = row['asset_rowid']
-            with self.db_lock, self.db() as conn:
-                self.maintenance.discovery(conn, self._scan_cursor)
-            # A slow commit may consume the whole slice. Give queued foreground
-            # work a turn before attempting another unrelated registration.
             if time.monotonic() >= deadline:
                 break
         return True
 
+    def _remove_abandoned_temporary(self, row, kind):
+        entry = self.get_entry(row['download_id'])
+        token = row['token']
+        path = row['temporary_path']
+        if not entry or not path or not token or len(token) != 32 or any(c not in '0123456789abcdef' for c in token):
+            return
+        output = (self.legacy_path(entry, kind, row['version']) if kind == 'montage'
+                  else self.asset_path(entry, kind))
+        suffix = '.mp4' if kind == 'montage' else '.jpg'
+        if (output and path == f'{output}.{token}.asset-tmp{suffix}' and self.confined(output)
+                and self.confined(path) and not os.path.islink(path)):
+            self._remove(path)
+            for temporary in glob.glob(path + '.*.tmp.*'):
+                self._remove(temporary)
+
     def _recover(self):
         self._recover_publications()
-        with self.db_lock, self.db() as conn:
-            self.maintenance.recover_campaign(conn)
-        # Running attempts count even when the previous process died. Reclaim
-        # them with their bounded budget instead of treating restarts as retries.
-        with self.db() as conn:
-            rows = conn.execute("SELECT * FROM generated_assets "
-                                "WHERE state='running' ORDER BY sequence LIMIT ?", (self.BATCH_SIZE,)).fetchall()
-        while rows:
-            for row in rows:
-                path = row['temporary_path']
-                if path:
-                    # Only remove paths under currently confined owned output.
-                    with self.db() as conn:
-                        record = conn.execute('SELECT download_id,kind FROM generated_assets WHERE sequence=?',
-                                              (row['sequence'],)).fetchone()
-                    entry = self.get_entry(record['download_id']) if record else None
-                    output = self.asset_path(entry, record['kind']) if entry else None
-                    if (output and path.startswith(output + '.')
-                            and self.confined(output) and self.confined(path)):
-                        self._remove(path)
-                        for temporary in glob.glob(path + '.*.tmp.*'):
-                            self._remove(temporary)
+        with self.publication_lock:
+            with self.db() as conn:
+                interrupted = conn.execute("SELECT * FROM preview_jobs WHERE state='generating'").fetchall()
+                abandoned = conn.execute("SELECT * FROM generated_assets WHERE state='running'").fetchall()
+            for row in interrupted:
+                self._remove_abandoned_temporary(row, 'montage')
+            for row in abandoned:
+                self._remove_abandoned_temporary(row, row['kind'])
+            self.previews.recover()
             with self.db_lock, self.db() as conn:
                 conn.executemany("UPDATE generated_assets SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,"
-                                 'token=NULL,temporary_path=NULL WHERE sequence=?', [(row['sequence'],) for row in rows])
-                for row in rows:
-                    self.maintenance.attempted(conn, dict(row))
-                    if row['attempts'] >= 3:
-                        self.maintenance.outcome(conn, dict(row), 'failed')
-            with self.db() as conn:
-                rows = conn.execute("SELECT * FROM generated_assets WHERE state='running' "
-                                    'ORDER BY sequence LIMIT ?', (self.BATCH_SIZE,)).fetchall()
-        with self.db_lock, self.db() as conn:
-            conn.execute('DELETE FROM asset_demand_tabs')
-            self._thumbnail_demand_until = 0
-            self.maintenance.refresh(conn)
-        self.maintenance.cleanup()
+                                 'token=NULL,temporary_path=NULL WHERE sequence=?',
+                                 [(row['sequence'],) for row in abandoned if row['kind'] == 'thumbnail'])
+                conn.executemany('DELETE FROM generated_assets WHERE sequence=?',
+                                 [(row['sequence'],) for row in abandoned if row['kind'] == 'montage'])
+        self.cache_retirement.cleanup()
         self._maintenance_hint()
 
     def _run(self):
-        recovered = False
         while not self._stop.is_set():
             self._wake.clear()
             try:
-                if not recovered:
+                if not self._recovered.is_set():
                     self._recover()
-                    recovered = True
-                scanning = self.reconcile_batch()
-                worked = self.step()
+                    self._recovered.set()
+                    self._thumbnail_wake.set()
+                if self._step_preview():
+                    continue
+                delay = self.previews.retry_wait()
             except (OSError, sqlite3.Error):
-                scanning = worked = False
-            if not worked and not scanning:
-                self._wake.wait(1)
+                delay = 1
+            self._wake.wait(delay)
 
     def _run_visible_thumbnails(self):
-        # Reserve a second slot for visible thumbnails while the general
-        # worker is busy with a montage. Background dispatch keeps its own
-        # progress and fairness budget.
         while not self._stop.is_set():
             self._thumbnail_wake.clear()
-            if self._stop.is_set():
-                return
-            try:
-                worked = self._step(visible_thumbnails_only=True)
-            except (OSError, sqlite3.Error):
-                worked = False
-            if not worked:
-                has_demand = self._montage_running and self._thumbnail_demand_until > self.clock()
-                pending_failure = self._deferred_failures.get(True)
-                self._thumbnail_wake.wait(1 if has_demand or pending_failure else None)
+            scanning = worked = False
+            if self._recovered.is_set():
+                try:
+                    scanning = self.reconcile_batch()
+                    worked = self._step_thumbnail()
+                    if not worked:
+                        self.maintenance.cleanup()
+                except (OSError, sqlite3.Error):
+                    pass
+            if not worked and not scanning:
+                self._thumbnail_wake.wait(1)
 
     def start(self):
-        """Start workers without waiting for reconciliation."""
+        """Start independent preview and thumbnail workers."""
         with self._service_lock:
             if any(thread is not None and thread.is_alive()
                    for thread in (self._thread, self._thumbnail_thread)):
                 return self._thread
-            # Recovery reclaims persisted attempts. Discard in-memory
-            # finalization work before either worker can observe it.
             self._deferred_failures.clear()
             self._shutdown = False
             self._stop.clear()
+            self._recovered.clear()
             self._scan_cursor, self._scan_done = 0, False
             self._thread = threading.Thread(target=self._run, name='vdl-assets', daemon=True)
             self._thumbnail_thread = threading.Thread(target=self._run_visible_thumbnails,
@@ -922,15 +887,8 @@ class AssetQueue:
         with self._service_lock:
             self._shutdown = True
             self._stop.set()
-            self._wake.set()
-            self._thumbnail_wake.set()
+            self._wake_workers()
             threads = (self._thread, self._thumbnail_thread)
-        with self.db() as conn:
-            campaign = self.maintenance._campaign(conn)
-        if campaign is not None and campaign['state'] == 'running':
-            with self.db_lock, self.db() as conn:
-                self.maintenance.pause(conn)
-        self._maintenance_hint()
         deadline = time.monotonic() + 5
         for thread in threads:
             if thread is not None and thread is not threading.current_thread():

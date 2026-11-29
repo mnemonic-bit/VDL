@@ -21,6 +21,20 @@ class AssetApiTest(AppCase):
         payload.update(overrides)
         return (client or self.client).post("/api/assets/demand", json=payload)
 
+    def seed_preview(self, entry, data, *, version=None):
+        queue = vdl._get_asset_queue()
+        version = version if version is not None else vdl._PREVIEW_CACHE_VERSION
+        path = vdl._preview_path(entry, version=version)
+        with open(path, "wb") as stream:
+            stream.write(data)
+        with vdl._db_lock, vdl.db() as connection:
+            connection.execute(
+                "INSERT INTO generated_assets(download_id,kind,version,source,state) "
+                "VALUES (?,'montage',?,?,'ready')",
+                (entry['id'], version, queue._identity(entry['filename'])),
+            )
+        return path
+
     def test_library_reports_pending_assets_without_decoding_or_blocking_playback(self):
         self.finished_file()
         with (mock.patch.object(vdl, "generate_video_thumbnail") as thumbnail,
@@ -28,7 +42,7 @@ class AssetApiTest(AppCase):
             rows = self.client.get("/api/library").get_json()
             response = self.demand(["test0001"])
             self.assertEqual(self.generation_states(rows[0]["assets"]), {
-                "thumbnail": "queued", "montage": "queued",
+                "thumbnail": "queued", "montage": "pending",
             })
             self.assertEqual(response.get_json()["assets"], {
                 "test0001": rows[0]["assets"],
@@ -44,6 +58,56 @@ class AssetApiTest(AppCase):
         thumbnail.assert_not_called()
         montage.assert_not_called()
         self.assertEqual(vdl.db_get_download("test0001")["view_count"], 0)
+
+    def test_cached_thumbnail_gets_queue_previews_by_cache_availability(self):
+        rows = {}
+        for name in ('stale', 'first', 'second', 'current'):
+            self.finished_file(name, name + '.mp4')
+            rows[name] = vdl.db_get_download(name)
+            with open(vdl._thumbnail_path(rows[name]), 'wb') as stream:
+                stream.write(b'cached image')
+        self.seed_preview(rows['stale'], b'old preview', version=vdl._PREVIEW_CACHE_VERSION - 1)
+        self.seed_preview(rows['current'], b'current preview')
+        queue = vdl._get_asset_queue()
+        self.client.get('/api/library')
+        self.demand(list(rows))
+        self.assertEqual(queue.maintenance_status(), {'waiting': 0, 'generating': 0})
+
+        for name in ('stale', 'first', 'second', 'first', 'current'):
+            with self.client.get('/api/thumbnail/' + name) as response:
+                self.assertEqual((response.status_code, response.data), (200, b'cached image'))
+        self.assertEqual(queue.maintenance_status(), {'waiting': 3, 'generating': 0})
+        generated = []
+
+        def generate(source, destination, **_kwargs):
+            generated.append(os.path.basename(source))
+            with open(destination, 'wb') as stream:
+                stream.write(b'generated sequence')
+            return True
+
+        with mock.patch.object(vdl, 'generate_video_preview', side_effect=generate):
+            while queue.step():
+                pass
+        self.assertEqual(generated, ['first.mp4', 'second.mp4', 'stale.mp4'])
+        self.assertEqual(queue.maintenance_status(), {'waiting': 0, 'generating': 0})
+
+    def test_direct_hover_is_authorized_and_durable_across_sessions(self):
+        self.finished_file()
+        anonymous = vdl.app.test_client()
+        path = '/api/preview/test0001/demand'
+        self.assertEqual(anonymous.post(path).status_code, 401)
+        self.assertEqual(self.client.post(path, headers={'Origin': 'https://hostile.invalid'}).status_code, 403)
+        queue = vdl._get_asset_queue()
+        self.assertEqual(queue.maintenance_status()['waiting'], 0)
+        second_tab = self.authenticated_client()
+        for client in (self.client, second_tab, self.client):
+            readiness = client.post(path).get_json()['assets']['test0001']
+            self.assertEqual(readiness['montage'], 'queued')
+        self.client.post('/logout')
+        self.assertEqual(queue.maintenance_status(), {'waiting': 1, 'generating': 0})
+        self.assertEqual(second_tab.post('/api/preview/unknown/demand').status_code, 404)
+        with vdl.db() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM preview_jobs').fetchone()[0], 1)
 
     def test_demand_requires_authentication_and_same_origin(self):
         self.finished_file()
@@ -88,20 +152,22 @@ class AssetApiTest(AppCase):
         self.assertTrue(viewer["id"])
         for kind in ("thumbnail", "preview"):
             self.assertEqual(viewer_client.get(f"/api/{kind}/private1").status_code, 404)
+        self.assertEqual(viewer_client.post('/api/preview/private1/demand').status_code, 404)
+        self.assertEqual(vdl._get_asset_queue().maintenance_status()['waiting'], 0)
 
     def test_source_replacement_invalidates_ready_sidecars(self):
         path = self.finished_file()
         self.demand(["test0001"])
         entry = vdl.db_get_download("test0001")
-        for output in (vdl._thumbnail_path(entry), vdl._preview_path(entry)):
-            with open(output, "wb") as stream:
-                stream.write(b"cached original")
+        with open(vdl._thumbnail_path(entry), "wb") as stream:
+            stream.write(b"cached original")
+        self.seed_preview(entry, b"cached original")
         self.assertEqual(self.generation_states(self.demand(["test0001"], revision=2).get_json()["assets"]["test0001"]),
                          {"thumbnail": "ready", "montage": "ready"})
         with open(path, "ab") as stream:
             stream.write(b"different source")
         readiness = self.demand(["test0001"], revision=3).get_json()["assets"]["test0001"]
-        self.assertEqual(self.generation_states(readiness), {"thumbnail": "queued", "montage": "queued"})
+        self.assertEqual(self.generation_states(readiness), {"thumbnail": "queued", "montage": "pending"})
         self.assertEqual(self.client.get("/api/thumbnail/test0001").status_code, 202)
         self.assertEqual(self.client.get("/api/preview/test0001").status_code, 202)
 
@@ -157,8 +223,7 @@ class AssetApiTest(AppCase):
     def test_cached_montage_keeps_range_and_conditional_delivery(self):
         self.finished_file()
         entry = vdl.db_get_download("test0001")
-        with open(vdl._preview_path(entry), "wb") as stream:
-            stream.write(bytes(range(100)))
+        self.seed_preview(entry, bytes(range(100)))
         response = self.client.get("/api/preview/test0001", headers={"Range": "bytes=10-19"})
         self.assertEqual(response.status_code, 206)
         self.assertEqual(response.data, bytes(range(10, 20)))
@@ -177,9 +242,9 @@ class AssetApiTest(AppCase):
         self.finished_file('backlog1', 'backlog.mp4')
         self.finished_file('cached01', 'cached.mp4')
         entry = vdl.db_get_download('cached01')
-        for path in (vdl._thumbnail_path(entry), vdl._preview_path(entry)):
-            with open(path, 'wb') as stream:
-                stream.write(b'persistent cache')
+        with open(vdl._thumbnail_path(entry), 'wb') as stream:
+            stream.write(b'persistent cache')
+        self.seed_preview(entry, b'persistent cache')
         previous = vdl._get_asset_queue()
         self.assertEqual(self.generation_states(previous.register(entry)), {'thumbnail': 'ready', 'montage': 'ready'})
         previous.stop()
@@ -188,16 +253,16 @@ class AssetApiTest(AppCase):
               mock.patch.object(vdl, 'generate_video_thumbnail') as thumbnail,
               mock.patch.object(vdl, 'generate_video_preview') as montage):
             replacement = vdl._get_asset_queue()
-            original_register = replacement.register
+            original_register = replacement._register_thumbnail
 
-            def blocked(entry):
-                if threading.current_thread().name == 'vdl-assets':
+            def blocked(entry, **kwargs):
+                if threading.current_thread() is replacement._thumbnail_thread:
                     entered.set()
                     if not release.wait(5):
                         raise RuntimeError('Cache test did not release startup scan')
-                return original_register(entry)
+                return original_register(entry, **kwargs)
 
-            replacement.register = blocked
+            replacement._register_thumbnail = blocked
             replacement.start()
             try:
                 self.assertTrue(entered.wait(3))
@@ -224,7 +289,8 @@ class AssetApiTest(AppCase):
 
         def notify(ids):
             original_notify(ids)
-            ready.set()
+            if os.path.isfile(vdl._thumbnail_path(vdl.db_get_download('test0001'))):
+                ready.set()
 
         def thumbnail(_source, target):
             with open(target, 'wb') as stream:
@@ -267,6 +333,7 @@ class AssetApiTest(AppCase):
         scheduler = vdl._get_asset_queue()
         now = [1000.0]
         scheduler.clock = lambda: now[0]
+        self.assertEqual(self.client.get("/api/preview/test0001").status_code, 202)
         with (mock.patch.object(vdl, "generate_video_thumbnail", return_value=False),
               mock.patch.object(vdl, "generate_video_preview", return_value=False)):
             for elapsed in (0, 30, 300):

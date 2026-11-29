@@ -202,7 +202,7 @@ class HoverPreviewTest(AppCase):
         with open(stale_path, "wb") as stale_preview:
             stale_preview.write(b"edge-inclusive-preview")
 
-        def generate(_source, destination):
+        def generate(_source, destination, **_kwargs):
             with open(destination, "wb") as preview:
                 preview.write(b"0123456789")
             return True
@@ -235,16 +235,19 @@ class HoverPreviewTest(AppCase):
         for path in (stale_path, thumbnail_path):
             with open(path, 'wb') as asset:
                 asset.write(b'cached-v5-era-asset')
-        with vdl._db_lock, vdl.db() as connection:
-            connection.execute("UPDATE generated_assets SET version=5,state='ready' "
-                               "WHERE download_id='test0001' AND kind='montage'")
         queue = vdl._get_asset_queue()
+        with vdl._db_lock, vdl.db() as connection:
+            connection.execute(
+                "INSERT INTO generated_assets(download_id,kind,version,source,state) "
+                "VALUES ('test0001','montage',5,?,'ready')",
+                (queue._identity(entry['filename']),),
+            )
         readiness = self.client.get('/api/library').get_json()[0]['assets']
-        self.assertEqual((readiness['thumbnail'], readiness['montage']), ('ready', 'queued'))
+        self.assertEqual((readiness['thumbnail'], readiness['montage']), ('ready', 'ready'))
         self.assertTrue(readiness['montage_delivery']['available'])
         self.assertFalse(readiness['montage_delivery']['current'])
 
-        def generate(_source, destination):
+        def generate(_source, destination, **_kwargs):
             with open(destination, 'wb') as preview:
                 preview.write(b'current-montage')
             return True
@@ -252,10 +255,7 @@ class HoverPreviewTest(AppCase):
         with mock.patch.object(vdl, 'generate_video_preview', side_effect=generate) as generator, \
                 mock.patch.object(vdl, 'generate_video_thumbnail') as thumbnail, \
                 mock.patch.object(vdl.event_bus, 'publish') as publish:
-            pending = self.client.post('/api/assets/demand', json={
-                'tab_id': 'library', 'revision': 1, 'ids': ['test0001'],
-                'hovered_id': 'test0001',
-            })
+            pending = self.client.post('/api/preview/test0001/demand')
             self.assertEqual(pending.get_json()['assets']['test0001']['montage'], 'queued')
             self.assertTrue(queue.step())
             publish.assert_any_call('assets', {'ids': ['test0001']})
@@ -271,10 +271,8 @@ class HoverPreviewTest(AppCase):
         generator.assert_called_once()
         thumbnail.assert_not_called()
         self.assertEqual(vdl.db_get_download('test0001')['view_count'], 0)
-        with vdl.db() as connection:
-            versions = connection.execute("SELECT version FROM generated_assets "
-                                          "WHERE download_id='test0001' AND kind='montage'").fetchall()
-        self.assertEqual([row['version'] for row in versions], [6])
+        self.assertEqual(vdl.db_get_download('test0001')['preview_version'],
+                         vdl._PREVIEW_CACHE_VERSION)
 
     def test_preview_endpoint_rejects_missing_non_video_and_external_media(self):
         self.insert("active01")

@@ -113,7 +113,7 @@ const renderedTemplates = new WeakMap();
 function patchRenderedNode(node, before, after) {
     if (before.isEqualNode(after)) return;
     if (before.nodeType !== after.nodeType || before.nodeName !== after.nodeName) {
-        if (node.contains?.(activeHoverPreview) || node.contains?.(pendingHoverPreview)) stopHoverPreview();
+        if (node.contains?.(pendingHoverPreview) || node.contains?.(intentionalHoverPreview)) stopHoverPreview();
         node.replaceWith(after.cloneNode(true));
         return;
     }
@@ -188,7 +188,7 @@ function reconcileCards(list, entries, render, idAttribute) {
         existing.delete(id);
     });
     for (const node of existing.values()) {
-        if (node.contains(activeHoverPreview) || node.contains(pendingHoverPreview)) stopHoverPreview();
+        if (node.contains(pendingHoverPreview) || node.contains(intentionalHoverPreview)) stopHoverPreview();
         node.remove();
     }
 }
@@ -225,12 +225,7 @@ function assetState(id, kind = 'thumbnail') {
 }
 
 function montageDelivery(id) {
-    const assets = libraryEntryForAssets(id)?.assets;
-    if (assets?.montage_delivery) return assets.montage_delivery;
-    return {
-        available: assets?.montage === 'ready', current: true,
-        url: '/api/preview/' + encodeURIComponent(id) + '?v=' + HOVER_PREVIEW_CACHE_VERSION,
-    };
+    return libraryEntryForAssets(id)?.assets?.montage_delivery;
 }
 
 function hasVideoAssets(info) {
@@ -330,9 +325,11 @@ function applyAssetReadiness(assets) {
     for (const [id, readiness] of Object.entries(assets)) {
         const info = libraryEntryForAssets(id);
         if (!info) continue;
-        info.assets = readiness;
+        // Reuse the last thumbnail readiness when a terminal preview outcome
+        // carries only the preview state.
+        info.assets = { thumbnail: info.assets?.thumbnail, ...readiness };
         const complete = allLibraryEntries.find(item => String(item.id) === id);
-        if (complete) complete.assets = readiness;
+        if (complete) complete.assets = info.assets;
         // Only changed cards are patched. The retained template protects live
         // image/hover elements from unrelated readiness and progress events.
         const card = document.querySelector(`#historyList [data-row-id="${CSS.escape(id)}"]`);
@@ -343,6 +340,7 @@ function applyAssetReadiness(assets) {
             patchRenderedNode(card, renderedTemplates.get(card), next);
             renderedTemplates.set(card, next);
         }
+        if (!Object.hasOwn(readiness, 'thumbnail')) continue;
         for (const image of document.querySelectorAll(`img[data-asset-id="${CSS.escape(id)}"]`)) {
             const previous = image.dataset.assetState;
             image.dataset.assetState = readiness.thumbnail;
@@ -353,10 +351,11 @@ function applyAssetReadiness(assets) {
             }
         }
     }
-    if (intentionalHoverPreview && !intentionalHoverPreview.isConnected) intentionalHoverPreview = null;
-    if (intentionalHoverPreview && !activeHoverPreview
-            && montageDelivery(intentionalHoverPreview.dataset.downloadId).available) {
-        startHoverPreview(intentionalHoverPreview, false);
+    const preview = intentionalHoverPreview;
+    if (preview && Object.hasOwn(assets, preview.dataset.downloadId)) {
+        const session = preview._hoverSession;
+        if (session.awaitingDemand) session.receivedReadiness = true;
+        updateHoverPreview(preview);
     }
 }
 
@@ -4371,7 +4370,6 @@ function toggleMenu(id, ev) {
 }
 
 const HOVER_PREVIEW_DELAY_MS = 250;
-const HOVER_PREVIEW_CACHE_VERSION = 5;
 let hoverPreviewTimer = null;
 let pendingHoverPreview = null;
 let activeHoverPreview = null;
@@ -4381,58 +4379,117 @@ function hoverPreviewsEnabled() {
         && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function stopHoverPreview(preview = activeHoverPreview || pendingHoverPreview || intentionalHoverPreview) {
-    if (!preview) return;
+function setHoverPreviewWaiting(preview, waiting) {
+    if (preview.classList.contains('preview-waiting') === waiting) return;
+    preview.classList.toggle('preview-waiting', waiting);
+    document.getElementById('hoverPreviewStatus').textContent = waiting ? 'Preparing hover preview…' : '';
+}
+
+function clearHoverPreviewPlayback(preview) {
     if (preview._assetLeaseTimer) {
         clearInterval(preview._assetLeaseTimer);
         preview._assetLeaseTimer = null;
     }
+    if (activeHoverPreview !== preview) return;
+    activeHoverPreview = null;
+    if (preview._hoverSession) preview._hoverSession.playbackUrl = null;
+    const video = preview.querySelector('.history-preview-video');
+    preview.classList.remove('preview-loading', 'preview-playing');
+    if (!video) return;
+    video.onplaying = null;
+    video.onerror = null;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+}
+
+function stopHoverPreview(preview = intentionalHoverPreview || pendingHoverPreview) {
+    if (!preview) return;
     if (intentionalHoverPreview === preview) {
         intentionalHoverPreview = null;
-        scheduleAssetDemand({ reconcile: true });
+        preview._hoverSession = null;
+        setHoverPreviewWaiting(preview, false);
+        scheduleAssetDemand({ reconcile: true, interaction: false });
     }
     if (pendingHoverPreview === preview) {
         clearTimeout(hoverPreviewTimer);
         hoverPreviewTimer = null;
         pendingHoverPreview = null;
     }
-
-    const video = preview.querySelector('.history-preview-video');
-    preview.classList.remove('preview-loading', 'preview-playing');
-    if (video) {
-        video.onplaying = null;
-        video.onerror = null;
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-    }
-    if (activeHoverPreview === preview) activeHoverPreview = null;
+    clearHoverPreviewPlayback(preview);
 }
 
-function startHoverPreview(preview, interaction = true) {
+function canContinueHover(preview) {
+    const hoverRegion = preview.closest('.history-preview-wrap') || preview;
+    return preview.isConnected && !document.hidden && hoverRegion.matches(':hover') && hoverPreviewsEnabled();
+}
+
+async function startHoverPreview(preview) {
     hoverPreviewTimer = null;
     pendingHoverPreview = null;
-    const hoverRegion = preview.closest('.history-preview-wrap') || preview;
-    if (!preview.isConnected || !hoverRegion.matches(':hover') || !hoverPreviewsEnabled()) return;
+    if (!canContinueHover(preview)) return;
 
-    if (activeHoverPreview && activeHoverPreview !== preview) {
-        stopHoverPreview(activeHoverPreview);
-    }
+    stopHoverPreview(intentionalHoverPreview);
     intentionalHoverPreview = preview;
-    const delivery = montageDelivery(preview.dataset.downloadId);
-    if (delivery.url && preview._failedMontageUrl === delivery.url) return;
-    scheduleAssetDemand({ reconcile: true, interaction });
-    if (!delivery.available || !delivery.url) return;
+    const hoverSession = { awaitingDemand: true, receivedReadiness: false, failedUrls: new Set() };
+    preview._hoverSession = hoverSession;
+    const id = preview.dataset.downloadId;
+    const delivery = montageDelivery(id);
+    if (delivery?.available && delivery.url) playHoverPreview(preview, delivery);
+    else setHoverPreviewWaiting(preview, true);
+    scheduleAssetDemand({ reconcile: true });
+
+    // Send each intentional hover independently of viewport reconciliation.
+    // A hover that ends during admission leaves the accepted work on the server.
+    let assets;
+    try {
+        const response = await apiFetch('/api/preview/' + encodeURIComponent(id) + '/demand', {
+            method: 'POST', keepalive: true,
+        });
+        if ([403, 404].includes(response.status)) {
+            if (preview._hoverSession === hoverSession) stopHoverPreview(preview);
+            return;
+        }
+        if (response.ok) assets = (await response.json()).assets;
+    } catch (_) { /* Readiness can still arrive through asset updates after a lost response. */ }
+    if (preview._hoverSession !== hoverSession) return;
+    hoverSession.awaitingDemand = false;
+    if (assets && Object.hasOwn(assets, id)) {
+        // Keep readiness from updates that arrived while admission was in flight.
+        if (!hoverSession.receivedReadiness) applyAssetReadiness(assets);
+    } else updateHoverPreview(preview);
+    scheduleAssetDemand({ reconcile: true, interaction: false });
+}
+
+function updateHoverPreview(preview) {
+    if (!canContinueHover(preview)) {
+        stopHoverPreview(preview);
+        return;
+    }
+    if (activeHoverPreview === preview) return;
+    const id = preview.dataset.downloadId;
+    const delivery = montageDelivery(id);
+    if (delivery?.available && delivery.url && !preview._hoverSession.failedUrls.has(delivery.url)) {
+        playHoverPreview(preview, delivery);
+        return;
+    }
+    const state = assetState(id, 'montage');
+    if (state === 'pending' && preview._hoverSession.awaitingDemand) return;
+    setHoverPreviewWaiting(preview, ['queued', 'generating'].includes(state));
+}
+
+function playHoverPreview(preview, delivery) {
     const video = preview.querySelector('.history-preview-video');
-    if (!video || activeHoverPreview === preview) return;
+    if (!video) return;
 
     activeHoverPreview = preview;
-    const hoverSession = {};
-    preview._hoverSession = hoverSession;
+    const hoverSession = preview._hoverSession;
+    hoverSession.playbackUrl = delivery.url;
     preview.classList.add('preview-loading');
     video.muted = true;
     video.onplaying = () => {
         if (activeHoverPreview !== preview) return;
+        setHoverPreviewWaiting(preview, false);
         preview.classList.remove('preview-loading');
         preview.classList.add('preview-playing');
     };
@@ -4463,14 +4520,13 @@ function startHoverPreview(preview, interaction = true) {
 }
 
 function recoverHoverPreview(preview, failedUrl, hoverSession) {
-    if (activeHoverPreview !== preview || preview._hoverSession !== hoverSession) return;
-    stopHoverPreview(preview);
-    const hoverRegion = preview.closest('.history-preview-wrap') || preview;
-    if (!preview.isConnected || !hoverRegion.matches(':hover') || !hoverPreviewsEnabled()) return;
-    // A card may retain an identity beyond its retirement grace. Reconcile
-    // once and retry only a replacement, preserving the intentional hover.
-    preview._failedMontageUrl = failedUrl;
-    intentionalHoverPreview = preview;
+    if (activeHoverPreview !== preview || preview._hoverSession !== hoverSession
+            || hoverSession.playbackUrl !== failedUrl) return;
+    clearHoverPreviewPlayback(preview);
+    // An expired identity may have a published replacement. Reconcile
+    // readiness for the same hover without sending another direct request.
+    hoverSession.failedUrls.add(failedUrl);
+    updateHoverPreview(preview);
     scheduleAssetDemand({ reconcile: true, interaction: false });
 }
 
@@ -4480,7 +4536,6 @@ function scheduleHoverPreview(preview) {
         stopHoverPreview(pendingHoverPreview);
     }
     if (activeHoverPreview === preview || pendingHoverPreview === preview || intentionalHoverPreview === preview) return;
-    delete preview._failedMontageUrl;
     pendingHoverPreview = preview;
     hoverPreviewTimer = setTimeout(
         () => startHoverPreview(preview),
@@ -5618,6 +5673,7 @@ function renderHistoryCard(info) {
                         <span class="history-preview-fallback"><svg><use href="#i-camera"/></svg><span>${thumbnailStatus}</span></span>
                         ${assetImage(id, 'loading="lazy"')}
                         <video class="history-preview-video" muted playsinline loop preload="none" aria-hidden="true"></video>
+                        <span class="history-preview-waiting tag-status-slot" aria-hidden="true"><span class="options-spinner tag-spinner"></span></span>
                         ${viewBadge}
                         ${qualityBadge}
                         ${durationBadge}
@@ -5900,6 +5956,7 @@ function openAttemptHistory() {
     closeAccountMenu();
     closeHistoryInfo();
     closeAllMenus();
+    stopHoverPreview();
     if (!attemptHistoryOpen) libraryScrollPosition = window.scrollY;
     attemptHistoryOpen = true;
     document.getElementById('settingsPage').hidden = true;
@@ -6152,28 +6209,7 @@ function systemLogsVisible() {
 }
 
 function maintenanceStatusText(data) {
-    const campaign = data.campaign || data;
-    const counts = campaign.counters || campaign;
-    const state = campaign.state || campaign.status || 'idle';
-    if (state === 'idle' || campaign.id === null) return 'No preview cache updates are pending.';
-    const labels = {
-        scanning: 'Scanning Library; total not yet known',
-        discovering: 'Scanning Library; total not yet known',
-        running: 'Updating cached preview sequences',
-        active: 'Updating cached preview sequences',
-        paused: 'Preview cache updates paused for shutdown',
-        interrupted: 'Previous preview update run was interrupted',
-        completed: 'Finished updating cached preview sequences',
-        completed_with_warnings: 'Cached preview update pass finished with warnings',
-        superseded: 'Preview cache update pass superseded',
-    };
-    const summary = [`${Number(counts.updated) || 0} updated`, `${Number(counts.left) || 0} left`];
-    if (counts.failed) summary.push(`${counts.failed} failed`);
-    if (counts.skipped) summary.push(`${counts.skipped} skipped`);
-    if (campaign.discovery_complete === false || campaign.discovery_done === false) {
-        return `Scanning Library; total not yet known. ${summary.join(', ')}.`;
-    }
-    return `${labels[state] || 'Preview cache updates'}: ${summary.join(', ')}.`;
+    return `Preview queue has ${data.waiting} waiting and ${data.generating} generating.`;
 }
 
 function logDateTime(value) {
@@ -9989,6 +10025,7 @@ function openSettings() {
         loadExtensionConnections(),
     ]).then(() => {
         if (epoch !== tagSessionEpoch || viewToken !== preferenceViewToken) return;
+        stopHoverPreview();
         document.getElementById('tab-history').hidden = true;
         scheduleAssetDemand();
         document.getElementById('attemptHistoryPage').hidden = true;

@@ -139,8 +139,9 @@ canonical confirmation. The [Feature 0051 rollout](../ARCHITECTURE/feature-0051-
 records the completion evidence; focused checks do not replace the full unit
 coverage gate.
 
-Preview-cache upgrades have deterministic fake-clock, publication-fault, and
-reader-lease tests. Run their browser checks with native Chromium or Firefox:
+Demand-driven preview sequences have deterministic queue-order, retry,
+publication, and reader-lease tests. Run their browser checks with native
+Chromium or Firefox:
 
 ```bash
 python3 tests/browser/run.py system-logs.spec.cjs asset-demand.spec.cjs preview-handoff-media.spec.cjs
@@ -148,10 +149,10 @@ VDL_TEST_BROWSER=firefox python3 tests/browser/run.py system-logs.spec.cjs asset
 python3 tests/container/check-preview-maintenance.py --image vdl:local
 ```
 
-The last command uses isolated named volumes to verify graceful and abrupt
-shutdown, container replacement, persistent logs/counters/pacing, and recovery
-after successful publication without another encode. Build the named image
-from the current sources first.
+The last command uses isolated named volumes to verify accepted work survives
+graceful and abrupt shutdown, a replacement container publishes the sequence,
+and the workload and outcome log reconcile after restart. Build the named
+image from the current sources first.
 
 Before changing or publishing the container dependency lock, verify that its
 hashed wheels cover both shipping architectures:

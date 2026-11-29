@@ -65,8 +65,12 @@
                     "scope": "AssetQueue registration, demand, bounded generation, and finalization"
                 },
                 {
+                    "path": "preview_jobs.py",
+                    "scope": "Durable preview sequence admission, priority, attempt ownership, and recovery"
+                },
+                {
                     "path": "vdl.py",
-                    "scope": "asset_demand, _asset_readiness_many, _notify_assets"
+                    "scope": "asset_demand, demand_preview, _asset_readiness_many, _notify_assets"
                 }
             ],
             "tests": {
@@ -1009,6 +1013,10 @@
                 {
                     "path": ".github/workflows/main.yml",
                     "scope": "Companion validation and publication gates"
+                },
+                {
+                    "path": "tests/container/check-companion-states.py",
+                    "scope": "Isolated Docker build context and staged runtime files"
                 }
             ],
             "tests": {
@@ -1555,11 +1563,15 @@
             "expands_to": []
         },
         "preview-maintenance": {
-            "summary": "Persisted recipe upgrades, old-reader leases, cache inventory/retirement, logs, and recovery.",
+            "summary": "Demanded recipe upgrades, reader leases, cache inventory and retirement, outcome logs, and recovery.",
             "source_hints": [
                 {
+                    "path": "preview_jobs.py",
+                    "scope": "Recipe retargeting, current workload, and per-job outcomes"
+                },
+                {
                     "path": "preview_maintenance.py",
-                    "scope": "Upgrade state, recipe provenance, reader leases, and system event records"
+                    "scope": "Recipe provenance, reader leases, and system log queries"
                 },
                 {
                     "path": "cache_inventory.py",

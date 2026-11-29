@@ -79,14 +79,15 @@ class EntryRemovalTest(AppCase):
         encoding = threading.Event()
         release_encoding = threading.Event()
         assets = vdl._get_asset_queue()
-        self.assertEqual(assets.register(removed_entry), {'thumbnail': 'ready', 'montage': 'queued'})
+        self.assertEqual(assets.register(removed_entry), {'thumbnail': 'ready', 'montage': 'pending'})
+        self.assertEqual(self.client.get('/api/preview/removeproto').status_code, 202)
 
         def checkpoint(phase, _operation):
             if phase == 'anchor_created':
                 anchored.set()
                 self.assertTrue(release_removal.wait(10))
 
-        def generate(_source, destination):
+        def generate(_source, destination, **_kwargs):
             encoding.set()
             if not release_encoding.wait(10):
                 return False
