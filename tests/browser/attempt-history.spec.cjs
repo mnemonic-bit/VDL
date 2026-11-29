@@ -44,6 +44,49 @@ test('Videos are the untabbed default; History owns Duplicates and restores Libr
     await expect(page.locator('#attemptHistoryPage')).toBeVisible();
 });
 
+test('attempt status tags show readable outcome colors in both themes', async ({ page }) => {
+    await seed(page, { id: 'success', status: 'finished', title: 'Completed download' });
+    await seed(page, { id: 'failure', status: 'error', title: 'Failed download' });
+    await openHistory(page);
+
+    const luminance = channels => channels.reduce((total, value, index) => {
+        const channel = value / 255;
+        const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+        return total + linear * [0.2126, 0.7152, 0.0722][index];
+    }, 0);
+
+    for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+        for (const { title, label, dominantChannel } of [
+            { title: 'Completed download', label: 'Finished', dominantChannel: 1 },
+            { title: 'Failed download', label: 'Failed', dominantChannel: 0 },
+        ]) {
+            const tag = page.locator('.attempt-row').filter({ hasText: title }).locator('.attempt-status');
+            await expect(tag).toHaveText(label);
+            await expect(tag).toBeVisible();
+            const { background, foreground } = await tag.evaluate(element => {
+                const style = getComputedStyle(element);
+                const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+                const readColor = color => {
+                    context.clearRect(0, 0, 1, 1);
+                    context.fillStyle = color;
+                    context.fillRect(0, 0, 1, 1);
+                    return Array.from(context.getImageData(0, 0, 1, 1).data);
+                };
+                return { background: readColor(style.backgroundColor), foreground: readColor(style.color) };
+            });
+            expect.soft(background[3], `${colorScheme} ${label} background opacity`).toBe(255);
+            const backgroundChannels = background.slice(0, 3);
+            expect.soft(backgroundChannels[dominantChannel], `${colorScheme} ${label} background hue`)
+                .toBeGreaterThan(Math.max(...backgroundChannels.filter((_, index) => index !== dominantChannel)));
+            const foregroundChannels = foreground.slice(0, 3);
+            const [darker, lighter] = [luminance(backgroundChannels), luminance(foregroundChannels)].sort((a, b) => a - b);
+            expect.soft((lighter + 0.05) / (darker + 0.05), `${colorScheme} ${label} contrast`).toBeGreaterThanOrEqual(4.5);
+        }
+    }
+});
+
 test('attempts stay in full width rows and only finished available media requests thumbnails', async ({ page }) => {
     const thumbnails = [];
     await page.route('**/api/thumbnail/**', route => {

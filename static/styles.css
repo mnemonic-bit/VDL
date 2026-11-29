@@ -2231,6 +2231,14 @@ body.history-open .create-playlist-button { display: none; }
 .attempt-copy { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .attempt-title { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
 .attempt-status { font-size: 0.8em; border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; }
+.attempt-status[data-attempt-status="finished"] {
+    background: color-mix(in srgb, var(--brand) 28%, var(--surface));
+}
+.attempt-status[data-attempt-status="error"] {
+    background: var(--error-bg);
+    border-color: var(--error-border);
+    color: var(--error-text);
+}
 .attempt-source, .attempt-timing { color: var(--muted); font-size: 0.85em; margin-top: 5px; }
 .attempt-result { margin-top: 8px; }
 .attempt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }

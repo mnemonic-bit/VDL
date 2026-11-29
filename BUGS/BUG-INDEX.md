@@ -512,9 +512,8 @@ the H.264 MOV fixture after clicking its Library preview. The single-video
 error panel explains browser format limitations and offers Download. The
 trigger in the reported deployment remains unconfirmed.
 
-Issue 96 tracks History status tags that use the same styling for successful
-and failed download attempts. Finished should have a green background, and
-Failed should have a red background.
+Issue 96 was fixed locally in version `1.0.2`. History shows green Finished
+tags and red Failed tags with readable labels in Light and Dark themes.
 
 Issue 97 tracks History's rectangular Back to Library button. It should match
 the circular left-chevron button in Settings.

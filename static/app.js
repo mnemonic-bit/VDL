@@ -6016,8 +6016,9 @@ function attemptRowHtml(info) {
         ? assetImage(info.library_id, 'class="attempt-thumbnail" loading="lazy"')
         : '<span class="attempt-placeholder" aria-hidden="true"><svg><use href="#i-download"/></svg></span>';
     const action = (name, label) => `<button type="button" data-attempt-action="${name}" data-attempt-id="${escapeAttr(info.id)}">${label}</button>`;
+    const statusTag = `<span class="attempt-status" data-attempt-status="${escapeAttr(info.status)}">${escapeHtml(statusLabels[info.status] || info.status)}</span>`;
     return `${image}<div class="attempt-copy">
-        <div class="attempt-title"><strong${info.title ? '' : filenameAttributes}>${escapeHtml(info.title || filename || 'Untitled attempt')}</strong><span class="attempt-status">${escapeHtml(statusLabels[info.status] || info.status)}</span></div>
+        <div class="attempt-title"><strong${info.title ? '' : filenameAttributes}>${escapeHtml(info.title || filename || 'Untitled attempt')}</strong>${statusTag}</div>
         <div class="attempt-source">${escapeHtml([sourceLabels[info.source_type] || info.source_type, host].filter(Boolean).join(' · '))}${info.legacy ? ' · Legacy record' : ''}</div>
         <div class="attempt-timing">${escapeHtml(timing)}</div>
         <div class="attempt-result">${result}</div>
