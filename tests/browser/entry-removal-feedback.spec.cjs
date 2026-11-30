@@ -123,27 +123,48 @@ test('real Delete control prevents duplicate removals and contradictory metadata
     } finally { held.release(); }
 });
 
-test('pending Current removal survives closing and reopening the drawer with an accessible recovery summary', async ({ page }) => {
+test('Current removal requires confirmation, keeps pending feedback, and records Removed in History', async ({ page }) => {
     const id = 'remove-current';
     await page.clock.install();
-    await ready(page, [{ id, status: 'cancelled', progress: 'Stopped' }]);
+    await ready(page, [{ id, title: 'Removal fixture', status: 'downloading', progress: '25%', file: true }]);
     await openCurrent(page);
     const row = card(page, id);
     const held = await gate(page, id);
+    const remove = row.getByRole('button', { name: 'Remove', exact: true });
     try {
-        await removeThroughMenu(row);
+        await row.getByRole('button', { name: 'More actions' }).click();
+        let confirmationText;
+        page.once('dialog', async dialog => {
+            confirmationText = dialog.message();
+            await dialog.dismiss();
+        });
+        await remove.click();
+        expect(confirmationText).toMatch(/delete its files.*History record will be kept/i);
+        expect(held.requests).toHaveLength(0);
+        await expect(row).toBeVisible();
+
+        await row.getByRole('button', { name: 'More actions' }).click();
+        page.once('dialog', dialog => dialog.accept());
+        await remove.click();
         await expect(status(row, id)).toContainText('Removing');
         await closeCurrent(page);
         await expect(summary(page)).toContainText('Removing');
         await openCurrent(page);
         await expect(status(row, id)).toContainText('Removing');
         await expect.poll(() => held.requests.length).toBe(1);
+        expect(held.requests[0].scope).toBe('current-download-and-files');
         await page.clock.fastForward(5_100);
         await expect(status(row, id)).toContainText('Still waiting for removal confirmation.');
         await expect(summary(page)).toContainText('Still waiting for removal confirmation.');
         held.release();
         await expect(row).toHaveCount(0);
         await expect(summary(page)).not.toContainText('Removing');
+        await closeCurrent(page);
+        await page.locator('#accountMenuButton').click();
+        await page.locator('#attemptHistoryButton').click();
+        const attempt = page.locator('.attempt-row').filter({ hasText: 'Removal fixture' });
+        await expect(attempt.getByText('Removed', { exact: true })).toBeVisible();
+        await expect(attempt.getByRole('button', { name: /^(Start|Continue|Retry)$/ })).toHaveCount(0);
     } finally { held.release(); }
 });
 

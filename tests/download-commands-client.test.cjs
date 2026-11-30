@@ -5,6 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const plain = value => JSON.parse(JSON.stringify(value));
 const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const downloadActions = ['pause', 'unpause', 'stop', 'retry', 'resume', 'start', 'suspend'];
 function harness(attempt = 'attempt-1') {
     const context = vm.createContext({ Uint8Array, crypto: require('node:crypto').webcrypto });
     for (const name of ['tag-identity', 'client-state', 'mutations']) vm.runInContext(fs.readFileSync(path.join(__dirname, `../static/${name}.js`), 'utf8'), context);
@@ -14,7 +15,7 @@ function harness(attempt = 'attempt-1') {
     const requests = [], events = [], timers = new Map();
     const mutations = context.VDL.createMutations({ state, now: () => now,
         random: () => (++random).toString(16).padStart(32, '0'),
-        capabilities: { mutation_protocol: 1, actions: ['pause', 'unpause', 'stop', 'retry', 'resume'].map(action => `download.${action}`).concat('favorite.set', 'rename.set'), server_time: now },
+        capabilities: { mutation_protocol: 1, actions: downloadActions.map(action => `download.${action}`).concat('favorite.set', 'rename.set'), server_time: now },
         setTimeout(callback, delay) { const id = {}; timers.set(id, { callback, at: now + delay }); return id; }, clearTimeout(id) { timers.delete(id); },
         onEvent: event => events.push(plain(event)),
         transport(request) { return new Promise((resolve, reject) => requests.push({ ...plain(request), resolve, reject })); },
@@ -30,7 +31,7 @@ function harness(attempt = 'attempt-1') {
     const advance = ms => { now += ms; for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.callback(); } };
     return { state, mutations, requests, events, submit, ack, advance };
 }
-for (const action of ['pause', 'unpause', 'stop', 'retry', 'resume']) {
+for (const action of downloadActions) {
     test(`${action}: immediate status-only admission and SSE-free durable acceptance`, async () => {
         const h = harness();
         const entry = h.submit(action);
@@ -40,6 +41,7 @@ for (const action of ['pause', 'unpause', 'stop', 'retry', 'resume']) {
         assert.equal(h.requests.length, 0);
         await tick();
         const request = h.requests[0];
+        assert.equal(request.url, `/api/${action}/a`);
         assert.equal(request.body.expected_attempt_id, 'attempt-1');
         assert.equal(request.body.expected_revision, '0');
         request.resolve(h.ack(request));
@@ -112,11 +114,14 @@ test('older command acknowledgement retires its intent without replacing newer g
 });
 test('stale prior-generation read cannot restore status or control eligibility after acceptance', async () => {
     const h = harness(); h.submit('resume'); await tick(); h.requests[0].resolve(h.ack(h.requests[0])); await tick();
-    h.state.acceptDownload({ id: 'a', current_attempt_id: 'new-attempt', command_revision: '1', status: 'starting', progress: 'Queued' });
-    h.state.acceptDownload({ id: 'a', current_attempt_id: 'attempt-1', command_revision: '0', status: 'cancelled', progress: 'Stopped' });
+    h.state.acceptDownload({ id: 'a', current_attempt_id: 'new-attempt', command_revision: '1', status: 'starting', progress: 'Queued', can_start: true, can_pause: false, start_pending: false });
+    h.state.acceptDownload({ id: 'a', current_attempt_id: 'attempt-1', command_revision: '0', status: 'cancelled', progress: 'Stopped', can_start: false, can_pause: true, start_pending: true });
     assert.equal(h.state.selectDownload('a').status, 'starting');
     assert.equal(h.state.selectDownload('a').progress, 'Queued');
     assert.equal(h.state.selectDownload('a').current_attempt_id, 'new-attempt');
+    assert.equal(h.state.selectDownload('a').can_start, true);
+    assert.equal(h.state.selectDownload('a').can_pause, false);
+    assert.equal(h.state.selectDownload('a').start_pending, false);
 });
 test('null attempt controls remain supported after attempt-log cleanup', async () => {
     const h = harness(null); const entry = h.submit('pause'); await tick(); h.requests[0].resolve(h.ack(h.requests[0])); await tick();

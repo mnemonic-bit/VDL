@@ -250,12 +250,12 @@ test('a queued download shows the replacement URL’s probed title after submiss
 
     const queued = page.locator(`#currentDownloadsDrawer [data-row-id="${id}"]`);
     await openCurrent(page);
-    await expect(queued.locator('.download-worker-status')).toHaveText('Waiting for a download slot');
+    await expect(queued.getByRole('button', { name: 'Start download', exact: true })).toBeVisible();
     await expect(queued.locator('.item-title')).toHaveText('Rock & Roll <Live>');
 
     await page.reload();
     await openCurrent(page);
-    await expect(queued.locator('.download-worker-status')).toHaveText('Waiting for a download slot');
+    await expect(queued.getByRole('button', { name: 'Start download', exact: true })).toBeVisible();
     await expect(queued.locator('.item-title')).toHaveText('Rock & Roll <Live>');
     await expect(queued).toHaveCount(1);
     await expect(submissionRows(page)).toHaveCount(0);

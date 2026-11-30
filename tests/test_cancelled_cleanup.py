@@ -142,30 +142,30 @@ class CancelledDownloadCleanupTest(AppCase):
         url = "https://fixture.invalid/video.mp4"
         vdl.db_insert_download(download_id, url)
         DescriptorHoldingYoutubeDL.reset()
-        release_entered = threading.Event()
-        finish_release = threading.Event()
-        original_release = vdl._release_worker_slot
+        collection_entered = threading.Event()
+        finish_collection = threading.Event()
+        original_collect = gc.collect
 
-        def delayed_release(candidate_id):
-            release_entered.set()
-            finish_release.wait(2)
-            original_release(candidate_id)
+        def delayed_collect():
+            collection_entered.set()
+            finish_collection.wait(5)
+            return original_collect()
 
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
             with (
                 mock.patch.object(vdl.yt_dlp, "YoutubeDL", DescriptorHoldingYoutubeDL),
-                mock.patch.object(vdl, "_release_worker_slot", side_effect=delayed_release),
+                mock.patch.object(vdl.gc, "collect", side_effect=delayed_collect),
             ):
                 worker = threading.Thread(
                     target=vdl.background_download,
                     args=(url, download_id),
                 )
                 worker.start()
-                self.assertTrue(DescriptorHoldingYoutubeDL.opened.wait(1))
+                self.assertTrue(DescriptorHoldingYoutubeDL.opened.wait(5))
                 self.assertEqual(self.client.post(f"/api/stop/{download_id}").status_code, 200)
-                self.assertTrue(release_entered.wait(1))
+                self.assertTrue(collection_entered.wait(5))
                 self.assertEqual(vdl.db_get_download(download_id)["status"], "cancelled")
 
                 try:
@@ -175,8 +175,8 @@ class CancelledDownloadCleanupTest(AppCase):
                     self.assertTrue(os.path.exists(DescriptorHoldingYoutubeDL.path))
                     self.assertEqual(os.fstat(DescriptorHoldingYoutubeDL.descriptor).st_nlink, 1)
                 finally:
-                    finish_release.set()
-                    worker.join(1)
+                    finish_collection.set()
+                    worker.join(5)
 
             self.assertFalse(worker.is_alive())
             with self.assertRaises(OSError):

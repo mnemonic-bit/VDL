@@ -1,6 +1,9 @@
 import os
 import threading
+import time
 import unittest
+import uuid
+from pathlib import Path
 from unittest import mock
 
 import vdl
@@ -179,6 +182,73 @@ class MaxConcurrentDownloadsTest(AppCase):
 
         self.assertEqual(ControlledYoutubeDL.max_active, 2)
         self.assertFalse(any(worker.is_alive() for worker in workers))
+
+    def test_suspend_releases_slots_and_start_reuses_the_same_attempt_and_partial(self):
+        first_transfer = threading.Event()
+        resumed_transfer = threading.Event()
+        release = threading.Event()
+        partials = []
+        resumed_bytes = []
+
+        def command(action, row):
+            return self.client.post(f"/api/{action}/{row['id']}", json={
+                'client_mutation_id': f'{int(time.time() * 1000)}-{uuid.uuid4().hex}',
+                'expected_revision': row['command_revision'],
+                'expected_attempt_id': row['current_attempt_id'],
+            })
+
+        class PartialYoutubeDL(ControlledYoutubeDL):
+            def download(self, urls):
+                output = Path(self.options['outtmpl'].replace('%(title)s', 'fixture').replace('%(ext)s', 'mp4'))
+                partial = output.with_suffix('.mp4.part')
+                if partial.exists() and self.options['continuedl']:
+                    resumed_bytes.append(partial.read_bytes())
+                    resumed_transfer.set()
+                else:
+                    partial.write_bytes(b'partial')
+                    partials.append(partial)
+                    for hook in self.options['progress_hooks']:
+                        hook({'status': 'downloading', 'downloaded_bytes': 7, 'total_bytes': 14})
+                    first_transfer.set()
+                release.wait(5)
+                for hook in self.options['progress_hooks']:
+                    hook({'status': 'downloading', 'downloaded_bytes': 7, 'total_bytes': 14})
+
+        with mock.patch.object(vdl.yt_dlp, 'YoutubeDL', PartialYoutubeDL):
+            response = self.client.post('/api/download', json={'url': 'https://a.example/partial'})
+            self.assertEqual(response.status_code, 200)
+            target = response.json['id']
+            try:
+                self.assertTrue(first_transfer.wait(2))
+                before = vdl.db_get_download(target)
+                suspend = command('suspend', before)
+                self.assertEqual(suspend.status_code, 202)
+                self.assertEqual(suspend.json['command']['action'], 'download.suspend')
+                self.assertIn(target, vdl._worker_hosts)
+                release.set()
+                self.wait_worker_stopped(target)
+                paused = vdl.db_get_download(target)
+                self.assertEqual(paused['status'], 'paused')
+                self.assertEqual(paused['downloaded_bytes'], 7)
+                self.assertEqual(paused['current_attempt_id'], before['current_attempt_id'])
+                self.assertEqual(partials[0].read_bytes(), b'partial')
+                self.assertEqual(vdl._active_worker_count, 0)
+                self.assertEqual(vdl._worker_hosts, {})
+                self.assertFalse(resumed_transfer.is_set())
+                vdl.init_db()
+                self.assertEqual(vdl.db_get_download(target)['status'], 'paused')
+                self.assertEqual(self.client.get('/api/history').json['items'][0]['status'], 'paused')
+                release.clear()
+                start = command('start', paused)
+                self.assertEqual(start.status_code, 202)
+                self.assertEqual(start.json['command']['action'], 'download.start')
+                self.assertTrue(resumed_transfer.wait(2))
+                self.assertEqual(resumed_bytes, [b'partial'])
+                self.assertEqual(vdl.db_get_download(target)['current_attempt_id'], before['current_attempt_id'])
+            finally:
+                vdl.request_cancel(target)
+                release.set()
+                self.wait_worker_stopped(target)
 
 
 class QueueAdmissionTest(AppCase):
@@ -362,6 +432,122 @@ class QueueAdmissionTest(AppCase):
             self.assertEqual(worker.call_count, 2)
             self.assertEqual(vdl._active_worker_count, 2)
             self.assertEqual(len(vdl._worker_queue), 10)
+
+    def owned_queue(self, download_id, host='a.example', owner=None, browser_authenticated=False):
+        url = f'https://{host}/{download_id}'
+        if owner is None:
+            with vdl.db() as conn:
+                owner = conn.execute("SELECT id FROM users WHERE username = 'admin'").fetchone()[0]
+        vdl.db_insert_download(download_id, url, owner_user_id=owner)
+        with vdl.db() as conn:
+            conn.execute('UPDATE downloads SET browser_authenticated = ? WHERE id = ?',
+                         (browser_authenticated, download_id))
+        vdl.enqueue_download(url, download_id)
+
+    def current(self, download_id):
+        return next(row for row in self.client.get('/api/current-downloads').json if row['id'] == download_id)
+
+    def test_latest_feasible_start_takes_the_slot_before_the_oldest_queued_job(self):
+        vdl.db_set_preferences({'max_concurrent': 1})
+        for name in ('running', 'ordinary', 'first', 'latest'):
+            self.owned_queue(name)
+        self.assertEqual(self.client.post('/api/start/first').status_code, 202)
+        self.assertTrue(self.current('first')['start_pending'])
+        self.assertTrue(self.current('running')['pause_pending'])
+        self.assertEqual(self.client.post('/api/start/latest').status_code, 202)
+        self.assertFalse(self.current('first')['start_pending'])
+        self.assertTrue(self.current('latest')['start_pending'])
+        self.assertEqual(self.started, ['running'])
+        self.finish('running')
+        self.assertEqual(self.started, ['running', 'latest'])
+        self.assertEqual(self.client.post('/api/start/first').status_code, 202)
+        self.assertTrue(self.current('latest')['pause_pending'])
+        self.finish('latest')
+        self.assertEqual(self.started[-1], 'first')
+        self.finish('first')
+        self.assertEqual(self.started[-1], 'ordinary')
+
+    def test_infeasible_latest_start_keeps_the_earlier_request(self):
+        vdl.db_set_preferences({'max_concurrent': 2, 'max_concurrent_per_host': 1})
+        other = vdl.db_create_user('other', 'other-password', 'normal')['id']
+        self.owned_queue('running')
+        self.owned_queue('other-running', 'b.example', owner=other)
+        self.owned_queue('first')
+        self.owned_queue('latest', 'b.example')
+        self.assertEqual(self.client.post('/api/start/first').status_code, 202)
+        rejected = self.client.post('/api/start/latest')
+        self.assertEqual(rejected.status_code, 409)
+        self.assertIn('account', rejected.json['error'])
+        self.assertFalse(self.current('latest')['start_pending'])
+        self.assertFalse(self.current('other-running')['pause_pending'])
+        self.assertTrue(self.current('first')['start_pending'])
+        self.finish('running')
+        self.assertEqual(self.started[-1], 'first')
+
+    def test_start_selects_most_recent_resumable_worker_that_frees_both_slots(self):
+        vdl.db_set_preferences({'max_concurrent': 4, 'max_concurrent_per_host': 3})
+        self.owned_queue('older')
+        self.owned_queue('same-host')
+        self.owned_queue('same-host-firefox', browser_authenticated=True)
+        self.owned_queue('other-host', 'b.example')
+        self.owned_queue('target')
+        self.assertEqual(self.client.post('/api/start/target').status_code, 202)
+        self.assertTrue(self.current('same-host')['pause_pending'])
+        for unaffected in ('older', 'same-host-firefox', 'other-host'):
+            self.assertFalse(self.current(unaffected)['pause_pending'])
+        self.finish('same-host')
+        self.assertEqual(self.started[-1], 'target')
+
+    def test_start_rejects_workers_that_cannot_resume_or_cannot_free_enough_capacity(self):
+        vdl.db_set_preferences({'max_concurrent': 2, 'max_concurrent_per_host': 1})
+        self.owned_queue('firefox', browser_authenticated=True)
+        self.owned_queue('unrelated', 'b.example')
+        self.owned_queue('target')
+        self.assertEqual(self.client.post('/api/start/target').status_code, 409)
+        self.assertFalse(self.current('firefox')['can_pause'])
+        self.assertFalse(self.current('unrelated')['pause_pending'])
+        vdl.db_set_preferences({'max_concurrent': 1})
+        self.owned_queue('different-host', 'c.example')
+        self.assertEqual(self.client.post('/api/start/different-host').status_code, 409)
+        self.assertFalse(self.current('unrelated')['pause_pending'])
+
+    def test_distinct_source_capacity_satisfies_both_start_requests(self):
+        vdl.db_set_preferences({'max_concurrent': 2, 'max_concurrent_per_host': 1})
+        self.owned_queue('a-running')
+        self.owned_queue('b-running', 'b.example')
+        self.owned_queue('a-next')
+        self.owned_queue('b-next', 'b.example')
+        self.assertEqual(self.client.post('/api/start/a-next').status_code, 202)
+        self.assertEqual(self.client.post('/api/start/b-next').status_code, 202)
+        self.assertTrue(self.current('a-next')['start_pending'])
+        self.assertTrue(self.current('b-next')['start_pending'])
+        self.finish('b-running')
+        self.finish('a-running')
+        self.assertEqual(list(vdl._worker_hosts), ['b-next', 'a-next'])
+
+    def test_start_uses_spare_capacity_without_pausing_another_worker(self):
+        vdl.db_set_preferences({'max_concurrent': 1})
+        self.owned_queue('running')
+        self.owned_queue('older')
+        self.owned_queue('target')
+        # Move the preference directly to exercise a Start arriving before
+        # preference runtime reconciliation can admit the ordinary queue.
+        with vdl.db() as conn:
+            conn.execute("UPDATE preferences SET value = '2' WHERE key = 'max_concurrent'")
+        self.assertEqual(self.client.post('/api/start/target').status_code, 202)
+        self.assertEqual(self.started, ['running', 'target'])
+        self.assertFalse(self.current('running')['pause_pending'])
+
+    def test_global_limit_can_select_a_most_recent_worker_on_another_host(self):
+        vdl.db_set_preferences({'max_concurrent': 2, 'max_concurrent_per_host': 2})
+        self.owned_queue('running')
+        self.owned_queue('newer', 'b.example')
+        self.owned_queue('target')
+        self.assertEqual(self.client.post('/api/start/target').status_code, 202)
+        self.assertFalse(self.current('running')['pause_pending'])
+        self.assertTrue(self.current('newer')['pause_pending'])
+        self.finish('newer')
+        self.assertEqual(self.started[-1], 'target')
 
 
 if __name__ == "__main__":

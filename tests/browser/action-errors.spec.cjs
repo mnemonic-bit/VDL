@@ -12,25 +12,31 @@ async function reject(page, path, message) {
 }
 
 test('unconfirmed Pause request reports uncertainty and preserves the row', async ({ page }) => {
-    await seed(page, { id: 'failpause', status: 'downloading', progress: '25%' });
-    await refresh(page);
-    await openCurrent(page);
-    await reject(page, '/api/pause/failpause', 'pause was rejected');
-    const row = page.locator('[data-row-id="failpause"]');
-    await row.locator('.kebab-btn').click();
-    await row.getByRole('button', { name: 'Pause', exact: true }).click();
-    await expect(row.locator('[data-download-command-status]')).toContainText('Request not confirmed');
-    await expect(row).toBeVisible();
+    await page.request.post('/__test__/hold-downloads');
+    try {
+        const download = await page.request.post('/api/download', { data: { url: 'https://fixture.invalid/failpause' } });
+        const { id } = await download.json();
+        await openCurrent(page);
+        await reject(page, `/api/suspend/${id}`, 'pause was rejected');
+        const row = page.locator(`[data-row-id="${id}"]`);
+        await row.getByRole('button', { name: 'Pause download', exact: true }).click();
+        await expect(row.locator('[data-download-command-status]')).toContainText('Request not confirmed');
+        await expect(row).toBeVisible();
+    } finally {
+        await page.request.post('/__test__/release-downloads');
+    }
 });
 
-test('unconfirmed Stop request reports uncertainty and preserves the row', async ({ page }) => {
-    await seed(page, { id: 'failstop', status: 'downloading', progress: '25%' });
+test('unconfirmed Remove request reports uncertainty and preserves the row', async ({ page }) => {
+    await seed(page, { id: 'failremove', status: 'downloading', progress: '25%' });
     await refresh(page);
     await openCurrent(page);
-    await reject(page, '/api/stop/failstop', 'stop was rejected');
-    const row = page.locator('[data-row-id="failstop"]');
-    await row.getByRole('button', { name: 'Stop', exact: true }).click();
-    await expect(row.locator('[data-download-command-status]')).toContainText('Request not confirmed');
+    await reject(page, '/api/remove/failremove', 'remove was rejected');
+    const row = page.locator('[data-row-id="failremove"]');
+    await row.getByRole('button', { name: 'More actions' }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await row.getByRole('button', { name: 'Remove', exact: true }).click();
+    await expect(row.locator('[data-removal-status]')).toContainText('Removal not confirmed');
     await expect(row).toBeVisible();
 });
 

@@ -534,6 +534,17 @@ Issue 101 was fixed locally in version `1.0.7`. The Playwright tag-feedback
 tests check spinners and status slots inside tag chips. Hosted verification
 is pending.
 
+Issue 102 was fixed locally in version `1.0.8`. Current Downloads removes
+routine status labels from queued, running, and paused URL rows. Start honors
+both concurrency limits and can pause an eligible same-account worker. Pause
+releases both slots and preserves partial files. Confirmed Remove waits for
+the worker to close its files and retains the latest History attempt as Removed.
+
+Issue 103 tracks an HTTP 409 during upload removal in the arm64 image
+validation under QEMU. A controlled amd64 reproduction returned 409 when
+thumbnail publication changed the artifact inventory during removal.
+The hosted response body is unavailable.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -637,6 +648,8 @@ is pending.
 - [Bug 0099 — History video rows hide the full source URL](bug-0099-history-video-rows-hide-full-source-url.md)
 - [Bug 0100 — New download thumbnails and hover preview replay can stall](bug-0100-new-download-thumbnails-and-hover-replay-stall.md)
 - [Bug 0101 — Playwright tag-feedback tests match the History preview spinner](bug-0101-playwright-tag-feedback-matches-history-preview-spinner.md)
+- [Bug 0102 — Current Downloads shows routine status text and queued downloads lack Start](bug-0102-current-downloads-status-and-queued-start.md)
+- [Bug 0103 — Container smoke upload removal can conflict with thumbnail publication](bug-0103-container-smoke-upload-removal-conflicts-with-thumbnail.md)
 
 ## Accepted UI decisions
 

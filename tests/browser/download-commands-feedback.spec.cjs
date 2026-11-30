@@ -5,7 +5,7 @@ const card = (page, id) => page.locator(`[data-row-id="${id}"]`);
 const feedback = (surface, id) => surface.locator(`[data-download-command-status="${id}"]`).first();
 const summary = page => page.locator('#downloadCommandSummary');
 const calls = { pause: 'pauseDownload', unpause: 'unpauseDownload', stop: 'stopDownload', resume: 'continueDownload', retry: 'reloadDownload' };
-const sending = { pause: 'Pausing', unpause: 'Resuming', stop: 'Stopping', resume: 'Starting', retry: 'Starting' };
+const sending = { pause: 'Pausing', suspend: 'Pausing', unpause: 'Resuming', stop: 'Stopping', resume: 'Starting', retry: 'Starting' };
 
 async function ready(page, row) {
     await page.route('**/api/events', route => route.abort());
@@ -89,11 +89,11 @@ test.afterEach(async ({ page }) => {
     await page.request.post('/__test__/release-downloads');
 });
 
-for (const [action, status, confirmed] of [
-    ['pause', 'downloading', 'Downloading'],
-    ['unpause', 'paused', 'Paused'],
-    ['stop', 'downloading', 'Downloading'],
-    ['resume', 'cancelled', 'Cancelled'],
+for (const [action, status] of [
+    ['pause', 'downloading'],
+    ['unpause', 'paused'],
+    ['stop', 'downloading'],
+    ['resume', 'cancelled'],
 ]) {
     test(`${action} renders immediate request feedback and acceptance leaves confirmed worker state intact`, async ({ page }, testInfo) => {
         const id = `command-${action}`;
@@ -101,7 +101,6 @@ for (const [action, status, confirmed] of [
         await openCurrent(page);
         const row = card(page, id);
         const before = await row.locator('.download-summary-row').textContent();
-        await expect(row.locator('.download-worker-status')).toContainText(confirmed);
         const gate = gateCommand(page, id, action, { attemptId: action === 'resume' ? 'replacement-attempt' : undefined });
         await gate.installed;
         const reads = countCollections(page);
@@ -110,7 +109,6 @@ for (const [action, status, confirmed] of [
         expect(local.elapsed).toBeLessThan(50);
         await testInfo.attach('local-feedback', { body: JSON.stringify({ action, local_feedback_ms: local.elapsed }), contentType: 'application/json' });
         await expect(feedback(row, id)).toContainText(sending[action]);
-        await expect(row.locator('.download-worker-status')).toContainText(confirmed);
         await expect(row.locator('.download-summary-row')).toHaveText(before);
         await invoke(page, id, action);
         await expect.poll(() => gate.requests.length).toBe(1);
@@ -119,7 +117,6 @@ for (const [action, status, confirmed] of [
         await releaseNext(gate);
         await expect(feedback(row, id)).not.toContainText(sending[action]);
         await expect(feedback(row, id)).not.toContainText('Request not confirmed');
-        await expect(row.locator('.download-worker-status')).toContainText(confirmed);
         await expect(row.locator('.download-summary-row')).toHaveText(before);
         expect(reads).toHaveLength(0);
         // The request acknowledgement never promotes a row to a new worker
@@ -265,24 +262,23 @@ test('definite refusal explains eligibility without changing confirmed status or
 });
 
 for (const theme of ['light', 'dark']) {
-    test(`${theme} keyboard Stop has readable status and stable narrow layout with reduced motion`, async ({ page }) => {
-        const id = `command-theme-${theme}`;
-        await ready(page, { id, status: 'downloading', progress: '30%' });
+    test(`${theme} keyboard Pause has readable status and stable narrow layout with reduced motion`, async ({ page }) => {
+        await ready(page);
+        const id = await liveWork(page, `theme-${theme}`);
         await page.emulateMedia({ reducedMotion: 'reduce' });
         await page.setViewportSize({ width: 390, height: 850 });
         await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
-        await openCurrent(page);
-        const gate = gateCommand(page, id, 'stop');
+        const gate = gateCommand(page, id, 'suspend');
         await gate.installed;
         const row = card(page, id);
-        const button = row.getByRole('button', { name: 'Stop', exact: true }).first();
+        const button = row.getByRole('button', { name: 'Pause download', exact: true }).first();
         await button.focus();
         await button.press('Enter');
-        await expect(feedback(row, id)).toContainText('Stopping');
+        await expect(feedback(row, id)).toContainText('Pausing');
         await expect(feedback(row, id)).toHaveAttribute('role', 'status');
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await releaseNext(gate);
-        await expect(feedback(row, id)).not.toContainText('Stopping');
+        await expect(feedback(row, id)).not.toContainText('Pausing');
     });
 }
 
@@ -629,16 +625,15 @@ for (const surface of ['Current', 'History']) {
     });
 }
 
-test('an actual stale Current Stop control cannot retarget a newer known worker attempt', async ({ page }) => {
-    const id = 'command-stale-current-control';
-    await ready(page, { id, status: 'downloading', progress: '25%' });
-    await openCurrent(page);
-    const button = card(page, id).getByRole('button', { name: 'Stop', exact: true }).first();
+test('an actual stale Current Pause control cannot retarget a newer known worker attempt', async ({ page }) => {
+    await ready(page);
+    const id = await liveWork(page, 'stale-current-control');
+    const button = card(page, id).getByRole('button', { name: 'Pause download', exact: true }).first();
     const displayedAttempt = await button.getAttribute('data-command-attempt');
     expect(displayedAttempt).toBeTruthy();
     await button.evaluate(element => { window.originalCommandControl = element; });
     const writes = [];
-    await page.route(`**/api/stop/${id}`, route => {
+    await page.route(`**/api/suspend/${id}`, route => {
         writes.push(route.request().postDataJSON());
         return route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });
     });

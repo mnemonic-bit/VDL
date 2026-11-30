@@ -12,7 +12,7 @@ import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ACTIVE = ('starting', 'downloading', 'paused')
-TERMINAL = ('finished', 'error', 'cancelled', 'interrupted')
+TERMINAL = ('finished', 'error', 'cancelled', 'interrupted', 'removed')
 
 
 def safe_source(value, *, diagnostic=False):
@@ -80,7 +80,9 @@ def initialize(conn):
     conn.execute(
         "UPDATE download_attempts SET status = 'interrupted', "
         "progress = 'Interrupted', ended_at = ? "
-        "WHERE status IN ('starting', 'downloading', 'paused')", (now,),
+        "WHERE status IN ('starting', 'downloading', 'paused') AND NOT EXISTS ("
+        "SELECT 1 FROM downloads WHERE downloads.id = download_attempts.download_id "
+        "AND downloads.manual_pause = 1)", (now,),
     )
 
 
@@ -130,6 +132,15 @@ def record(conn, download_id, *, new=False, legacy=False, create=False):
                         legacy=int(legacy))
         conn.execute('INSERT INTO download_attempts (' + ', '.join(snapshot) + ') VALUES ('
                      + ', '.join('?' for _ in snapshot) + ')', tuple(snapshot.values()))
+
+
+def mark_removed(conn, work_id):
+    conn.execute(
+        "UPDATE download_attempts SET status = 'removed', progress = 'Removed', "
+        "ended_at = ?, speed = NULL, eta = NULL WHERE id = (SELECT id FROM download_attempts "
+        "WHERE work_id = ? ORDER BY started_at DESC, id DESC LIMIT 1)",
+        (time.time(), work_id),
+    )
 
 
 def start_mounted(conn, work_id, filename):

@@ -655,7 +655,7 @@
             "expands_to": []
         },
         "download-commands": {
-            "summary": "Pause, stop, resume, and retry acceptance, worker generations, receipts, and feedback.",
+            "summary": "Download command acceptance, worker generations, receipts, and feedback for Start, Pause, Stop, Resume, and Retry.",
             "source_hints": [
                 {
                     "path": "vdl.py",
@@ -664,6 +664,10 @@
                 {
                     "path": "static/app.js",
                     "scope": "Download command intent queues and Current/History controls"
+                },
+                {
+                    "path": "static/mutations.js",
+                    "scope": "Download command route descriptors and receipt validation"
                 }
             ],
             "tests": {
@@ -689,7 +693,7 @@
             "expands_to": []
         },
         "download-concurrency": {
-            "summary": "Global and per-server worker admission, queued cancellation, and slot release.",
+            "summary": "Global and per-server worker admission, explicit Start priority, slot-releasing Pause, and queued cancellation.",
             "source_hints": [
                 {
                     "path": "vdl.py",
@@ -873,7 +877,7 @@
             "expands_to": []
         },
         "entry-removal": {
-            "summary": "Entry/file retirement, ownership journals, authorization, canonical receipts, and recovery.",
+            "summary": "Entry/file retirement, active URL download shutdown, ownership journals, authorization, canonical receipts, and recovery.",
             "source_hints": [
                 {
                     "path": "vdl.py",
@@ -882,6 +886,10 @@
                 {
                     "path": "static/app.js",
                     "scope": "Pending removal summaries and canonical deletion fences"
+                },
+                {
+                    "path": "static/mutations.js",
+                    "scope": "Removal scope and receipt validation"
                 }
             ],
             "tests": {

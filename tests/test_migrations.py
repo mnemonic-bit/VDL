@@ -89,6 +89,7 @@ class SchemaMigrationTest(unittest.TestCase):
                     "duration_seconds", "media_metadata_probed",
                     "display_filename", "ingest_source_path", "tags_revision", "rename_revision",
                     "command_revision", "removal_revision", "preview_state", "preview_version",
+                    "manual_pause",
                 })
                 self.assertTrue({
                     "tags", "download_tags", "app_config", "roles", "users",
@@ -111,6 +112,7 @@ class SchemaMigrationTest(unittest.TestCase):
                     vdl.db_get_download("legacy1")["status"],
                     "interrupted",
                 )
+                self.assertEqual(vdl.db_get_download("legacy1")["manual_pause"], 0)
                 preview = vdl.db_get_download("legacy1")
                 self.assertEqual((preview["preview_state"], preview["preview_version"]),
                                  ("pending", None))

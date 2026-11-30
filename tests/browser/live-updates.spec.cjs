@@ -3,12 +3,26 @@ const { reset, seed, refresh, openCurrent, closeCurrent } = require('./support.c
 
 test.beforeEach(async ({ page }) => reset(page));
 
+async function submitHeldDownload(page, url, fields = {}) {
+    await page.request.post('/__test__/hold-downloads');
+    const response = await page.request.post('/api/download', { data: { url } });
+    expect(response.ok()).toBe(true);
+    const { id } = await response.json();
+    await expect.poll(async () => {
+        const rows = await (await page.request.get('/api/current-downloads')).json();
+        return rows.find(row => row.id === id)?.progress;
+    }).toBe('Waiting for media');
+    if (Object.keys(fields).length) await seed(page, { id, ...fields });
+    return id;
+}
+
 test('Current Downloads keeps submission order through live updates and reload', async ({ page }) => {
     const first = 'fifo-z';
     const second = 'fifo-y';
     const third = 'fifo-x';
     const rows = page.locator('#activeList [data-row-id]');
-    const secondStatus = page.locator(`#activeList [data-row-id="${second}"] .download-worker-status`);
+    const secondRow = page.locator(`#activeList [data-row-id="${second}"]`);
+    const secondStatus = secondRow.locator('.download-worker-status');
     const expectOrder = (...ids) => expect.poll(
         () => rows.evaluateAll(elements => elements.map(element => element.dataset.rowId)),
     ).toEqual(ids);
@@ -22,7 +36,7 @@ test('Current Downloads keeps submission order through live updates and reload',
     await expectOrder(first, second, third);
 
     await seed(page, { id: second, status: 'paused' });
-    await expect(secondStatus).toHaveText('Paused');
+    await expect(secondRow.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
     await expectOrder(first, second, third);
 
     await seed(page, { id: second, status: 'cancelled' });
@@ -34,7 +48,8 @@ test('Current Downloads keeps submission order through live updates and reload',
     await expectOrder(first, second, third);
 
     await seed(page, { id: second, status: 'downloading' });
-    await expect(secondStatus).toHaveText('Downloading');
+    await expect(secondRow.getByRole('button', { name: 'Continue', exact: true })).toHaveCount(0);
+    await expect(secondStatus).toHaveCount(0);
     await expectOrder(first, second, third);
 
     await seed(page, { id: first, status: 'finished', progress: '100%' });
@@ -52,7 +67,7 @@ test('SSE reconciliation renders Current metadata and moves finished rows to His
     const current = page.locator('#activeList [data-row-id="live0001"]');
     await expect(current).toBeVisible();
     await expect(current.locator('.status-row')).toHaveCount(0);
-    await expect(current.locator('.download-worker-status')).toHaveText('Downloading');
+    await expect(current.locator('.download-worker-status')).toHaveCount(0);
     await expect(current).not.toContainText('URL:');
     await expect(current).not.toContainText('https://fixture.invalid/video');
     await current.locator('.kebab-btn').click();
@@ -72,7 +87,6 @@ test('SSE reconciliation renders Current metadata and moves finished rows to His
     });
     expect(etaRightDelta).toBeLessThanOrEqual(1);
     await expect(current.locator('.progress-bar-bg')).toHaveCount(0);
-    await expect(current.locator('.action-progress-track')).toBeVisible();
 
     await seed(page, { id: 'live0001', status: 'finished', progress: '100%', file: true, resolution: '720p' });
     await closeCurrent(page);
@@ -81,23 +95,23 @@ test('SSE reconciliation renders Current metadata and moves finished rows to His
     await expect(page.locator('#currentBadge')).toBeHidden();
 });
 
-test('active download shows progress around the Stop action', async ({ page }) => {
-    await seed(page, {
-        id: 'itemring1', status: 'downloading', progress: '25%',
+test('active download shows progress around the Pause action', async ({ page }) => {
+    const id = await submitHeldDownload(page, 'https://fixture.invalid/itemring1', {
+        status: 'downloading', progress: '25%',
         downloaded_bytes: 25, total_bytes: 100,
     });
     await refresh(page);
     await openCurrent(page);
 
-    const row = page.locator('[data-row-id="itemring1"]');
-    const stop = row.getByRole('button', { name: 'Stop', exact: true });
-    const icon = stop.locator('.action-progress-icon');
-    const ring = stop.locator('.action-progress-ring');
+    const row = page.locator(`[data-row-id="${id}"]`);
+    const pause = row.getByRole('button', { name: 'Pause download', exact: true });
+    const icon = pause.locator('.action-progress-icon');
+    const ring = pause.locator('.action-progress-ring');
     await expect(row.locator('.progress-bar-bg')).toHaveCount(0);
-    await expect(stop).toHaveAttribute('aria-label', 'Stop');
-    await expect(stop).toHaveAttribute('title', 'Stop');
-    expect(await stop.evaluate(element => element.textContent.trim())).toBe('');
-    await expect(stop.locator('use')).toHaveAttribute('href', '#i-pause');
+    await expect(pause).toHaveAttribute('aria-label', 'Pause download');
+    await expect(pause).toHaveAttribute('title', 'Pause download');
+    expect(await pause.evaluate(element => element.textContent.trim())).toBe('');
+    await expect(pause.locator('use')).toHaveAttribute('href', '#i-pause');
     await expect(icon).toHaveAttribute('aria-hidden', 'true');
     await expect(icon).toHaveAttribute('data-progress', '25');
     await expect(row.locator('.action-progress-track')).toBeVisible();
@@ -105,8 +119,8 @@ test('active download shows progress around the Stop action', async ({ page }) =
     await expect(ring).toHaveAttribute('pathLength', '100');
     await expect(ring).toHaveAttribute('transform', 'rotate(-90 8 8)');
     await expect(ring).toHaveCSS('stroke-dashoffset', '75px');
-    await expect(stop).toHaveCSS('height', '32px');
-    await expect(stop).toHaveCSS('width', '32px');
+    await expect(pause).toHaveCSS('height', '32px');
+    await expect(pause).toHaveCSS('width', '32px');
     const appearance = await icon.evaluate(element => {
         const ringElement = element.querySelector('.action-progress-ring');
         const useBox = element.querySelector('use').getBBox();
@@ -134,13 +148,14 @@ test('active download shows progress around the Stop action', async ({ page }) =
     expect(appearance.fits).toBeTruthy();
 
     await seed(page, {
-        id: 'itemring1', status: 'downloading', progress: '150%',
+        id, status: 'downloading', progress: '150%',
         downloaded_bytes: 150, total_bytes: 100,
     });
     await refresh(page);
     await openCurrent(page);
     await expect(row.locator('.action-progress-icon')).toHaveAttribute('data-progress', '100');
     await expect(row.locator('.action-progress-ring')).toHaveCSS('stroke-dashoffset', '0px');
+    await page.request.post('/__test__/release-downloads');
 });
 
 test('paused download keeps progress around the Resume action', async ({ page }) => {
@@ -165,30 +180,28 @@ test('paused download keeps progress around the Resume action', async ({ page })
     await expect(summaryRow).toContainText('Quality: 720p');
     await expect(summaryRow).toContainText('Downloaded: 40%');
     await expect(summaryRow.locator('.warn-icon')).toHaveCount(0);
-    await expect(row.locator('.download-worker-status')).toHaveText('Paused');
+    await expect(row.locator('.download-worker-status')).toHaveCount(0);
 
     await row.locator('.kebab-btn').click();
-    await expect(row.getByRole('button', { name: 'Stop', exact: true }).locator('.action-progress-ring')).toHaveCount(0);
+    await expect(row.getByRole('button', { name: 'Remove', exact: true }).locator('.action-progress-ring')).toHaveCount(0);
     await row.locator('.kebab-btn').click();
 
     await seed(page, { id: 'itemring2', status: 'downloading' });
     await refresh(page);
     row = page.locator('[data-row-id="itemring2"]');
-    const stop = row.getByRole('button', { name: 'Stop', exact: true });
-    await expect(stop.locator('use')).toHaveAttribute('href', '#i-pause');
-    await expect(stop.locator('.action-progress-ring')).toHaveCSS('stroke-dashoffset', '60px');
+    await expect(row.getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0);
 });
 
 test('unknown-size download shows only the action progress track', async ({ page }) => {
-    await seed(page, {
-        id: 'unknown1', status: 'downloading', progress: 'Downloading',
+    const id = await submitHeldDownload(page, 'https://fixture.invalid/unknown1', {
+        status: 'downloading', progress: 'Downloading',
         speed: 1024, resolution: '720p', title: 'Unknown length fixture',
     });
     await refresh(page);
     await openCurrent(page);
-    const row = page.locator('[data-row-id="unknown1"]');
+    const row = page.locator(`[data-row-id="${id}"]`);
     await expect(row.locator('.status-row')).toHaveCount(0);
-    await expect(row.locator('.download-worker-status')).toHaveText('Downloading');
+    await expect(row.locator('.download-worker-status')).toHaveCount(0);
     await expect(row.locator('.download-summary-row')).toContainText('Quality: 720p · Downloaded: —');
     await expect(row).toContainText('Unknown length fixture');
     const icon = row.locator('.action-progress-icon');
@@ -201,6 +214,7 @@ test('unknown-size download shows only the action progress track', async ({ page
         element => getComputedStyle(element).animationName,
     );
     expect(animationName).toBe('none');
+    await page.request.post('/__test__/release-downloads');
 });
 
 test('favicon shows aggregate progress across active downloads', async ({ page }) => {
@@ -361,7 +375,7 @@ test('header ring shows byte-weighted progress clockwise from twelve o’clock',
     await expect(icon).not.toHaveAttribute('data-running-count');
 });
 
-test('pause, unpause, stop, and continue buttons call their dedicated endpoints', async ({ page }) => {
+test('legacy pause, unpause, stop, and Continue call their dedicated endpoints', async ({ page }) => {
     await seed(page, {
         id: 'actions1', status: 'downloading', progress: '10%',
         downloaded_bytes: 10, total_bytes: 100,
@@ -375,23 +389,21 @@ test('pause, unpause, stop, and continue buttons call their dedicated endpoints'
             await route.continue();
         });
     }
-    async function acceptedClick(button, action) {
+    async function acceptedCommand(trigger, action) {
         const response = page.waitForResponse(reply =>
             new URL(reply.url()).pathname === `/api/${action}/actions1`
             && reply.request().method() === 'POST');
-        await button.click();
+        await trigger();
         expect((await response).status()).toBe(202);
         await expect.poll(() => page.evaluate(() => downloadCommandIntents('actions1').length)).toBe(0);
     }
     let row = page.locator('[data-row-id="actions1"]');
-    await row.locator('.kebab-btn').click();
-    await acceptedClick(row.getByRole('button', { name: 'Pause', exact: true }), 'pause');
+    await acceptedCommand(() => page.evaluate(() => pauseDownload('actions1')), 'pause');
     await seed(page, { id: 'actions1', status: 'paused' });
     await refresh(page);
     row = page.locator('[data-row-id="actions1"]');
-    await acceptedClick(row.getByRole('button', { name: 'Resume', exact: true }), 'unpause');
-    await row.locator('.kebab-btn').click();
-    await acceptedClick(row.getByRole('button', { name: 'Stop', exact: true }), 'stop');
+    await acceptedCommand(() => row.getByRole('button', { name: 'Resume', exact: true }).click(), 'unpause');
+    await acceptedCommand(() => page.evaluate(() => stopDownload('actions1')), 'stop');
     await seed(page, { id: 'actions1', status: 'cancelled' });
     await refresh(page);
     row = page.locator('[data-row-id="actions1"]');
@@ -408,29 +420,32 @@ test('pause, unpause, stop, and continue buttons call their dedicated endpoints'
     await expect(row.locator('.download-summary-row .warn-icon')).toHaveCount(0);
     await expect(row).not.toContainText('URL:');
     await expect(row.locator('.download-worker-status')).toHaveText('Cancelled');
-    await acceptedClick(continueButton, 'resume');
+    await acceptedCommand(() => continueButton.click(), 'resume');
     await expect.poll(() => calls).toEqual(['pause', 'unpause', 'stop', 'resume']);
 });
 
-test('Stop pressed during live reconciliation still requests cancellation', async ({ page }) => {
-    await seed(page, { id: 'stop0001', status: 'downloading', progress: '10%' });
+test('Pause pressed during live reconciliation still requests slot release', async ({ page }) => {
+    const id = await submitHeldDownload(page, 'https://fixture.invalid/reconcile-pause', {
+        status: 'downloading', progress: '10%',
+    });
     await refresh(page);
     await openCurrent(page);
-    let stopRequests = 0;
-    await page.route('**/api/stop/stop0001', async route => {
-        stopRequests += 1;
+    let pauseRequests = 0;
+    await page.route(`**/api/suspend/${id}`, async route => {
+        pauseRequests += 1;
         await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
     });
 
-    const stop = page.locator('[data-row-id="stop0001"] .stop-btn');
+    const pause = page.locator(`[data-row-id="${id}"]`).getByRole('button', { name: 'Pause download', exact: true });
     // Hover waits for the animated drawer and the button to become stable
     // before the raw pointer sequence exercises reconciliation mid-press.
-    await stop.hover();
+    await pause.hover();
     await page.mouse.down();
     await refresh(page);
     await page.mouse.up();
 
-    await expect.poll(() => stopRequests).toBe(1);
+    await expect.poll(() => pauseRequests).toBe(1);
+    await page.request.post('/__test__/release-downloads');
 });
 
 test('closing a row menu reconciles a deferred live update', async ({ page }) => {

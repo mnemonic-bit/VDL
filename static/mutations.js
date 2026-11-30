@@ -33,7 +33,7 @@
         'upload.register': Object.freeze({ domain: 'upload', revision: 'upload_revision', noun: 'upload registration', method: 'POST' }),
         'upload.cancel': Object.freeze({ domain: 'upload', revision: 'upload_revision', noun: 'upload cancellation', method: 'POST' }),
         'download.submit': Object.freeze({ domain: 'download-submission', revision: 'submission_revision', noun: 'download request', method: 'POST', route: 'download' }),
-        ...Object.fromEntries(['pause', 'unpause', 'stop', 'retry', 'resume'].map(action => [`download.${action}`, Object.freeze({ domain: 'download-command', revision: 'command_revision', noun: 'download request', method: 'POST', route: action })])),
+        ...Object.fromEntries(['pause', 'unpause', 'stop', 'retry', 'resume', 'start', 'suspend'].map(action => [`download.${action}`, Object.freeze({ domain: 'download-command', revision: 'command_revision', noun: 'download request', method: 'POST', route: action })])),
         'playlist.create': Object.freeze({ domain: 'playlist', revision: 'playlist_revision', noun: 'playlist', method: 'POST' }),
         'playlist.add': Object.freeze({ domain: 'playlist', revision: 'playlist_revision', noun: 'playlist add', method: 'POST' }),
         'playlist.delete': Object.freeze({ domain: 'playlist', revision: 'playlist_revision', noun: 'playlist deletion', method: 'DELETE' }),
@@ -212,13 +212,17 @@
                         : ['rejected', 'conflicted'].includes(mutation.outcome));
             }
             if (removalAction(intent.kind)) {
-                return !!mutation && mutation.id === intent.attempt.body.client_mutation_id
+                if (!(mutation && mutation.id === intent.attempt.body.client_mutation_id
                     && mutation.domain === 'entry-removal' && mutation.action === intent.kind
                     && body.id === intent.targetId && body.scope === intent.value.scope
-                    && validRevision(body.removal_revision) && mutation.revision === body.removal_revision
-                    && (committed ? mutation.outcome === 'committed' && body.removed === true
-                        && BigInt(body.removal_revision) === BigInt(intent.attempt.body.expected_revision) + 1n
-                        : ['rejected', 'conflicted'].includes(mutation.outcome) && body.removed === false);
+                    && validRevision(body.removal_revision) && mutation.revision === body.removal_revision)) return false;
+                if (!committed) return ['rejected', 'conflicted'].includes(mutation.outcome) && body.removed === false;
+                const nextRevision = BigInt(intent.attempt.body.expected_revision) + 1n;
+                const revision = BigInt(body.removal_revision);
+                // Worker shutdown may advance the live row before removal commits.
+                const validNextRevision = body.scope === 'current-download-and-files'
+                    ? revision >= nextRevision : revision === nextRevision;
+                return mutation.outcome === 'committed' && body.removed === true && validNextRevision;
             }
             if (uploadAction(intent.kind)) {
                 return !!mutation && mutation.id === intent.attempt.body.client_mutation_id
@@ -609,7 +613,7 @@
                     if (!input.value || typeof input.value.scope_id !== 'string' || !input.value.scope_id || !validRevision(input.value.revision) || !Number.isSafeInteger(input.value.entries) || input.value.entries < 1 || Object.keys(input.value).some(key => !['scope_id', 'revision', 'entries'].includes(key))) throw new Error('Capture the confirmed preview before clearing.');
                     tag = { key: 'bulk-clear', name: immutable(clone(input.value)) };
                 } else if (removalAction(input.kind)) {
-                    if (!input.value || !['entry', 'entry-and-files'].includes(input.value.scope) || Object.keys(input.value).length !== 1) throw new Error('Capture the exact removal scope before submitting.');
+                    if (!input.value || !['entry', 'entry-and-files', 'current-download-and-files'].includes(input.value.scope) || Object.keys(input.value).length !== 1) throw new Error('Capture the exact removal scope before submitting.');
                     tag = { key: 'entry-removal', name: immutable(clone(input.value)) };
                 } else if (uploadAction(input.kind)) {
                     if (input.kind === 'upload.register') {

@@ -174,7 +174,8 @@
                     // Worker fields from an earlier execution cannot re-enable
                     // controls or replace the current generation's progress.
                     if (Object.hasOwn(snapshot, 'current_attempt_id') && snapshot.current_attempt_id !== old.current_attempt_id) {
-                        for (const field of ['status', 'progress', 'speed', 'eta', 'downloaded_bytes', 'total_bytes', 'filesize', 'resolution', 'finished_at', 'filename', 'display_filename', 'title']) {
+                        for (const field of ['status', 'progress', 'speed', 'eta', 'downloaded_bytes', 'total_bytes', 'filesize', 'resolution', 'finished_at', 'filename', 'display_filename', 'title',
+                            'can_start', 'can_pause', 'start_pending', 'pause_pending', 'pause_releases_slot']) {
                             if (Object.hasOwn(old, field)) next[field] = old[field];
                             else delete next[field];
                         }

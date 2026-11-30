@@ -40,6 +40,111 @@ class EntryRemovalTest(AppCase):
             with self.assertRaisesRegex(RuntimeError, 'injected restart'):
                 self.mutate(payload)
 
+    def test_current_removal_waits_for_worker_and_keeps_earlier_attempts(self):
+        target = self.insert('remove-active')
+        url = vdl.db_get_download(target)['url']
+        vdl.db_update_download(target, status='error', progress='First attempt failed')
+        vdl.db_update_download(target, status='starting', progress='0%')
+        partial = Path(self.download_dir, f'fixture_{target}.mp4.part')
+        worker_ready, cancelled, release = (threading.Event() for _ in range(3))
+
+        def held_worker(_url, _target, _cookies):
+            with partial.open('wb') as output:
+                output.write(b'partial')
+                output.flush()
+                vdl.db_update_download(target, status='downloading', output_dir=self.download_dir)
+                worker_ready.set()
+                self.assertTrue(cancelled.wait(5))
+                vdl.db_update_download(target, status='cancelled')
+                self.assertTrue(release.wait(5))
+
+        def signal_cancel(download_id):
+            request_cancel(download_id)
+            cancelled.set()
+
+        request_cancel = vdl.request_cancel
+        delete_client = self.authenticated_client()
+        with (
+            mock.patch.object(vdl, '_background_download', side_effect=held_worker),
+            mock.patch.object(vdl, 'request_cancel', side_effect=signal_cancel),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            worker = pool.submit(vdl.background_download, url, target)
+            try:
+                self.assertTrue(worker_ready.wait(2))
+                payload = self.attempt(target=target, scope='current-download-and-files')
+                removal = pool.submit(self.mutate, payload, delete_client, target)
+                self.assertTrue(cancelled.wait(2), 'Remove did not request worker cancellation')
+                self.assertFalse(removal.done())
+                self.assertEqual(partial.read_bytes(), b'partial')
+                self.assertEqual(self.receipt(payload).json['code'], 'removal_waiting_for_worker')
+                self.assertEqual(self.client.post(f'/api/resume/{target}').status_code, 409)
+            finally:
+                cancelled.set()
+                release.set()
+            worker.result(timeout=3)
+            result = removal.result(timeout=3)
+
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertGreater(int(result.json['removal_revision']), int(payload['expected_revision']))
+        self.assertFalse(partial.exists())
+        self.assertIsNone(vdl.db_get_download(target))
+        attempts = [item for item in self.client.get('/api/history').json['items']
+                    if item['source_reference'] == url and item['download_id'] is None]
+        self.assertEqual([item['status'] for item in attempts], ['removed', 'error'])
+        self.assertEqual(attempts[1]['error_summary'], 'First attempt failed')
+        self.assertFalse(attempts[0]['can_retry'])
+        self.assertFalse(attempts[0]['can_resume'])
+        self.assertEqual(self.receipt(payload).json, result.json)
+
+    def test_current_removal_takes_queued_work_out_of_admission(self):
+        target = self.insert('remove-queued', 'https://queue.invalid/video')
+        url = vdl.db_get_download(target)['url']
+        with vdl._worker_condition:
+            vdl._worker_queue.append({'id': target, 'url': url, 'host': 'queue.invalid',
+                                      'cookies': None})
+        payload = self.attempt(target=target, scope='current-download-and-files')
+        result = self.mutate(payload, target=target)
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertIsNone(vdl.db_get_download(target))
+        self.assertFalse(any(job['id'] == target for job in vdl._worker_queue))
+        attempts = self.client.get('/api/history', query_string={'filter': 'status:removed'}).json
+        self.assertEqual([item['source_reference'] for item in attempts['items']], [url])
+
+    def test_current_removal_recovers_after_restart_before_stopping(self):
+        target = self.insert('remove-paused', 'https://paused.invalid/video')
+        vdl.db_update_download(target, status='paused', output_dir=self.download_dir, manual_pause=True)
+        partial = Path(self.download_dir, f'fixture_{target}.mp4.part')
+        partial.write_bytes(b'paused partial')
+        payload = self.attempt(target=target, scope='current-download-and-files')
+
+        def checkpoint(phase, _operation):
+            if phase == 'stopping':
+                raise RuntimeError('injected restart')
+
+        with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint):
+            with self.assertRaisesRegex(RuntimeError, 'injected restart'):
+                self.mutate(payload, target=target)
+        self.assertEqual(self.operation(payload)['phase'], 'stopping')
+        self.assertTrue(partial.exists())
+
+        vdl.init_db()
+
+        result = self.receipt(payload)
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertIsNone(vdl.db_get_download(target))
+        self.assertFalse(partial.exists())
+        attempts = self.client.get('/api/history', query_string={'filter': 'status:removed'}).json
+        self.assertEqual(attempts['items'][0]['source_reference'], 'https://paused.invalid/video')
+
+    def test_scope_only_current_removal_accepts_a_manually_paused_download(self):
+        target = self.insert('remove-paused-scope')
+        vdl.db_update_download(target, status='paused', output_dir=self.download_dir, manual_pause=True)
+        result = self.mutate({'scope': 'current-download-and-files'}, target=target)
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(result.json, {'message': 'Removed', 'id': target})
+        self.assertIsNone(vdl.db_get_download(target))
+
     def test_success_correlates_removal_preserves_history_and_all_serializers(self):
         state = self.client.get('/api/downloads/removeproto/editable-state').json
         self.assertIsInstance(state['removal_revision'], str)

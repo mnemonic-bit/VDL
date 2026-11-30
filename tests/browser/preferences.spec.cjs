@@ -258,7 +258,7 @@ test('download concurrency and shared Mbps settings validate, persist, and are s
     expect(await (await page.request.get('/api/preferences')).json()).toEqual(saved);
 });
 
-test('queued URLs show a waiting message and Stop cancels before admission', async ({ page }) => {
+test('queued URLs retain their requested format and can be removed before admission', async ({ page }) => {
     await page.request.post('/api/preferences', { data: { max_concurrent: 1 } });
     await page.request.post('/__test__/hold-downloads');
     try {
@@ -271,13 +271,16 @@ test('queued URLs show a waiting message and Stop cancels before admission', asy
         await refresh(page);
         await openCurrent(page);
         const row = page.locator(`[data-row-id="${second.id}"]`);
-        await expect(row).toContainText('Waiting for a download slot');
-        await row.getByRole('button', { name: 'Stop', exact: true }).click();
-        await expect(row.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
-        const history = await (await page.request.get('/api/current-downloads')).json();
-        expect(history.find(item => item.id === second.id).status).toBe('cancelled');
-        expect(history.find(item => item.id === second.id).requested_format).toBe('chosen-quality');
-        expect(history.find(item => item.id === first.id).status).toBe('starting');
+        await expect(row.getByRole('button', { name: 'Start download', exact: true })).toBeVisible();
+        const before = await (await page.request.get('/api/current-downloads')).json();
+        expect(before.find(item => item.id === second.id).requested_format).toBe('chosen-quality');
+        await row.getByRole('button', { name: 'More actions' }).click();
+        page.once('dialog', dialog => dialog.accept());
+        await row.getByRole('button', { name: 'Remove', exact: true }).click();
+        await expect(row).toHaveCount(0);
+        const after = await (await page.request.get('/api/current-downloads')).json();
+        expect(after.find(item => item.id === second.id)).toBeUndefined();
+        expect(after.find(item => item.id === first.id).status).toBe('starting');
     } finally {
         await page.request.post('/__test__/release-downloads');
     }

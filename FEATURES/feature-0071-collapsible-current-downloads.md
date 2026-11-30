@@ -4,6 +4,10 @@
 **Status:** Implemented in version `0.72.0`\
 **Baseline:** Commit `9836f0a`, application version `0.70.1`
 
+[Bug 0102](../BUGS/bug-0102-current-downloads-status-and-queued-start.md)
+defines the current URL download controls, including Start, Pause, and Remove,
+and the status text shown beside them. The disclosure rules below still apply.
+
 ## Goal
 
 Make a queue of downloads easy to scan when global or per-host concurrency

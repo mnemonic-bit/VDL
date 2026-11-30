@@ -67,6 +67,11 @@ Place two numeric controls together in Settings:
 
 ## Queue and scheduling behavior
 
+[Bug 0102](../BUGS/bug-0102-current-downloads-status-and-queued-start.md)
+defines explicit Start priority and slot-releasing Pause in Current Downloads.
+Ordinary admission keeps the arrival-order rule below. The legacy Pause and
+Unpause endpoints retain their worker behavior.
+
 1. Accept each valid download request and show it in Current downloads even
    when no slot is free. Return the usual accepted response; reaching either
    concurrency limit does not reject the URL or discard its selected format.

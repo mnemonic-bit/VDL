@@ -58,6 +58,23 @@ test('captured scope is immutable and duplicate admission never sends another re
     await tick(); assert.equal(h.requests.length, 1); assert.equal(h.requests[0].body.scope, 'entry');
 });
 
+test('active download removal survives worker shutdown and confirms the same scoped request', async () => {
+    const h = harness();
+    h.state.acceptDownload({ id: 'a', status: 'downloading', removal_revision: '8' });
+    const entry = h.submit('current-download-and-files');
+    assert.equal(entry.accepted, true);
+    await tick();
+    const request = h.requests[0];
+    assert.equal(request.body.scope, 'current-download-and-files');
+    assert.equal(request.body.expected_revision, '8');
+    h.state.acceptDownload({ id: 'a', status: 'cancelled', removal_revision: '9' });
+    assert.equal(h.state.selectDownload('a').removal_intents[0].status, 'sending');
+    request.resolve(h.ack(request, 'committed', '10'));
+    await tick();
+    assert.equal(h.state.selectDownload('a'), null);
+    assert.equal(h.mutations.status(entry.intentId), null);
+});
+
 test('unresolved removal blocks contradictory entry writes while unrelated targets stay usable', async () => {
     const h = harness(); h.submit();
     for (const input of [{ kind: 'favorite.set', value: true }, { kind: 'rename.set', value: 'new.mp4' }, { kind: 'download.retry', value: { attempt_id: 'attempt-1' } }]) {

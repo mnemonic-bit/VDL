@@ -870,6 +870,7 @@ def init_db():
             # Browser credentials remain process-only; these fields record only
             # the download's resume policy and idempotency key.
             ("browser_authenticated", "ALTER TABLE downloads ADD COLUMN browser_authenticated INTEGER NOT NULL DEFAULT 0"),
+            ("manual_pause", "ALTER TABLE downloads ADD COLUMN manual_pause INTEGER NOT NULL DEFAULT 0"),
             ("extension_request_id", "ALTER TABLE downloads ADD COLUMN extension_request_id TEXT"),
             # Final-container metadata is probed after publishing decisions,
             # never inferred from a source stream that may later be remuxed.
@@ -1233,11 +1234,11 @@ def init_db():
         AssetQueue.init_schema(conn)
 
         # Any download that was active when the app died is now orphaned.
-        # 'paused' counts as active for this purpose -- the worker thread
-        # was holding the connection open and is gone now.
+        # A manual pause already released its worker. Legacy in-place pauses
+        # still count as active work lost with the previous process.
         conn.execute(
             "UPDATE downloads SET status = 'interrupted', progress = 'Interrupted' "
-            "WHERE status IN ('starting', 'downloading', 'paused')"
+            "WHERE status IN ('starting', 'downloading', 'paused') AND manual_pause = 0"
         )
     _recover_upload_operations()
     _recover_rename_operations()
@@ -1404,10 +1405,12 @@ def db_update_download(download_id, *, status=None, progress=None,
                        download_work_dir=None,
                        downloaded_bytes=None,
                        total_bytes=_NO_UPDATE, duration_seconds=_NO_UPDATE,
-                       media_metadata_probed=None):
+                       media_metadata_probed=None, manual_pause=None):
     fields, values = [], []
     if status is not None:
         fields.append("status = ?"); values.append(status)
+    if manual_pause is not None or status in TERMINAL_STATUSES:
+        fields.append("manual_pause = ?"); values.append(int(bool(manual_pause)))
     if progress is not None:
         fields.append("progress = ?"); values.append(progress)
     if filename is not None:
@@ -1420,6 +1423,8 @@ def db_update_download(download_id, *, status=None, progress=None,
         fields.append("speed = ?"); values.append(speed)
     if eta is not None:
         fields.append("eta = ?"); values.append(eta)
+    elif manual_pause:
+        fields.append("eta = NULL")
     if title is not None:
         fields.append("title = ?"); values.append(title)
     if finished_at is not None:
@@ -2648,6 +2653,9 @@ def _removal_checkpoint(phase, operation):
     """Crash-injection seam after durable ownership boundaries."""
 
 
+_CURRENT_DOWNLOAD_REMOVAL_SCOPE = 'current-download-and-files'
+
+
 def _removal_unresolved():
     return {'error': 'Removal not confirmed. File recovery requires intervention.',
             'code': 'removal_recovery_required'}, 503
@@ -2788,7 +2796,14 @@ def _finish_removal_cleanup(operation):
     _removal_phase(operation, 'cleaned')
 
 
-def _recover_removal_operation(operation, request_actor=False):
+def _removal_worker_pending(download_id):
+    return (download_id in _live_worker_ids or download_id in _worker_hosts
+            or any(job['id'] == download_id for job in _worker_queue))
+
+
+def _recover_removal_operation(operation, request_actor=False, *, wait_for_worker=False):
+    if operation['phase'] == 'stopping':
+        return _complete_current_download_removal(operation, request_actor, wait_for_worker)
     assets = _get_asset_queue()
     with _file_operation_lock, _worker_condition:
         with db() as conn:
@@ -2803,8 +2818,7 @@ def _recover_removal_operation(operation, request_actor=False):
             if operation['phase'] not in ('done', 'cleaned'):
                 if (str(row['removal_revision']) != operation['expected_revision']
                         or row['status'] in download_history.ACTIVE
-                        or row['id'] in _live_worker_ids or row['id'] in _worker_hosts
-                        or any(job['id'] == row['id'] for job in _worker_queue)):
+                        or _removal_worker_pending(row['id'])):
                     _restore_aborted_removal(assets, operation)
                     return _removal_unresolved()
                 if not asset_fenced:
@@ -2884,6 +2898,8 @@ def _recover_removal_operation(operation, request_actor=False):
                     result = _removal_response(operation['target_id'], operation['mutation_id'],
                                                int(operation['expected_revision']) + 1, operation['scope'], removed=True)
                     _db_remove_download_from_playlists(conn, operation['target_id'])
+                    if operation['scope'] == _CURRENT_DOWNLOAD_REMOVAL_SCOPE:
+                        download_history.mark_removed(conn, operation['target_id'])
                     conn.execute('DELETE FROM downloads WHERE id = ?', (operation['target_id'],))
                     conn.execute('UPDATE mutation_receipts SET response = ?, status = 200, recorded_at = ? '
                                  'WHERE actor_id = ? AND mutation_id = ?',
@@ -2928,15 +2944,63 @@ def _recover_removal_operations():
             _recover_removal_operation(operation)
 
 
+def _complete_current_download_removal(operation, request_actor, wait_for_worker):
+    target_id = operation['target_id']
+    if wait_for_worker:
+        # Release the scheduler condition while waiting. The worker must be
+        # able to finish, and other downloads can start while this one stops.
+        with _worker_condition:
+            with db() as conn:
+                _actor, _row, status = _removal_authorized(conn, operation, request_actor)
+            if status == 200:
+                _worker_condition.wait_for(lambda: not _removal_worker_pending(target_id))
+    with _file_operation_lock, _worker_condition:
+        with db() as conn:
+            current = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                                   (operation['actor_id'], operation['mutation_id'])).fetchone()
+            if current is None:
+                return _removal_unresolved()
+            current = dict(current)
+            _actor, row, status = _removal_authorized(conn, current, request_actor)
+        if status != 200:
+            return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
+        if current['phase'] != 'stopping':
+            return _recover_removal_operation(current, request_actor)
+        if _removal_worker_pending(target_id):
+            if not is_cancel_requested(target_id):
+                request_cancel(target_id)
+            return {'error': 'Removal is waiting for the download worker to release its files',
+                    'code': 'removal_waiting_for_worker'}, 503
+        if row['status'] in download_history.ACTIVE:
+            # A paused download without a worker has no thread to publish a
+            # terminal state. Settle the live row before inventory.
+            db_update_download(target_id, status='cancelled', finished_at=time.time())
+            with db() as conn:
+                row = conn.execute('SELECT * FROM downloads WHERE id = ?', (target_id,)).fetchone()
+        current['expected_revision'] = str(row['removal_revision'])
+        return _prepare_removal_operation(current, dict(row))
+
+
 def _execute_removal_mutation(download_id, payload, *, _bulk=None):
-    protocol = any(key in payload for key in ('client_mutation_id', 'expected_revision', 'scope'))
-    if payload and not protocol:
+    result, status = _admit_removal_mutation(download_id, payload, _bulk=_bulk)
+    if status != 202:
+        return result, status
+    result, status = _recover_removal_operation(result, request_actor=True, wait_for_worker=True)
+    if status == 200 and 'client_mutation_id' not in payload:
+        return {'message': 'Removed', 'id': download_id}, status
+    return result, status
+
+
+def _admit_removal_mutation(download_id, payload, *, _bulk=None):
+    current_scope_only = payload == {'scope': _CURRENT_DOWNLOAD_REMOVAL_SCOPE}
+    protocol = not current_scope_only and any(
+        key in payload for key in ('client_mutation_id', 'expected_revision', 'scope'))
+    if payload and not (protocol or current_scope_only):
         return {'error': 'Unsupported removal fields'}, 400
     mutation_id = payload.get('client_mutation_id') if protocol else str(int(time.time() * 1000)) + '-' + secrets.token_hex(16)
     match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
     if match is None:
         return {'error': 'Invalid mutation identifier'}, 400
-    assets = _get_asset_queue()
     with _file_operation_lock, _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -2949,7 +3013,8 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None):
             if row is None and operation is None:
                 return {'error': 'Unknown download id'}, 404
             expected = payload.get('expected_revision') if protocol else str(row['removal_revision'])
-            scope = payload.get('scope') if protocol else 'entry-and-files'
+            scope = payload.get('scope') if payload else 'entry-and-files'
+            removing_current = scope == _CURRENT_DOWNLOAD_REMOVAL_SCOPE
             fingerprint = hashlib.sha256(json.dumps(['POST', 'entry.remove', download_id, payload if protocol else
                 {'expected_revision': expected, 'scope': scope}], sort_keys=True,
                 ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
@@ -2978,14 +3043,17 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None):
                     error, status = 'Mutation identifier expired or clock is incorrect', 400
                 elif protocol and set(payload) != {'client_mutation_id', 'expected_revision', 'scope'}:
                     error, status = 'Unsupported removal fields', 400
-                elif scope not in ('entry', 'entry-and-files'):
+                elif scope not in ('entry', 'entry-and-files', _CURRENT_DOWNLOAD_REMOVAL_SCOPE):
                     error, status = 'Removal scope must be explicit', 400
                 elif not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
                     error, status = 'Expected revision must be a decimal string', 400
                 elif expected != str(row['removal_revision']):
                     error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
-                elif (row['status'] in download_history.ACTIVE or download_id in _live_worker_ids
-                      or download_id in _worker_hosts or any(job['id'] == download_id for job in _worker_queue)):
+                elif removing_current and (row['source_type'] != 'download'
+                        or row['status'] not in (*download_history.ACTIVE, 'cancelled', 'interrupted')):
+                    error, status = 'Only URL downloads in Current Downloads can be removed with this action', 409
+                elif not removing_current and (row['status'] in download_history.ACTIVE
+                                               or _removal_worker_pending(download_id)):
                     error, status = 'Cannot remove a download until its worker has fully stopped.', 409
                 elif conn.execute("SELECT 1 FROM removal_operations WHERE target_id = ? AND phase NOT IN ('done','cleaned')", (download_id,)).fetchone():
                     error, status = 'Resolve the pending removal first', 409
@@ -2998,92 +3066,137 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None):
                     return result, status
                 row = dict(row)
                 operation = None
-        if operation is not None:
-            return _recover_removal_operation(operation, request_actor=has_request_context())
-        try:
-            _assert_no_pending_rename(row)
-            artifacts = []
-            if scope == 'entry-and-files':
-                for path in sorted(_download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)):
-                    path = os.path.abspath(path)
-                    # Symlinks themselves may be retired, never their targets.
-                    if not _is_allowed_download_path(os.path.dirname(path)):
-                        raise OSError('Cleanup directory is unavailable')
+                if removing_current:
                     try:
-                        identity = _removal_identity(path)
-                    except FileNotFoundError:
-                        continue
-                    prefix = os.path.join(os.path.dirname(path), '.vdl-remove-' + secrets.token_hex(16))
-                    artifacts.append({'source': path, 'anchor': prefix + '.anchor', 'retired': prefix + '.retired', 'identity': identity})
-            operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
-                             fingerprint=fingerprint, actor_session_version=actor['session_version'],
-                             expected_revision=expected, scope=scope,
-                             phase='prepared', recorded_at=time.time())
-            # Hash files before taking the publication lock. A worker may have
-            # published a sidecar in the meantime, so verify the inventory under
-            # the lock before committing the journal and fencing this target.
-            with assets.publication_lock:
-                inventory_unchanged = scope == 'entry' or _removal_artifacts_unchanged(row, artifacts)
-                with _db_lock, db() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
+                        _assert_no_pending_rename(row, connection=conn)
+                    except OSError:
+                        return _removal_unresolved()
+                    operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
+                                     fingerprint=fingerprint, actor_session_version=actor['session_version'],
+                                     expected_revision=expected, scope=scope, artifacts='[]',
+                                     phase='stopping', recorded_at=now)
+                    _insert_removal_operation(conn, operation)
+        if operation is not None:
+            if operation['phase'] == 'stopping':
+                _removal_checkpoint('stopping', operation)
+                if _removal_worker_pending(download_id):
+                    request_cancel(download_id)
+                return operation, 202
+            return _recover_removal_operation(operation, request_actor=has_request_context())
+        operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
+                         fingerprint=fingerprint, actor_session_version=actor['session_version'],
+                         expected_revision=expected, scope=scope,
+                         phase='prepared', recorded_at=time.time())
+        result, status = _prepare_removal_operation(operation, row, _bulk=_bulk)
+        if not protocol and status == 200:
+            return {'message': 'Removed', 'id': download_id}, status
+        return result, status
+
+
+def _insert_removal_operation(conn, operation):
+    conn.execute('INSERT INTO removal_operations(' + ','.join(operation) + ') VALUES ('
+                 + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
+    unknown, status = _removal_unresolved()
+    conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) '
+                 'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                 (operation['actor_id'], operation['mutation_id'], operation['target_id'],
+                  operation['fingerprint'], status, json.dumps(unknown), operation['recorded_at']))
+
+
+def _prepare_removal_operation(operation, row, *, _bulk=None):
+    download_id, mutation_id, scope, expected, fingerprint = (
+        operation['target_id'], operation['mutation_id'], operation['scope'],
+        operation['expected_revision'], operation['fingerprint'],
+    )
+    assets = _get_asset_queue()
+    match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
+    stopping = operation['phase'] == 'stopping'
+    try:
+        if not stopping:
+            _assert_no_pending_rename(row)
+        artifacts = []
+        if scope != 'entry':
+            for path in sorted(_download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)):
+                path = os.path.abspath(path)
+                # Symlinks themselves may be retired, never their targets.
+                if not _is_allowed_download_path(os.path.dirname(path)):
+                    raise OSError('Cleanup directory is unavailable')
+                try:
+                    identity = _removal_identity(path)
+                except FileNotFoundError:
+                    continue
+                prefix = os.path.join(os.path.dirname(path), '.vdl-remove-' + secrets.token_hex(16))
+                artifacts.append({'source': path, 'anchor': prefix + '.anchor', 'retired': prefix + '.retired', 'identity': identity})
+        # Hash files before taking the publication lock. A worker may have
+        # published a sidecar in the meantime, so verify the inventory under
+        # the lock before committing the journal and fencing this target.
+        with assets.publication_lock:
+            inventory_unchanged = scope == 'entry' or _removal_artifacts_unchanged(row, artifacts)
+            with _db_lock, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if stopping:
+                    current, latest, _status = _removal_authorized(conn, operation, has_request_context())
+                else:
                     current = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
                     latest = _tag_visible_row(conn, download_id, current) if current else None
-                    if current is None:
-                        return {'error': 'Authentication required'}, 401
-                    if latest is None:
-                        return {'error': 'Unknown download id'}, 404
-                    # Filesystem discovery deliberately ran outside the write lock;
-                    # every admission condition is checked again at this boundary.
-                    counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
-                                          'FROM mutation_receipts WHERE actor_id = ?', (time.time() - 60, current['id'])).fetchone()
-                    active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
-                                          "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
-                    error, status, outcome = None, 200, 'rejected'
-                    if conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone():
-                        return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                    if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                        error, status = 'Too many mutations; wait before submitting more', 429
-                    elif not _bulk and (int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > time.time() + 300):
-                        error, status = 'Mutation identifier expired or clock is incorrect', 400
-                    elif str(latest['removal_revision']) != expected:
-                        error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
-                    elif not inventory_unchanged:
-                        error, status, outcome = 'Files changed during removal; review the current state', 409, 'conflicted'
-                    if error:
-                        result = _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
-                                                   outcome=outcome, error=error)
-                        if status != 429:
-                            conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                         (current['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), time.time()))
-                        return result, status
-                    # Only the encoder's journaled temporaries can disappear during anchoring.
-                    temporary_paths = [record[0] for record in conn.execute(
-                        "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
-                        "AND temporary_path IS NOT NULL UNION "
-                        "SELECT temporary_path FROM preview_jobs WHERE download_id=? AND state='generating' "
-                        "AND temporary_path IS NOT NULL", (download_id, download_id),
-                    )]
-                    media_path = os.path.abspath(row['filename']) if row.get('filename') else None
-                    for item in artifacts:
-                        path = item['source']
-                        if path != media_path and any(
-                            path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
-                            for temporary in temporary_paths
-                        ):
-                            item['asset_temporary'] = True
-                    operation['artifacts'] = json.dumps(artifacts)
-                    conn.execute('INSERT INTO removal_operations(' + ','.join(operation) + ') VALUES (' + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
-                    unknown, _status = _removal_unresolved()
-                    conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                 (actor['id'], mutation_id, download_id, fingerprint, 503, json.dumps(unknown), time.time()))
-                    assets.invalidate([download_id], conn=conn, preserve_cached=True)
-            _removal_checkpoint('prepared', operation)
-            result, status = _recover_removal_operation(operation, request_actor=has_request_context())
-            if not protocol and status == 200:
-                return {'message': 'Removed', 'id': download_id}, status
-            return result, status
-        except OSError:
-            return _removal_unresolved()
+                if current is None:
+                    return {'error': 'Authentication required'}, 401
+                if latest is None:
+                    return {'error': 'Unknown download id'}, 404
+                # Filesystem discovery deliberately ran outside the write lock;
+                # every admission condition is checked again at this boundary.
+                counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
+                                      'FROM mutation_receipts WHERE actor_id = ?', (time.time() - 60, current['id'])).fetchone()
+                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
+                                      "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
+                error, status, outcome = None, 200, 'rejected'
+                if not stopping and conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone():
+                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+                if not stopping and (counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT):
+                    error, status = 'Too many mutations; wait before submitting more', 429
+                elif not stopping and not _bulk and (int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > time.time() + 300):
+                    error, status = 'Mutation identifier expired or clock is incorrect', 400
+                elif str(latest['removal_revision']) != expected:
+                    error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
+                elif not inventory_unchanged:
+                    error, status, outcome = 'Files changed during removal; review the current state', 409, 'conflicted'
+                if error:
+                    if stopping:
+                        return _removal_unresolved()
+                    result = _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
+                                               outcome=outcome, error=error)
+                    if status != 429:
+                        conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                     (current['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), time.time()))
+                    return result, status
+                # Only the encoder's journaled temporaries can disappear during anchoring.
+                temporary_paths = [record[0] for record in conn.execute(
+                    "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
+                    "AND temporary_path IS NOT NULL UNION "
+                    "SELECT temporary_path FROM preview_jobs WHERE download_id=? AND state='generating' "
+                    "AND temporary_path IS NOT NULL", (download_id, download_id),
+                )]
+                media_path = os.path.abspath(row['filename']) if row.get('filename') else None
+                for item in artifacts:
+                    path = item['source']
+                    if path != media_path and any(
+                        path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
+                        for temporary in temporary_paths
+                    ):
+                        item['asset_temporary'] = True
+                operation['artifacts'] = json.dumps(artifacts)
+                operation['phase'] = 'prepared'
+                if stopping:
+                    conn.execute("UPDATE removal_operations SET expected_revision=?, artifacts=?, phase='prepared' "
+                                 "WHERE actor_id=? AND mutation_id=?",
+                                 (expected, operation['artifacts'], operation['actor_id'], mutation_id))
+                else:
+                    _insert_removal_operation(conn, operation)
+                assets.invalidate([download_id], conn=conn, preserve_cached=True)
+        _removal_checkpoint('prepared', operation)
+        return _recover_removal_operation(operation, request_actor=has_request_context())
+    except OSError:
+        return _removal_unresolved()
 
 
 def _bulk_clear_checkpoint(phase, operation):
@@ -3491,7 +3604,8 @@ def db_clear_library():
         return rows, files_deleted
 
 
-def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_first=False):
+def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_first=False,
+                      include_current_state=False):
     with db() as conn:
         conn.execute("BEGIN")
         actor = {'id': user_id, 'roles': ['admin'] if is_admin else []}
@@ -3523,7 +3637,7 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
             "duration_seconds, media_metadata_probed, "
             "formats, requested_format, downloaded_bytes, total_bytes, favorite, "
             "view_count, tags_revision, favorite_revision, visibility_revision, rename_revision, command_revision, removal_revision, "
-            "source_type, owner_user_id, visibility, browser_authenticated, "
+            "source_type, owner_user_id, visibility, browser_authenticated, manual_pause, "
             "(downloads.ingest_source_path IS NOT NULL) AS mounted_import, "
             "COALESCE(users.username, downloads.owner_username) "
             "AS downloaded_by "
@@ -3549,6 +3663,8 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
             )
         for download in downloads:
             download.update(_download_command_snapshot(conn, download["id"], download))
+            if not include_current_state:
+                download.pop("manual_pause")
             if download["source_type"] == "upload":
                 download["upload"] = _upload_snapshot(conn, download["id"])
                 download["can_manage_upload"] = bool(user_id is not None and download["owner_user_id"] == user_id and conn.execute('SELECT 1 FROM upload_operations WHERE id=? AND actor_id=?', (download["id"], user_id)).fetchone())
@@ -3585,9 +3701,10 @@ def _display_filename(entry):
 def _public_download_entry(entry):
     """Keep physical library paths out of ordinary browser responses."""
     public = dict(entry)
+    public.pop('manual_pause', None)
     public['filename'] = _display_filename(entry)
     if (entry['status'] in ('starting', 'downloading', 'paused')
-            and is_cancel_requested(entry['id'])):
+            and is_cancel_requested(entry['id']) and not _slot_pause_requested(entry['id'])):
         public['progress'] = 'Stopping download; waiting for the source to respond'
     return public
 
@@ -6608,14 +6725,14 @@ _eta_estimate_lock = threading.Lock()
 
 
 def request_cancel(download_id):
-    with _cancel_lock:
-        _cancel_flags[download_id] = True
-        # A paused download must wake up so the hook sees the cancel
-        # flag and raises DownloadCancelled on its next iteration.
-        _pause_flags.pop(download_id, None)
     # A queued worker is asleep on the slot condition rather than inside a
     # progress hook, so wake it to observe the cancellation immediately.
     with _worker_condition:
+        with _cancel_lock:
+            was_suspending = _cancel_flags.get(download_id) == 'suspend'
+            _cancel_flags[download_id] = True
+            # Stop supersedes either pause mode and wakes a paused worker.
+            _pause_flags.pop(download_id, None)
         for job in list(_worker_queue):
             if job['id'] == download_id:
                 _worker_queue.remove(job)
@@ -6624,6 +6741,10 @@ def request_cancel(download_id):
                     job['ready'].set()
                 clear_cancel(download_id)
                 clear_pause(download_id)
+        if was_suspending:
+            row = db_get_download(download_id)
+            if row is not None and row['manual_pause']:
+                db_update_download(download_id, status='cancelled', finished_at=time.time())
         _dispatch_worker_queue()
         _worker_condition.notify_all()
     _bandwidth.wake()
@@ -6631,7 +6752,19 @@ def request_cancel(download_id):
 
 def is_cancel_requested(download_id):
     with _cancel_lock:
-        return _cancel_flags.get(download_id, False)
+        return bool(_cancel_flags.get(download_id))
+
+
+def _slot_pause_requested(download_id):
+    with _cancel_lock:
+        return _cancel_flags.get(download_id) == 'suspend'
+
+
+def _request_slot_pause(download_id):
+    with _cancel_lock:
+        _cancel_flags[download_id] = 'suspend'
+        _pause_flags.pop(download_id, None)
+    _bandwidth.wake()
 
 
 def clear_cancel(download_id):
@@ -6795,10 +6928,7 @@ def _source_server(url):
         return 'unknown-source'
 
 
-def _dispatch_worker_queue():
-    """Called under the scheduler lock; reserve both counts before starting."""
-    global _active_worker_count
-    prefs = db_get_preferences()
+def _worker_slot_limits(prefs):
 
     def limit(key, default):
         try:
@@ -6806,14 +6936,96 @@ def _dispatch_worker_queue():
         except (ValueError, TypeError):
             return default
 
-    total = limit('max_concurrent', 3)
-    per_host = limit('max_concurrent_per_host', 2)
+    return limit('max_concurrent', 3), limit('max_concurrent_per_host', 2)
+
+
+def _slot_available(hosts, host, limits):
+    total, per_host = limits
+    return len(hosts) < total and sum(value == host for value in hosts.values()) < per_host
+
+
+def _queued_worker(download_id):
+    return next((job for job in _worker_queue if job['id'] == download_id), None)
+
+
+def _can_suspend_worker(row):
+    return (row['source_type'] == 'download' and not row['browser_authenticated']
+            and row['id'] in _worker_hosts and not is_cancel_requested(row['id'])
+            and row['status'] in ('starting', 'downloading', 'paused') and not row['manual_pause'])
+
+
+def _plan_download_start(conn, row, actor_id):
+    target = row['id']
+    if row['source_type'] != 'download':
+        return None, 'Only queued or paused URL downloads can start'
+    job = _queued_worker(target)
+    if job is not None and job.get('start_actor') is not None:
+        return None, 'This download is already waiting to start'
+    if target in _worker_hosts or is_cancel_requested(target) or (job is None and not (
+            row['status'] == 'paused' and row['manual_pause'] and target not in _live_worker_ids)):
+        return None, 'Only queued or paused URL downloads can start'
+    if job is None and row['browser_authenticated']:
+        return None, 'Fresh browser cookies are required; re-send this page from Firefox'
+    host = job['host'] if job else _source_server(row['url'])
+    prefs = {item['key']: item['value'] for item in conn.execute(
+        "SELECT key,value FROM preferences WHERE key IN ('max_concurrent', 'max_concurrent_per_host')")}
+    limits = _worker_slot_limits(prefs)
+    if _slot_available(_worker_hosts, host, limits):
+        return (None, None), None
+
+    def fits_after_release(victim):
+        hosts = {key: value for key, value in _worker_hosts.items() if key != victim}
+        return victim in _worker_hosts and _slot_available(hosts, host, limits)
+
+    # The account already asked this worker to release its slots. The latest
+    # feasible request may take the reservation while that worker unwinds.
+    for pending in reversed(_worker_queue):
+        victim = pending.get('start_after')
+        if pending.get('start_actor') == actor_id and fits_after_release(victim):
+            return (victim, pending), None
+
+    # Host insertion order records admission order even when threads reach
+    # their first progress hook in a different order.
+    for victim in reversed(_worker_hosts):
+        if victim == target or not fits_after_release(victim):
+            continue
+        active = conn.execute('SELECT * FROM downloads WHERE id = ? AND owner_user_id = ?',
+                              (victim, actor_id)).fetchone()
+        if active is not None and _can_suspend_worker(active):
+            return (victim, None), None
+    return None, 'No resumable download from your account can release enough capacity to start this download'
+
+
+def _start_queued_worker(row, actor_id, plan):
+    victim, previous = plan
+    target = row['id']
+    job = _queued_worker(target)
+    if job is None:
+        db_update_download(target, status='starting', progress='Waiting for a download slot',
+                           manual_pause=False)
+        job = {'id': target, 'url': row['url'], 'host': _source_server(row['url']), 'cookies': None}
+        _worker_queue.append(job)
+    if previous is not None:
+        previous.pop('start_actor', None)
+        previous.pop('start_after', None)
+    job.update(start_actor=actor_id, start_after=victim)
+    if victim is not None and not is_cancel_requested(victim):
+        _request_slot_pause(victim)
+    _dispatch_worker_queue()
+
+
+def _dispatch_worker_queue():
+    """Called under the scheduler lock; reserve both counts before starting."""
+    global _active_worker_count
+    limits = _worker_slot_limits(db_get_preferences())
     unwinding_hosts = set()
-    for job in list(_worker_queue):
+    for job in sorted(_worker_queue, key=lambda waiting: waiting.get('start_actor') is None):
         if job not in _worker_queue:
             continue
-        if _active_worker_count >= total:
+        if _active_worker_count >= limits[0]:
             break
+        if job.get('start_after') in _worker_hosts:
+            continue
         if job['host'] in unwinding_hosts:
             continue
         # Continue can be accepted after terminal status is published but
@@ -6822,7 +7034,7 @@ def _dispatch_worker_queue():
                 or (not job.get('ready') and job['id'] in _live_worker_ids)):
             unwinding_hosts.add(job['host'])
             continue
-        if sum(host == job['host'] for host in _worker_hosts.values()) >= per_host:
+        if not _slot_available(_worker_hosts, job['host'], limits):
             continue
         _worker_queue.remove(job)
         _worker_hosts[job['id']] = job['host']
@@ -6832,6 +7044,8 @@ def _dispatch_worker_queue():
             continue
         _live_worker_ids.add(job['id'])
         try:
+            if job.get('start_actor') is not None:
+                db_update_download(job['id'], progress='Preparing download')
             args = (job['url'], job['id'])
             if job['cookies'] is not None:
                 args += (job['cookies'],)
@@ -7187,6 +7401,15 @@ def _persist_worker_outcome(download_id, **changes):
             time.sleep(0.25)
 
 
+def _persist_cancelled_download(download_id):
+    with _worker_condition:
+        if _slot_pause_requested(download_id):
+            _persist_worker_outcome(download_id, status='paused', progress='Paused',
+                                    manual_pause=True, speed=0)
+        else:
+            _persist_worker_outcome(download_id, status='cancelled', finished_at=time.time())
+
+
 DOWNLOAD_SOCKET_TIMEOUT = 15
 DOWNLOAD_NETWORK_RETRIES = 2
 
@@ -7265,6 +7488,8 @@ def background_download(url, download_id, cookie_bundle=None):
         db_update_download(download_id, progress='Preparing download')
         return _background_download(url, download_id, cookie_bundle)
     except Exception as exc:
+        if is_cancel_requested(download_id):
+            return _persist_cancelled_download(download_id)
         sensitive_values = tuple(
             secret
             for cookie in (cookie_bundle or ()) if isinstance(cookie, dict)
@@ -7278,28 +7503,23 @@ def background_download(url, download_id, cookie_bundle=None):
             finished_at=time.time(),
         )
     finally:
+        _clear_progress_estimate(download_id)
+        _clear_eta_estimate(download_id)
+        # Fragment downloaders can retain their locked destination stream in a
+        # progress-hook reference cycle when cancellation skips normal cleanup.
+        # Finalize those unreachable objects before Remove may unlink the file.
+        gc.collect()
         with _worker_condition:
             # Legacy Continue can queue a newer attempt before this worker
             # unwinds. Its newly accepted controls belong to that successor.
             if not any(job['id'] == download_id and not job.get('ready') for job in _worker_queue):
                 clear_cancel(download_id)
                 clear_pause(download_id)
-        _clear_progress_estimate(download_id)
-        _clear_eta_estimate(download_id)
-        # Fragment downloaders can retain their locked destination stream in a
-        # progress-hook reference cycle when cancellation skips normal cleanup.
-        # Finalize those unreachable objects before Remove may unlink the file.
-        try:
+            _live_worker_ids.discard(download_id)
             _release_worker_slot(download_id)
-        finally:
-            gc.collect()
-            with _worker_condition:
-                _live_worker_ids.discard(download_id)
-                _dispatch_worker_queue()
-                _worker_condition.notify_all()
-            # Terminal outcomes publish before file handles close; reconcile
-            # once more when Retry can safely own the work item.
-            event_bus.publish('change', {'reason': 'worker-stopped', 'id': download_id})
+        # Terminal outcomes publish before file handles close; reconcile
+        # once more when Restart or Remove can safely own the work item.
+        event_bus.publish('change', {'reason': 'worker-stopped', 'id': download_id})
 
 
 def _prepare_download_work_dir(entry, output_dir, download_id):
@@ -7571,6 +7791,8 @@ def _background_download(url, download_id, cookie_bundle=None):
                 # extractors. ffprobe always reflects the final container.
                 final_res = ffprobe_resolution(final_path)
                 final_duration = _consume_media_probe(final_path, final_res)
+                if is_cancel_requested(download_id):
+                    raise DownloadCancelled()
                 published_path, display_filename = _publish_download_file(final_path, output_dir, download_id)
                 _persist_worker_outcome(
                     download_id,
@@ -7598,22 +7820,16 @@ def _background_download(url, download_id, cookie_bundle=None):
                     'Download completed but the final output file is missing'
                 )
     except DownloadCancelled:
-        _persist_worker_outcome(download_id, status='cancelled', finished_at=time.time())
-    except yt_dlp.utils.DownloadError as e:
+        _persist_cancelled_download(download_id)
+    except Exception as e:
         if is_cancel_requested(download_id):
-            _persist_worker_outcome(download_id, status='cancelled', finished_at=time.time())
+            _persist_cancelled_download(download_id)
         else:
             _persist_worker_outcome(
                 download_id, status='error',
                 progress=diagnostic(e),
                 finished_at=time.time(),
             )
-    except Exception as e:
-        _persist_worker_outcome(
-            download_id, status='error',
-            progress=diagnostic(e),
-            finished_at=time.time(),
-        )
     finally:
         _remove_empty_download_work_dir(work_dir, download_id)
         if cookie_buffer is not None:
@@ -9517,6 +9733,10 @@ def _dispatch_download_command(command_id):
         if row is None or _download_command_snapshot(conn, row['id'], row)['current_attempt_id'] != record['attempt_id']:
             conn.execute("UPDATE download_commands SET phase = 'superseded' WHERE id = ?", (command_id,))
             return
+        if conn.execute("SELECT 1 FROM removal_operations WHERE target_id = ? AND phase NOT IN ('done','cleaned')",
+                        (row['id'],)).fetchone():
+            conn.execute("UPDATE download_commands SET phase = 'superseded' WHERE id = ?", (command_id,))
+            return
         actor = _tag_actor(conn)
         if (actor is None or actor['id'] != record['actor_id']
                 or actor['session_version'] != record['actor_session_version']
@@ -9531,6 +9751,12 @@ def _dispatch_download_command(command_id):
             # completed since admission; never attach fresh flags to its result.
             conn.execute("UPDATE download_commands SET phase = 'dispatched' WHERE id = ?", (command_id,))
             return
+        start_plan = None
+        if record['action'] == 'start':
+            start_plan, error = _plan_download_start(conn, row, actor['id'])
+            if error is not None:
+                conn.execute("UPDATE download_commands SET phase = 'superseded' WHERE id = ?", (command_id,))
+                return
         conn.execute("UPDATE download_commands SET phase = 'dispatching' WHERE id = ?", (command_id,))
         row = dict(row)
     target, action = record['target_id'], record['action']
@@ -9551,6 +9777,10 @@ def _dispatch_download_command(command_id):
             clear_cancel(target)
             clear_pause(target)
             enqueue_download(row['url'], target)
+        elif action == 'start':
+            _start_queued_worker(row, record['actor_id'], start_plan)
+        elif action == 'suspend' and _can_suspend_worker(row):
+            _request_slot_pause(target)
         elif action == 'pause':
             # A Stop accepted earlier for this generation always wins.
             if not is_cancel_requested(target):
@@ -9751,8 +9981,14 @@ def _execute_download_command(download_id, payload, action):
                     status, outcome, error = 409, 'rejected', 'Wait until the current worker has stopped'
                 elif action == 'pause' and (row['status'] not in ('starting', 'downloading') or is_cancel_requested(download_id)):
                     status, outcome, error = 409, 'rejected', 'Cannot pause the current worker'
-                elif action == 'unpause' and (row['status'] != 'paused' or is_cancel_requested(download_id)):
+                elif action == 'unpause' and (row['status'] != 'paused' or row['manual_pause'] or is_cancel_requested(download_id)):
                     status, outcome, error = 409, 'rejected', 'Cannot unpause the current worker'
+                elif action == 'suspend' and not _can_suspend_worker(row):
+                    status, outcome, error = 409, 'rejected', 'Cannot pause the current worker and continue from partial data'
+                elif action == 'start':
+                    _, error = _plan_download_start(conn, row, actor['id'])
+                    if error is not None:
+                        status, outcome = 409, 'rejected'
                 if error is None and action == 'retry':
                     try:
                         _assert_no_pending_rename(dict(row))
@@ -9897,6 +10133,37 @@ def stop_download(download_id):
     return jsonify({"message": "Stop requested", "id": download_id})
 
 
+@app.route('/api/start/<download_id>', methods=['POST'])
+@_download_command_route('start')
+def start_download(download_id):
+    with db() as conn:
+        actor = _tag_actor(conn)
+        if actor is None:
+            return jsonify({'error': 'Authentication required'}), 401
+        row = _tag_visible_row(conn, download_id, actor)
+        if row is None:
+            return jsonify({'error': 'Unknown download id'}), 404
+        plan, error = _plan_download_start(conn, row, actor['id'])
+        if error is not None:
+            return jsonify({'error': error}), 409
+    _start_queued_worker(row, actor['id'], plan)
+    _publish_metadata_change('download-command')
+    return jsonify({'message': 'Start requested', 'id': download_id}), 202
+
+
+@app.route('/api/suspend/<download_id>', methods=['POST'])
+@_download_command_route('suspend')
+def suspend_download(download_id):
+    entry = _visible_download(download_id)
+    if entry is None:
+        return jsonify({'error': 'Unknown download id'}), 404
+    if not _can_suspend_worker(entry):
+        return jsonify({'error': 'Cannot pause the current worker and continue from partial data'}), 409
+    _request_slot_pause(download_id)
+    _publish_metadata_change('download-command')
+    return jsonify({'message': 'Pause requested', 'id': download_id}), 202
+
+
 @app.route('/api/pause/<download_id>', methods=['POST'])
 @_download_command_route('pause')
 def pause_download(download_id):
@@ -9918,7 +10185,7 @@ def unpause_download(download_id):
     entry = _visible_download(download_id)
     if entry is None:
         return jsonify({"error": "Unknown download id"}), 404
-    if entry['status'] != 'paused':
+    if entry['status'] != 'paused' or entry['manual_pause']:
         return jsonify({"error": f"Cannot unpause from status '{entry['status']}'"}), 409
     clear_pause(download_id)
     return jsonify({"message": "Unpaused", "id": download_id})
@@ -10031,13 +10298,31 @@ def get_library():
 
 @app.route('/api/current-downloads', methods=['GET'])
 def get_current_downloads():
-    return jsonify([
-        _public_download_entry(entry) for entry in db_list_downloads(
-            g.current_user['id'], is_admin='admin' in g.current_user['roles'],
-            statuses=('starting', 'downloading', 'paused', 'cancelled', 'interrupted'),
-            oldest_first=True,
+    entries = db_list_downloads(
+        g.current_user['id'], is_admin='admin' in g.current_user['roles'],
+        statuses=('starting', 'downloading', 'paused', 'cancelled', 'interrupted'),
+        oldest_first=True, include_current_state=True,
+    )
+    # Keep polling independent of filesystem operations under the scheduler
+    # lock. Runtime capabilities can race a transition; commands check them
+    # again under the lock and worker changes publish fresh snapshots.
+    queued = {job['id']: job.get('start_actor') is not None for job in _worker_queue.copy()}
+    downloads = []
+    for entry in entries:
+        target = entry['id']
+        pending = queued.get(target, False) and target not in _worker_hosts
+        manual_pause = entry['status'] == 'paused' and bool(entry['manual_pause'])
+        public = _public_download_entry(entry)
+        public.update(
+            start_pending=pending,
+            pause_pending=target in _worker_hosts and _slot_pause_requested(target),
+            pause_releases_slot=manual_pause,
+            can_start=not pending and not is_cancel_requested(target) and target not in _worker_hosts and (
+                target in queued or (manual_pause and target not in _live_worker_ids)),
+            can_pause=entry['status'] != 'paused' and _can_suspend_worker(entry),
         )
-    ])
+        downloads.append(public)
+    return jsonify(downloads)
 
 
 @app.route('/api/history', methods=['GET'])
@@ -10943,7 +11228,7 @@ def record_download_view(download_id):
 @app.route('/api/client-capabilities', methods=['GET'])
 def client_capabilities():
     response = jsonify({
-        'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
+        'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.start', 'download.suspend', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
         'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
         'extension_connection_revocation': 1, 'user_administration': 1,
         'tag_identity_version': TAG_IDENTITY_VERSION,

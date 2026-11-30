@@ -1984,6 +1984,7 @@ function resetTagSession() {
     renderUploadRecovery();
     resetDownloadSubmissions();
     currentDownloadDisclosure.clear();
+    currentDownloadStartClicks.clear();
     for (const entry of compatibilityCommands.values()) entry.timers.forEach(clearTimeout);
     compatibilityCommands.clear(); commandNotices.clear(); commandAnnouncements.clear();
     ++attemptRequest;
@@ -2081,7 +2082,14 @@ function projectTagEntry(info) {
     const projected = tagState.selectDownload(id);
     if (!projected) return info;
     const compatibilityRename = compatibilityRenames.get(id);
-    return { ...info, ...(projected.upload && (!info.upload || BigInt(info.upload.revision) < BigInt(projected.upload.revision)) ? { status: projected.upload.download_status, downloaded_bytes: projected.upload.downloaded_bytes, total_bytes: projected.upload.total_bytes, upload: projected.upload, upload_revision: projected.upload_revision } : {}), ...(info.current_attempt_id !== projected.current_attempt_id && typeof projected.command_revision === 'string' ? { status: projected.status, progress: projected.progress, speed: projected.speed, eta: projected.eta, downloaded_bytes: projected.downloaded_bytes, total_bytes: projected.total_bytes, finished_at: projected.finished_at } : {}), command_revision: projected.command_revision, current_attempt_id: projected.current_attempt_id, job_id: projected.job_id, filename: projected.filename, display_filename: projected.display_filename,
+    const workerState = info.current_attempt_id !== projected.current_attempt_id && typeof projected.command_revision === 'string'
+        ? {
+            status: projected.status, progress: projected.progress, speed: projected.speed, eta: projected.eta,
+            downloaded_bytes: projected.downloaded_bytes, total_bytes: projected.total_bytes, finished_at: projected.finished_at,
+            can_start: projected.can_start, can_pause: projected.can_pause, start_pending: projected.start_pending,
+            pause_pending: projected.pause_pending, pause_releases_slot: projected.pause_releases_slot,
+        } : {};
+    return { ...info, ...(projected.upload && (!info.upload || BigInt(info.upload.revision) < BigInt(projected.upload.revision)) ? { status: projected.upload.download_status, downloaded_bytes: projected.upload.downloaded_bytes, total_bytes: projected.upload.total_bytes, upload: projected.upload, upload_revision: projected.upload_revision } : {}), ...workerState, command_revision: projected.command_revision, current_attempt_id: projected.current_attempt_id, job_id: projected.job_id, filename: projected.filename, display_filename: projected.display_filename,
         removal_revision: projected.removal_revision, removal_intents: projected.removal_intents, rename_revision: projected.rename_revision,
         pending_rename_filename: ['sending', 'unconfirmed'].includes(compatibilityRename?.status) ? compatibilityRename.value : projected.pending_rename_filename,
         rename_intents: projected.rename_intents, tags: projected.tags, tag_items: projected.tag_items,
@@ -2193,7 +2201,8 @@ tagState.subscribe(ids => {
             const notice = commandNotices.get(id);
             if (!notice) continue;
             const confirmed = tagState.writer.confirmed(id);
-            if (confirmed?.current_attempt_id !== notice.attemptId || confirmed?.status !== notice.workerStatus) commandNotices.delete(id);
+            if (confirmed?.current_attempt_id !== notice.attemptId
+                || confirmed?.status !== notice.workerStatus && !(notice.kind === 'download.start' && confirmed?.status === 'starting')) commandNotices.delete(id);
         }
     }
     // The collection renderer updates controls after publishing the snapshot.
@@ -3291,6 +3300,21 @@ function unpauseDownload(id, attemptId) { closeAllMenus(); return submitDownload
 function reloadDownload(id, url, attemptId) { closeAllMenus(); return submitDownloadCommand('retry', id, attemptId); }
 function continueDownload(id, url, attemptId) { closeAllMenus(); return submitDownloadCommand('resume', id, attemptId); }
 
+function runCurrentDownloadCommand(event, button) {
+    if (event.detail > 1) return;
+    const { downloadCommand, downloadId, commandAttempt } = button.dataset;
+    if (event.detail === 1) {
+        // A button can change from Start to Pause before a second press,
+        // even when the browser resets its click count after reconciliation.
+        const now = performance.now();
+        const previousStart = currentDownloadStartClicks.get(downloadId);
+        if (now - previousStart <= 500) return;
+        if (downloadCommand === 'start') currentDownloadStartClicks.set(downloadId, now);
+    }
+    closeAllMenus();
+    return submitDownloadCommand(downloadCommand, downloadId, commandAttempt || null);
+}
+
 function hasDownloadCommandProtocol(action) {
     return tagCapabilities?.mutation_protocol === 1 && tagCapabilities.actions?.includes(`download.${action}`);
 }
@@ -3305,7 +3329,11 @@ function downloadCommandIntents(id) {
 }
 function downloadCommandText(intent) {
     if (intent.message) return intent.message;
-    const label = { 'download.pause': 'Pausing…', 'download.unpause': 'Resuming…', 'download.stop': 'Stopping…', 'download.retry': 'Starting…', 'download.resume': 'Starting…' }[intent.kind];
+    const label = {
+        'download.pause': 'Pausing…', 'download.suspend': 'Pausing…',
+        'download.unpause': 'Resuming…', 'download.stop': 'Stopping…',
+        'download.retry': 'Starting…', 'download.resume': 'Starting…', 'download.start': 'Requesting start…',
+    }[intent.kind];
     return intent.status === 'queued' ? `${label} Queued behind the previous request.` : label;
 }
 function announceDownloadCommand(entry, message) {
@@ -3319,8 +3347,16 @@ function announceDownloadCommand(entry, message) {
 function downloadCommandStatusHtml(id, attemptId = null) {
     const intents = downloadCommandIntents(id).filter(entry => attemptId === null || entry.value.attempt_id === attemptId);
     const notice = commandNotices.get(String(id));
+    const download = tagState.writer.confirmed(String(id));
+    const matchesAttempt = attemptId === null || attemptId === download?.current_attempt_id;
+    let pending = '';
+    if (matchesAttempt && download?.start_pending) pending = 'Waiting for a download slot to be released…';
+    else if (matchesAttempt && download?.pause_pending) pending = 'Pausing…';
+    else if (matchesAttempt && notice?.kind === 'download.start' && notice.attemptId === download?.current_attempt_id
+        && download?.status === 'starting' && !isWaitingDownload(download)) pending = 'Starting…';
     const action = (entry, mode, label) => `<button type="button" data-command-recovery="${mode}" data-intent-id="${escapeAttr(entry.id)}">${label}</button>`;
     return intents.map(entry => `<div class="download-command-message" data-command-state="${entry.status}"><span>${escapeHtml(downloadCommandText(entry))}</span>${entry.status === 'unconfirmed' ? (entry.legacy ? action(entry, 'check', 'Check current state') : action(entry, 'check', 'Check request') + action(entry, 'replay', 'Recover request') + action(entry, 'dismiss', 'Use current state')) : ['rejected', 'conflicted'].includes(entry.status) ? action(entry, 'dismiss', 'Review current state') : entry.status === 'queued' ? action(entry, 'dismiss', 'Discard queued request') : ''}</div>`).join('')
+        || (pending ? `<span>${pending}</span>` : '')
         || (notice && (attemptId === null || notice.attemptId === attemptId) ? `<span>${escapeHtml(notice.message)}</span>` : '');
 }
 function downloadCommandStatusSlot(id, attemptId = null) {
@@ -3335,10 +3371,15 @@ function refreshDownloadCommandPresentations(root = document) {
         }
     }
     for (const button of root.querySelectorAll('[data-download-command]')) {
-        const pending = downloadCommandIntents(button.dataset.downloadId);
-        const canQueueStop = button.dataset.downloadCommand === 'stop' && pending.every(entry => entry.kind === 'download.pause' && ['queued', 'sending', 'unconfirmed'].includes(entry.status));
-        button.disabled = pending.length > 0 && !canQueueStop;
-        button.setAttribute('aria-busy', String(pending.some(entry => entry.kind === `download.${button.dataset.downloadCommand}` && ['queued', 'sending'].includes(entry.status))));
+        const { downloadId, downloadCommand } = button.dataset;
+        const pending = downloadCommandIntents(downloadId);
+        const download = tagState.writer.confirmed(downloadId);
+        const canQueueStop = downloadCommand === 'stop' && pending.every(entry => entry.kind === 'download.pause' && ['queued', 'sending', 'unconfirmed'].includes(entry.status));
+        const workerPending = downloadCommand === 'start' && download?.start_pending
+            || downloadCommand === 'suspend' && download?.pause_pending;
+        const busy = Boolean(workerPending || pending.some(entry => entry.kind === `download.${downloadCommand}` && ['queued', 'sending'].includes(entry.status)));
+        button.disabled = Boolean(workerPending || pending.length > 0 && !canQueueStop || removalBlocksWrites(downloadId));
+        button.setAttribute('aria-busy', String(busy));
     }
     if (root !== document) return;
     const entries = tagMutations.pending().filter(entry => entry.kind.startsWith('download.') && entry.kind !== 'download.submit').concat([...compatibilityCommands.values()]);
@@ -3366,7 +3407,7 @@ function handleDownloadCommandEvent(event) {
     const entry = tagMutations.status(event.intentId);
     if (event.outcome === 'confirmed' && entry) {
         if (commandNotices.size >= 128) commandNotices.delete(commandNotices.keys().next().value);
-        commandNotices.set(entry.targetId, { attemptId: entry.value.attempt_id, workerStatus: tagState.writer.confirmed(entry.targetId)?.status, message: 'Request accepted. Worker status updates separately.' });
+        commandNotices.set(entry.targetId, { attemptId: entry.value.attempt_id, workerStatus: tagState.writer.confirmed(entry.targetId)?.status, kind: entry.kind, message: 'Request accepted. Worker status updates separately.' });
         if (entry.kind === 'download.stop') activeUploadRequests.get(entry.targetId)?.abort();
         announceDownloadCommand(entry, 'Request accepted. Worker status updates separately.');
     } else if (entry && event.outcome === 'presented') {
@@ -3414,7 +3455,7 @@ function submitDownloadCommand(action, rawId, attemptId) {
         if ([401, 403, 404].includes(response.status)) { tagMutations.fence(id); return; }
         if (response.ok && body?.id === id) {
             if (commandNotices.size >= 128) commandNotices.delete(commandNotices.keys().next().value);
-            commandNotices.set(id, { attemptId: sourceAttempt, workerStatus: tagState.writer.confirmed(id)?.status, message: 'Request accepted. Worker status updates separately.' });
+            commandNotices.set(id, { attemptId: sourceAttempt, workerStatus: tagState.writer.confirmed(id)?.status, kind: entry.kind, message: 'Request accepted. Worker status updates separately.' });
             clearCompatibilityCommand(id);
             announceDownloadCommand(entry, 'Request accepted. Worker status updates separately.');
             for (const metrics of [downloadCommandMetrics, mutationMetrics]) { metrics.acknowledgements++; metrics.latestAcknowledgementMs = performance.now() - started; }
@@ -3552,13 +3593,16 @@ function finishRemovalPresentation(id, { announce = true, render = true } = {}) 
 function handleRemovalMutationEvent(event) {
     const entry = tagMutations.status(event.intentId);
     if (event.outcome === 'reconciliation') removalMutationMetrics.reconciliationReads++;
-    if (event.outcome === 'confirmed' && entry) finishRemovalPresentation(entry.targetId);
+    if (event.outcome === 'confirmed' && entry) {
+        finishRemovalPresentation(entry.targetId);
+        if (entry.value.scope === 'current-download-and-files' && attemptHistoryOpen) fetchAttemptHistory();
+    }
     else {
         refreshRemovalPresentations();
         if (entry?.viewToken === 'library-delete' && ['rejected', 'conflicted'].includes(event.outcome)) fetchHistory();
     }
 }
-function deleteDownload(rawId, { fromLibrary = false } = {}) {
+function deleteDownload(rawId, { fromLibrary = false, fromCurrent = false } = {}) {
     const id = String(rawId);
     closeAllMenus();
     const existing = removalIntent(id);
@@ -3583,11 +3627,13 @@ function deleteDownload(rawId, { fromLibrary = false } = {}) {
         announceTagStatus('Resolve pending changes before removing this entry.');
         return;
     }
+    if (fromCurrent && !window.confirm('Remove this download and delete its files? The History record will be kept.')) return;
+    const scope = fromCurrent ? 'current-download-and-files' : 'entry-and-files';
     const started = performance.now();
     removalPositions.set(id, historyPageItems.findIndex(info => String(info.id) === id));
     if (hasRemovalProtocol()) {
         const result = tagMutations.submit({
-            kind: 'entry.remove', targetId: id, value: { scope: 'entry-and-files' },
+            kind: 'entry.remove', targetId: id, value: { scope },
             viewToken: fromLibrary ? 'library-delete' : null,
         });
         if (!result.accepted) { removalPositions.delete(id); announceTagStatus(result.message || 'Removal could not be submitted.'); }
@@ -3598,7 +3644,7 @@ function deleteDownload(rawId, { fromLibrary = false } = {}) {
     }
     if (compatibilityRemovals.size + tagMutations.pending().length >= 128) { removalPositions.delete(id); announceTagStatus('Resolve existing requests before removing another entry.'); return; }
     const epoch = tagSessionEpoch;
-    const entry = { id: `legacy-removal-${id}`, targetId: id, kind: 'entry.remove', value: { scope: 'entry-and-files' }, status: 'sending', message: '', legacy: true, timers: [] };
+    const entry = { id: `legacy-removal-${id}`, targetId: id, kind: 'entry.remove', value: { scope }, status: 'sending', message: '', legacy: true, timers: [] };
     compatibilityRemovals.set(id, entry);
     const current = () => epoch === tagSessionEpoch && compatibilityRemovals.get(id) === entry && tagState.isAvailable(id);
     const unknown = () => {
@@ -3612,7 +3658,10 @@ function deleteDownload(rawId, { fromLibrary = false } = {}) {
     renderDownloadCollections();
     removalMutationMetrics.latestLocalFeedbackMs = Math.max(0, performance.now() - started);
     mutationMetrics.latestLocalFeedbackMs = removalMutationMetrics.latestLocalFeedbackMs;
-    apiFetch(`/api/remove/${encodeURIComponent(id)}`, { method: 'POST' }).then(async response => {
+    apiFetch(`/api/remove/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        ...(fromCurrent ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scope }) } : {}),
+    }).then(async response => {
         const body = await response.json().catch(() => null);
         if (!current()) return;
         if ([401, 403, 404].includes(response.status)) { tagMutations.fence(id); return; }
@@ -3621,6 +3670,7 @@ function deleteDownload(rawId, { fromLibrary = false } = {}) {
             tagMutations.fence(id, true);
             for (const metrics of [removalMutationMetrics, mutationMetrics]) { metrics.acknowledgements++; metrics.latestAcknowledgementMs = Math.max(0, performance.now() - started); }
             finishRemovalPresentation(id);
+            if (fromCurrent && attemptHistoryOpen) fetchAttemptHistory();
         } else if ([400, 409, 410, 413, 422, 429].includes(response.status)) {
             entry.status = 'rejected'; entry.message = `Removal refused. ${typeof body?.error === 'string' ? body.error : 'Review current eligibility before trying again.'}`;
             for (const metrics of [removalMutationMetrics, mutationMetrics]) metrics.rejectedOutcomes++;
@@ -5796,7 +5846,7 @@ function renderHistoryCard(info) {
                 </article>`;
 }
 
-function renderCurrentDownloadRow({ id, title, status, actions = '', details, feedback, waiting = false, submission = false, attributes = '' }) {
+function renderCurrentDownloadRow({ id, title, status = '', actions = '', details, feedback, waiting = false, submission = false, attributes = '' }) {
     const expanded = currentDownloadDisclosure.get(String(id)) ?? !waiting;
     const detailsId = `current-download-details-${id}`;
     const feedbackId = `current-download-feedback-${id}`;
@@ -5832,12 +5882,20 @@ function updateCurrentDownloadFeedback(row) {
     if (!text) button.setAttribute('aria-expanded', 'false');
 }
 
+function isWaitingDownload(info) {
+    return info.status === 'starting' && info.progress === 'Waiting for a download slot';
+}
+
 function renderCurrentDownload(info) {
     const id = info.id;
     const isRunning = RUNNING_STATUSES.has(info.status);
     const isPaused = info.status === 'paused';
     const isUpload = info.source_type === 'upload';
     const isStopped = TERMINAL_STATUSES.has(info.status);
+    const waiting = isWaitingDownload(info);
+    const canStart = !isUpload && (info.start_pending || (info.can_start ?? (waiting || isPaused && info.pause_releases_slot)));
+    const canPause = !isUpload && (info.pause_pending || (info.can_pause ?? (isRunning && !waiting && !info.browser_authenticated)));
+    const canRemoveCurrent = !isUpload && (isRunning || isPaused || isStopped && info.browser_authenticated);
 
     // URLs stay in data attributes and are read through dataset by the
     // delegated click handler. Putting them inside inline JavaScript would
@@ -5848,9 +5906,15 @@ function renderCurrentDownload(info) {
     let primary = '';
     const menuItems = [];
 
-    if (isRunning && (!isUpload || info.can_manage_upload !== false)) {
+    const primaryCommand = (command, className, label, icon) =>
+        `<button type="button" class="${className} icon-only" data-download-command="${command}" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="runCurrentDownloadCommand(event, this)" aria-label="${label}" title="${label}">${renderActionProgressIcon(icon, info)}</button>`;
+    if (canStart) {
+        primary = primaryCommand('start', 'continue-btn', 'Start download', 'i-play');
+    } else if (canPause) {
+        primary = primaryCommand('suspend', 'stop-btn', 'Pause download', 'i-pause');
+    } else if (isRunning && isUpload && info.can_manage_upload !== false) {
         primary = `<button class="stop-btn icon-only" data-download-command="stop" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="stopDownload('${id}', this.dataset.commandAttempt || null)" aria-label="Stop" title="Stop">${renderActionProgressIcon('i-pause', info)}</button>`;
-    } else if (isPaused) {
+    } else if (isPaused && !info.pause_releases_slot && !info.pause_pending) {
         primary = `<button class="continue-btn" data-download-command="unpause" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="unpauseDownload('${id}', this.dataset.commandAttempt || null)">${renderActionProgressIcon('i-play', info)}Resume</button>`;
     } else if (!isUpload && isStopped && info.browser_authenticated) {
         primary = '<span class="firefox-resend" title="Open the source page while signed in, then click the VDL Companion toolbar action.">Re-send from Firefox</span>';
@@ -5862,18 +5926,16 @@ function renderCurrentDownload(info) {
         menuItems.push(`<button data-url-action="open" ${urlData}><svg class="menu-icon"><use href="#i-external"/></svg>Open URL</button>`);
     }
 
-    if (isRunning && !isUpload) {
-        menuItems.push(`<button data-download-command="pause" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="pauseDownload('${id}', this.dataset.commandAttempt || null)"><svg class="menu-icon"><use href="#i-pause"/></svg>Pause</button>`);
-    }
-
-    if (isPaused) {
+    if (isPaused && isUpload) {
         menuItems.push(`<button data-download-command="stop" data-command-attempt="${escapeAttr(info.current_attempt_id || '')}" data-download-id="${escapeAttr(id)}" onclick="stopDownload('${id}', this.dataset.commandAttempt || null)"><svg class="menu-icon"><use href="#i-stop"/></svg>Stop</button>`);
     }
 
     if (!isUpload) {
         menuItems.push(`<button data-url-action="copy" ${urlData}><svg class="menu-icon"><use href="#i-copy"/></svg>Copy URL</button>`);
     }
-    if (isStopped) {
+    if (canRemoveCurrent) {
+        menuItems.push(`<button type="button" class="danger" data-entry-remove data-current-download-remove data-download-id="${escapeAttr(id)}"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Remove</button>`);
+    } else if (isStopped) {
         menuItems.push(`<button class="danger" data-entry-remove data-download-id="${escapeAttr(id)}" onclick="deleteDownload('${id}')"${removalBlocksWrites(id) ? ' disabled' : ''}><svg class="menu-icon"><use href="#i-trash"/></svg>Delete</button>`);
     }
 
@@ -5889,8 +5951,8 @@ function renderCurrentDownload(info) {
 
     const etaStr = isRunning ? formatEta(info.eta) : '';
     const downloadedPercent = itemProgressPercent(info);
-    const waiting = info.status === 'starting' && info.progress === 'Waiting for a download slot';
-    const workerStatusLabel = waiting ? info.progress : ({ starting: 'Starting', downloading: 'Downloading', paused: 'Paused', cancelled: 'Cancelled', interrupted: 'Interrupted' })[info.status];
+    const workerStatusLabel = (isUpload || isStopped)
+        ? ({ starting: 'Starting', downloading: 'Downloading', paused: 'Paused', cancelled: 'Cancelled', interrupted: 'Interrupted' })[info.status] : '';
     const downloadSummaryParts = [];
     if ((info.status === 'starting' && info.progress && !waiting)
             || ((isRunning || isPaused) && String(info.progress).startsWith('Stopping download;'))) {
@@ -5916,7 +5978,7 @@ function renderCurrentDownload(info) {
 
     return renderCurrentDownloadRow({
         id, title: info.title || filename || info.url || 'Download', waiting, actions,
-        status: `<span class="download-worker-status" title="${escapeAttr(workerStatusLabel)}">${escapeHtml(workerStatusLabel)}</span>`,
+        status: workerStatusLabel ? `<span class="download-worker-status" title="${escapeAttr(workerStatusLabel)}">${escapeHtml(workerStatusLabel)}</span>` : '',
         details: `${meta.length ? `<div class="meta">${meta.join('')}</div>` : ''}
             <div class="meta download-summary-row">
                 <span>${downloadSummaryParts.join(' &middot; ')}</span>
@@ -5925,6 +5987,11 @@ function renderCurrentDownload(info) {
         feedback: `${uploadStatusSlot(id)}${downloadCommandStatusSlot(id)}${removalStatusSlot(id)}`,
     });
 }
+
+document.addEventListener('click', event => {
+    const button = event.target.closest('[data-current-download-remove]');
+    if (button) deleteDownload(button.dataset.downloadId, { fromCurrent: true });
+});
 
 const DEFAULT_HISTORY_PAGE_SIZE = 10;
 const HISTORY_PAGE_SIZES = new Set([5, 10, 20, 50]);
@@ -5942,6 +6009,7 @@ let historyOrdering = 'favorites_first';
 let historyPageItems = [];
 let currentDownloadRows = [];
 const currentDownloadDisclosure = new Map();
+const currentDownloadStartClicks = new Map();
 let _renderedActiveIds = new Set();
 let _renderedHistoryIds = new Set();
 const pendingActiveAnimations = new Set();
@@ -5991,7 +6059,7 @@ function closeAttemptHistory() {
 function attemptRowHtml(info) {
     const statusLabels = {
         starting: 'Starting', downloading: 'Downloading', paused: 'Paused',
-        finished: 'Finished', error: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted',
+        finished: 'Finished', error: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted', removed: 'Removed',
     };
     const sourceLabels = { url: 'URL', companion: 'Companion', upload: 'Upload', mounted_import: 'Mounted import' };
     const active = ACTIVE_PROGRESS_STATUSES.has(info.status);
@@ -7030,6 +7098,9 @@ function renderCurrentDownloadRows(active = null) {
     const ids = new Set(rows.map(row => String(row.id)));
     for (const id of currentDownloadDisclosure.keys()) {
         if (!ids.has(id)) currentDownloadDisclosure.delete(id);
+    }
+    for (const id of currentDownloadStartClicks.keys()) {
+        if (!ids.has(id)) currentDownloadStartClicks.delete(id);
     }
     reconcileCards(list, rows, row => row.submission ? renderDownloadSubmissionRow(row.submission) : renderCurrentDownload(row), 'data-row-id');
     for (const row of list.children) updateCurrentDownloadFeedback(row);

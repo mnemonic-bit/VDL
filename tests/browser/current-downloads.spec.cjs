@@ -1,10 +1,17 @@
 const { test, expect } = require('@playwright/test');
 const { reset, seed, refresh, openCurrent, closeCurrent, openNewDownload } = require('./support.cjs');
 
-const waiting = 'Waiting for a download slot';
 const rowFor = (page, id) => page.locator(`#activeList [data-row-id="${id}"]`);
 const disclosure = row => row.getByRole('button', { name: /^(Expand|Collapse) / });
 const status = row => row.locator('.download-worker-status');
+const startButton = row => row.getByRole('button', { name: 'Start download', exact: true });
+const pauseButton = row => row.getByRole('button', { name: 'Pause download', exact: true });
+
+async function currentDownload(page, id) {
+    const response = await page.request.get('/api/current-downloads');
+    expect(response.ok()).toBe(true);
+    return (await response.json()).find(item => item.id === id);
+}
 
 async function holdDownloads(page) {
     expect((await page.request.post('/__test__/hold-downloads')).ok()).toBe(true);
@@ -23,6 +30,29 @@ test.afterEach(async ({ page }) => {
     await page.request.post('/__test__/release-downloads');
 });
 
+test('queued and running URL rows expose Start and Pause without routine text', async ({ page }) => {
+    expect((await page.request.post('/api/preferences', { data: { max_concurrent: 1 } })).ok()).toBe(true);
+    await holdDownloads(page);
+    const runningId = await submitUrl(page, 'https://fixture.invalid/running-controls', { title: 'Running Controls' });
+    const queuedId = await submitUrl(page, 'https://fixture.invalid/queued-controls', { title: 'Queued Controls' });
+    await openCurrent(page);
+    const running = rowFor(page, runningId);
+    const queued = rowFor(page, queuedId);
+    await expect(disclosure(queued)).toHaveAttribute('aria-expanded', 'false');
+    await expect(startButton(queued).locator('.action-progress-icon use')).toHaveAttribute('href', '#i-play');
+    await expect(pauseButton(running).locator('.action-progress-icon use')).toHaveAttribute('href', '#i-pause');
+    for (const row of [queued, running]) {
+        await expect(status(row)).toHaveCount(0);
+        await disclosure(row).click();
+        await expect(status(row)).toHaveCount(0);
+        await row.getByRole('button', { name: 'More actions' }).click();
+        await expect(row.getByRole('button', { name: 'Remove', exact: true })).toBeVisible();
+        await expect(row.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0);
+        await expect(row.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
+        await row.getByRole('button', { name: 'More actions' }).click();
+    }
+});
+
 test('per-host queue defaults follow admission and manual choices survive live updates', async ({ page }) => {
     expect((await page.request.post('/api/preferences', {
         data: { max_concurrent: 4, max_concurrent_per_host: 1 },
@@ -37,8 +67,8 @@ test('per-host queue defaults follow admission and manual choices survive live u
     await expect(admitted.locator('.download-summary-row')).toContainText('Waiting for media');
     await expect(disclosure(admitted)).toHaveAttribute('aria-expanded', 'true');
     await expect(disclosure(queued)).toHaveAttribute('aria-expanded', 'false');
-    await expect(status(queued)).toBeVisible();
-    await expect(status(queued)).toHaveText(waiting);
+    await expect(startButton(queued)).toBeVisible();
+    await expect(status(queued)).toHaveCount(0);
     await expect(queued.locator('.item-title')).toHaveText('Queued');
     await expect(disclosure(manual)).toHaveAttribute('aria-expanded', 'false');
 
@@ -46,8 +76,8 @@ test('per-host queue defaults follow admission and manual choices survive live u
     await openCurrent(page);
     await expect(disclosure(admitted)).toHaveAttribute('aria-expanded', 'true');
     await expect(disclosure(queued)).toHaveAttribute('aria-expanded', 'false');
-    await expect(status(queued)).toBeVisible();
-    await expect(status(queued)).toHaveText(waiting);
+    await expect(startButton(queued)).toBeVisible();
+    await expect(status(queued)).toHaveCount(0);
     await expect(queued.locator('.item-title')).toHaveText('Queued');
     await expect(disclosure(manual)).toHaveAttribute('aria-expanded', 'false');
     await disclosure(manual).click();
@@ -57,14 +87,14 @@ test('per-host queue defaults follow admission and manual choices survive live u
 
     // Admit both waiting jobs while each fake worker continues to hold its slot.
     expect((await page.request.post('/api/preferences', { data: { max_concurrent_per_host: 3 } })).ok()).toBe(true);
-    await expect(status(queued)).toHaveText('Starting');
+    await expect(pauseButton(queued)).toBeVisible();
     await expect(disclosure(queued)).toHaveAttribute('aria-expanded', 'true');
-    await expect(status(manual)).toHaveText('Starting');
+    await expect(pauseButton(manual)).toBeVisible();
     await expect(disclosure(manual)).toHaveAttribute('aria-expanded', 'false');
     await expect(disclosure(manual)).toBeFocused();
 
     await seed(page, { id: manualId, status: 'downloading', progress: '25%', downloaded_bytes: 25, total_bytes: 100 });
-    await expect(status(manual)).toHaveText('Downloading');
+    await expect(status(manual)).toHaveCount(0);
     await expect(disclosure(manual)).toHaveAttribute('aria-expanded', 'false');
     await expect(disclosure(manual)).toBeFocused();
     await closeCurrent(page);
@@ -80,12 +110,15 @@ test('per-host queue defaults follow admission and manual choices survive live u
 test('independent pointer and keyboard toggles keep long titles and actions on one line', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 720 });
     const title = 'A long download title '.repeat(15).trim();
-    await seed(page, { id: 'long-title', status: 'downloading', title, requested_format: 'best' });
+    await holdDownloads(page);
+    const activeId = await submitUrl(page, 'https://fixture.invalid/long-title', { title, format: 'best' });
+    await expect.poll(async () => (await currentDownload(page, activeId))?.progress).toBe('Waiting for media');
+    await seed(page, { id: activeId, status: 'downloading', title, requested_format: 'best' });
     const url = 'https://fixture.invalid/no-title';
     await seed(page, { id: 'source-fallback', status: 'cancelled', url });
     await seed(page, { id: 'filename-fallback', status: 'cancelled', file: true, name: 'fallback.mp4' });
     await openCurrent(page);
-    const first = rowFor(page, 'long-title');
+    const first = rowFor(page, activeId);
     const firstButton = disclosure(first);
     const second = rowFor(page, 'source-fallback');
     const secondButton = disclosure(second);
@@ -107,8 +140,7 @@ test('independent pointer and keyboard toggles keep long titles and actions on o
     await expect(arrow).toHaveCSS('transform', 'matrix(0, -1, 1, 0, 0, 0)');
 
     const line = [
-        firstButton, first.locator('.item-title'), status(first),
-        first.getByRole('button', { name: 'Stop', exact: true }),
+        firstButton, first.locator('.item-title'), pauseButton(first),
         first.getByRole('button', { name: 'More actions' }),
     ];
     const bounds = await first.boundingBox();
@@ -177,27 +209,28 @@ test('Current rows omit favorite and tag controls while Library retains their sa
     await expect(disclosure(current)).toHaveAttribute('aria-expanded', 'true');
 });
 
-test('a collapsed queue row keeps Stop feedback and recovery available', async ({ page }) => {
+test('a collapsed queue row keeps Start feedback available during recovery and slot release', async ({ page }) => {
     expect((await page.request.post('/api/preferences', { data: { max_concurrent: 1 } })).ok()).toBe(true);
     await holdDownloads(page);
-    await submitUrl(page, 'https://fixture.invalid/held-worker');
-    const id = await submitUrl(page, 'https://fixture.invalid/stop-queued');
+    const activeId = await submitUrl(page, 'https://fixture.invalid/held-worker');
+    await expect.poll(async () => (await currentDownload(page, activeId))?.progress).toBe('Waiting for media');
+    const id = await submitUrl(page, 'https://fixture.invalid/start-queued');
     const row = rowFor(page, id);
     await openCurrent(page);
     await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
 
     let release;
     const attempts = [];
-    await page.route(`**/api/stop/${id}`, async route => {
+    await page.route(`**/api/start/${id}`, async route => {
         attempts.push(route.request().postDataJSON());
         if (attempts.length > 1) return route.continue();
         await new Promise(resolve => { release = resolve; });
         return route.fulfill({ status: 500, json: {} });
     });
-    await row.getByRole('button', { name: 'Stop', exact: true }).click();
+    await startButton(row).click();
     const feedback = row.locator('.current-download-feedback-toggle');
     await expect(feedback).toBeVisible();
-    await expect(feedback).toContainText('Stopping');
+    await expect(feedback).toContainText('Requesting start');
     await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
     await expect.poll(() => Boolean(release)).toBe(true);
     release();
@@ -207,10 +240,87 @@ test('a collapsed queue row keeps Stop feedback and recovery available', async (
     await expect(recover).toBeVisible();
     await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
     await recover.click();
-    await expect(status(row)).toHaveText('Cancelled');
-    await expect(row.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
+    await expect(feedback).toContainText('Waiting for a download slot to be released');
+    await expect(startButton(row)).toBeDisabled();
+    await expect.poll(async () => (await currentDownload(page, activeId))?.pause_pending).toBe(true);
     expect(attempts).toHaveLength(2);
     expect(attempts[1]).toEqual(attempts[0]);
+
+    await page.request.post('/__test__/release-downloads');
+    const paused = rowFor(page, activeId);
+    await expect(startButton(paused)).toBeEnabled();
+    await expect(startButton(paused).locator('.action-progress-icon use')).toHaveAttribute('href', '#i-play');
+    await expect(status(paused)).toHaveCount(0);
+    await disclosure(paused).click();
+    await expect(status(paused)).toHaveCount(0);
+    await expect(paused.getByRole('button', { name: 'Pause download', exact: true })).toHaveCount(0);
+});
+
+test('a same-row double-click stays one action when Start becomes Pause between clicks', async ({ page }) => {
+    await page.route('**/api/events', route => route.abort());
+    await page.reload();
+    expect((await page.request.post('/api/preferences', { data: { max_concurrent: 1 } })).ok()).toBe(true);
+    await holdDownloads(page);
+    await submitUrl(page, 'https://fixture.invalid/double-click-holder');
+    const id = await submitUrl(page, 'https://fixture.invalid/double-click-queued');
+    const row = rowFor(page, id);
+    await refresh(page);
+    await openCurrent(page);
+    await expect.poll(() => page.evaluate(() => hasDownloadCommandProtocol('start'))).toBe(true);
+    const requests = [];
+    let revision;
+    await page.route(`**/api/start/${id}`, route => {
+        requests.push('start');
+        const payload = route.request().postDataJSON();
+        revision = String(BigInt(payload.expected_revision) + 1n);
+        return route.fulfill({ status: 202, json: {
+            id, command_revision: revision, current_attempt_id: payload.expected_attempt_id,
+            command: {
+                id: payload.client_mutation_id, action: 'download.start', source_attempt_id: payload.expected_attempt_id,
+                attempt_id: payload.expected_attempt_id, job_id: null, status: 'dispatched',
+            },
+            mutation: { id: payload.client_mutation_id, domain: 'download-command', revision, outcome: 'accepted' },
+        } });
+    });
+    await page.route(`**/api/suspend/${id}`, route => {
+        requests.push('suspend');
+        return route.fulfill({ status: 500, json: {} });
+    });
+    await page.route('**/api/current-downloads', async route => {
+        const response = await route.fetch();
+        const entries = await response.json();
+        // Make admission observable between two native pointer clicks.
+        const target = entries.find(entry => entry.id === id);
+        if (revision && target) Object.assign(target, {
+            status: 'downloading', progress: '25%', command_revision: revision, can_start: false, can_pause: true,
+        });
+        return route.fulfill({ response, json: entries });
+    });
+    await startButton(row).evaluate(button => {
+        window.currentPrimary = button;
+        window.currentPrimaryClicks = [];
+        button.addEventListener('click', event => {
+            window.currentPrimaryClicks.push([event.detail, button.dataset.downloadCommand]);
+        });
+    });
+    const now = new Date();
+    await page.clock.install({ time: now });
+    await page.clock.pauseAt(new Date(now.getTime() + 1000));
+    await startButton(row).click();
+    await expect.poll(() => requests).toEqual(['start']);
+    await refresh(page);
+    await expect(pauseButton(row)).toBeEnabled();
+    expect(await pauseButton(row).evaluate(button => button === window.currentPrimary)).toBe(true);
+    const box = await pauseButton(row).boundingBox();
+    await page.clock.runFor(200);
+    // Reproduce a browser that restarts the click count after reconciliation.
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    expect(await page.evaluate(() => window.currentPrimaryClicks)).toEqual([[1, 'start'], [1, 'suspend']]);
+    expect(await page.evaluate(id => downloadCommandIntents(id).length, id)).toBe(0);
+    expect(requests).toEqual(['start']);
+
+    await pauseButton(row).press('Enter');
+    await expect.poll(() => requests).toEqual(['start', 'suspend']);
 });
 
 for (const firstSignal of ['receipt', 'collection']) {
@@ -246,7 +356,7 @@ for (const firstSignal of ['receipt', 'collection']) {
         await disclosure(pending).click();
         await expect(option).toBeHidden();
         await expect(pendingStatus).toBeVisible();
-        await expect(pendingStatus).not.toContainText(waiting);
+        await expect(pendingStatus).not.toContainText('Waiting for a download slot');
         await expect.poll(() => Boolean(release)).toBe(true);
         const canonical = rowFor(page, accepted.id);
 
@@ -269,10 +379,10 @@ for (const firstSignal of ['receipt', 'collection']) {
             await refresh(page);
         } else {
             await refresh(page);
-            await expect(status(canonical)).toHaveText('Starting');
+            await expect(pauseButton(canonical)).toBeVisible();
             release();
         }
-        await expect(status(canonical)).toHaveText('Starting');
+        await expect(pauseButton(canonical)).toBeVisible();
         await expect(disclosure(canonical)).toHaveAttribute('aria-expanded', 'false');
         await expect(pending).toHaveCount(0);
     });

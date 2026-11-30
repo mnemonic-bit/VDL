@@ -20,8 +20,8 @@ for (const stage of [
         await openCurrent(page);
         const row = page.locator('[data-row-id="waiting-source"]');
         const summary = row.locator('.download-summary-row');
+        await expect(row.locator('.download-worker-status')).toHaveCount(0);
         if (stage === 'Waiting for a download slot') {
-            await expect(row.locator('.download-worker-status')).toHaveText(stage);
             await expect(summary).toBeHidden();
             await row.locator('.current-download-disclosure').click();
         } else {
@@ -29,7 +29,8 @@ for (const stage of [
         }
         await expect(summary).toContainText('Bytes downloaded: 0 B');
         await expect(summary).toContainText('Downloaded: —');
-        await expect(row.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
+        await row.getByRole('button', { name: 'More actions' }).click();
+        await expect(row.getByRole('button', { name: 'Remove', exact: true })).toBeEnabled();
     });
 }
 

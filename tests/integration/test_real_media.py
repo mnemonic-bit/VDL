@@ -306,6 +306,45 @@ class RealMediaIntegrationTest(AppCase):
             self.assertEqual(vdl.db_get_download(download_id)["status"], "finished")
         self.assertTrue(any(start > 0 for _path, start, _end in FixtureHandler.range_requests))
 
+    def test_pause_and_start_resume_partial_http_transfer_in_the_same_attempt(self):
+        slow_dir = os.path.join(self.temp_dir.name, 'slow')
+        os.mkdir(slow_dir)
+        shutil.copy2(self.media['combined'], os.path.join(slow_dir, 'combined.mp4'))
+        FixtureHandler.slow_chunk_delay = 0.04
+
+        with fixture_server(self.temp_dir.name) as server:
+            download_id = self.insert('pause-range', server.base_url + '/slow/combined.mp4')
+            vdl.enqueue_download(vdl.db_get_download(download_id)['url'], download_id)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                row = vdl.db_get_download(download_id)
+                if row['status'] == 'downloading' and row['downloaded_bytes']:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(row['status'], 'downloading')
+            self.assertGreater(row['downloaded_bytes'], 0)
+            with vdl.db() as conn:
+                attempt_id = conn.execute('SELECT id FROM download_attempts WHERE work_id = ?',
+                                          (download_id,)).fetchone()['id']
+
+            self.assertEqual(self.client.post(f'/api/suspend/{download_id}').status_code, 202)
+            self.wait_worker_stopped(download_id, timeout=10)
+            self.assertEqual(vdl.db_get_download(download_id)['status'], 'paused')
+            with vdl._worker_condition:
+                self.assertNotIn(download_id, vdl._worker_hosts)
+                self.assertFalse(any(job['id'] == download_id for job in vdl._worker_queue))
+
+            self.assertEqual(self.client.post(f'/api/start/{download_id}').status_code, 202)
+            self.wait_worker_stopped(download_id, timeout=10)
+            finished = vdl.db_get_download(download_id)
+            self.assertEqual(finished['status'], 'finished', finished['progress'])
+            self.assertTrue(os.path.isfile(finished['filename']))
+            with vdl.db() as conn:
+                attempts = conn.execute('SELECT id, status FROM download_attempts WHERE work_id = ?',
+                                        (download_id,)).fetchall()
+            self.assertEqual([(item['id'], item['status']) for item in attempts], [(attempt_id, 'finished')])
+        self.assertTrue(any(start > 0 for _path, start, _end in FixtureHandler.range_requests))
+
 
 if __name__ == "__main__":
     unittest.main()

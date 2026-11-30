@@ -1908,6 +1908,7 @@ details[open] > .history-summary::before { transform: rotate(90deg); }
 .current-download-summary .current-download-title { flex: 1 1 0; min-width: 2.5ch; margin: 0; padding: 0; }
 .current-download-status { flex: 0 1 auto; min-width: 0; max-width: 55%; color: var(--muted); font-size: .85rem; }
 .current-download-status:has(.current-download-feedback-toggle) { display: flex; align-items: center; gap: 4px; }
+.current-download-status:has(> .current-download-feedback-toggle:only-child[hidden]) { display: none; }
 .current-download-feedback-toggle {
     display: none;
     align-items: center;

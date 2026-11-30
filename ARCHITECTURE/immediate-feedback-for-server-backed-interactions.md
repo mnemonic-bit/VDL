@@ -304,10 +304,11 @@ establish and test it. Preserve connection-per-call/thread conventions.
 
 ### Download command acceptance and worker ownership
 
-The `download-command` domain registers pause, unpause, stop, retry, and resume
-as status-only intents. Its decimal-string command revision and current attempt
-identity form the conditional acceptance boundary. History submissions retain
-the clicked attempt identity rather than substituting the latest worker.
+The `download-command` domain registers pause, unpause, stop, retry, resume,
+start, and suspend as status-only intents. Its decimal-string command revision
+and current attempt identity form the conditional acceptance boundary. History
+submissions retain the clicked attempt identity rather than substituting the
+latest worker.
 Acknowledgements retire request delivery without projecting a worker transition
 or changing collection membership. Existing SSE reads reconcile actual progress.
 
@@ -324,6 +325,13 @@ Shared receipt pruning retains records still needed by active work.
 Worker cleanup and legacy Resume serialize flag ownership with the scheduler:
 old flags are cleared at handoff, and an unwinding worker cannot erase a pause
 accepted for its queued successor.
+
+Current Downloads sends Start and slot-releasing Pause through the `start` and
+`suspend` commands. Both preserve the current attempt. The scheduler releases
+both slots after the worker closes its files, and a suspended download stays
+paused until explicitly started. An accepted Start that needs another worker's
+slots takes priority over ordinary queue admission when those slots are released.
+[Bug 0102](../BUGS/bug-0102-current-downloads-status-and-queued-start.md)
 
 The existing coordinator serializes contradictory commands per work item. Stop
 can wait visibly behind a transmitted pause, including an unknown pause; only
@@ -456,6 +464,11 @@ shared quotas, retention, and serialized expired-absence finality. Legacy
 requests use the same server journal; unsupported clients retain conservative
 pending feedback without receipt replay. `VDL.removalMutationMetrics()` reports
 bounded content-free aggregates through the shared diagnostic seam.
+
+Current Downloads sends URL removal through the `current-download-and-files`
+scope. The server waits for worker shutdown before retiring files and records
+the latest attempt as Removed when it deletes the live download entry.
+[Bug 0102](../BUGS/bug-0102-current-downloads-status-and-queued-start.md)
 
 ### Bulk clear scope and child recovery
 
