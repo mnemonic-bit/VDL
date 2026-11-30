@@ -2728,11 +2728,7 @@ def _removal_matches(path, identity, *, pristine=False):
     return all(current[key] == identity[key] for key in keys)
 
 
-def _removal_artifacts_unchanged(row, artifacts):
-    captured = {
-        item['source']: {key: value for key, value in item['identity'].items() if key != 'digest'}
-        for item in artifacts
-    }
+def _removal_inventory(row):
     current = {}
     for path in _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True):
         path = os.path.abspath(path)
@@ -2740,7 +2736,90 @@ def _removal_artifacts_unchanged(row, artifacts):
             current[path] = _removal_stat_identity(os.lstat(path))
         except FileNotFoundError:
             continue
-    return current == captured
+    return current
+
+
+def _capture_removal_artifact(path):
+    # Symlinks themselves may be retired, never their targets.
+    if not _is_allowed_download_path(os.path.dirname(path)):
+        raise OSError('Cleanup directory is unavailable')
+    identity = _removal_identity(path)
+    prefix = os.path.join(os.path.dirname(path), '.vdl-remove-' + secrets.token_hex(16))
+    return {'source': path, 'anchor': prefix + '.anchor', 'retired': prefix + '.retired', 'identity': identity}
+
+
+def _removal_thumbnail_job(download_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT sequence, state, attempts, temporary_path FROM generated_assets "
+            "WHERE download_id=? AND kind='thumbnail' AND version=?",
+            (download_id, _THUMBNAIL_CACHE_VERSION),
+        ).fetchone()
+
+
+def _is_removal_asset_temporary(path, temporary):
+    return path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
+
+
+def _published_removal_thumbnail(row, thumbnail, job, captured, current):
+    if (thumbnail in captured or thumbnail not in current or current[thumbnail]['symlink']
+            or job is None or job['state'] not in ('queued', 'running')):
+        return False
+    published = _removal_thumbnail_job(row['id'])
+    if (published is None or published['sequence'] != job['sequence']
+            or published['state'] != 'ready' or not published['attempts']):
+        return False
+    expected = captured | {thumbnail: current[thumbnail]}
+    temporary = job['temporary_path']
+    for path in captured.keys() - current.keys():
+        if not temporary or not _is_removal_asset_temporary(path, temporary):
+            continue
+        # Publication moves the encoder output to the thumbnail path.
+        if all(captured[path][key] == current[thumbnail][key] for key in ('device', 'inode')):
+            del expected[path]
+    return current == expected
+
+
+@contextmanager
+def _lock_removal_inventory(assets, row, scope):
+    if scope == 'entry':
+        with assets.publication_lock:
+            yield [], True
+        return
+    paths = _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)
+    thumbnail = _thumbnail_path(row)
+    job = _removal_thumbnail_job(row['id'])
+    artifacts = {}
+    for path in sorted(paths):
+        path = os.path.abspath(path)
+        try:
+            artifacts[path] = _capture_removal_artifact(path)
+        except FileNotFoundError:
+            continue
+    captured = {
+        path: {key: value for key, value in item['identity'].items() if key != 'digest'}
+        for path, item in artifacts.items()
+    }
+
+    with assets.publication_lock:
+        current = _removal_inventory(row)
+        if current == captured or not _published_removal_thumbnail(row, thumbnail, job, captured, current):
+            yield list(artifacts.values()), current == captured
+            return
+
+    # Refresh the thumbnail once outside the lock. Keep the original media
+    # identity and require the whole inventory to match before admission.
+    thumbnail_matches = False
+    try:
+        artifact = _capture_removal_artifact(thumbnail)
+    except FileNotFoundError:
+        pass
+    else:
+        artifacts[thumbnail] = artifact
+        thumbnail_matches = all(artifact['identity'][key] == value for key, value in current[thumbnail].items())
+    with assets.publication_lock:
+        yield ([item for path, item in artifacts.items() if path in current],
+               thumbnail_matches and current == _removal_inventory(row))
 
 
 def _removal_phase(operation, phase):
@@ -3114,24 +3193,7 @@ def _prepare_removal_operation(operation, row, *, _bulk=None):
     try:
         if not stopping:
             _assert_no_pending_rename(row)
-        artifacts = []
-        if scope != 'entry':
-            for path in sorted(_download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)):
-                path = os.path.abspath(path)
-                # Symlinks themselves may be retired, never their targets.
-                if not _is_allowed_download_path(os.path.dirname(path)):
-                    raise OSError('Cleanup directory is unavailable')
-                try:
-                    identity = _removal_identity(path)
-                except FileNotFoundError:
-                    continue
-                prefix = os.path.join(os.path.dirname(path), '.vdl-remove-' + secrets.token_hex(16))
-                artifacts.append({'source': path, 'anchor': prefix + '.anchor', 'retired': prefix + '.retired', 'identity': identity})
-        # Hash files before taking the publication lock. A worker may have
-        # published a sidecar in the meantime, so verify the inventory under
-        # the lock before committing the journal and fencing this target.
-        with assets.publication_lock:
-            inventory_unchanged = scope == 'entry' or _removal_artifacts_unchanged(row, artifacts)
+        with _lock_removal_inventory(assets, row, scope) as (artifacts, inventory_unchanged):
             with _db_lock, db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 if stopping:
@@ -3180,8 +3242,7 @@ def _prepare_removal_operation(operation, row, *, _bulk=None):
                 for item in artifacts:
                     path = item['source']
                     if path != media_path and any(
-                        path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
-                        for temporary in temporary_paths
+                        _is_removal_asset_temporary(path, temporary) for temporary in temporary_paths
                     ):
                         item['asset_temporary'] = True
                 operation['artifacts'] = json.dumps(artifacts)

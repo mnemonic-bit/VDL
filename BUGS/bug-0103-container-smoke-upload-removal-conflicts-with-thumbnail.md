@@ -3,7 +3,8 @@
 **Severity:** Medium — the conflict can stop image validation before the
 restart and persistence checks and prevent the workflow from publishing the images.
 
-**Status:** Open. The removal conflict reproduced locally on commit
+**Status:** Fixed locally in version `1.0.9`. Hosted verification is pending.
+The removal conflict reproduced locally on commit
 `9d2f265` (VDL `1.0.7`) on 2026-11-29. The reporter identified the
 hosted failure as arm64 under QEMU. The run URL, commit, and HTTP response
 body are unavailable.
@@ -88,8 +89,38 @@ The local arm64 execution preflight returned
   the database row, and the filesystem.
 - **AC-2** Preserve conflict handling for an actual source-file replacement.
   Run the existing
-  [file-replacement regression](../tests/test_entry_removal.py#L323) and
+  [file-replacement regression](../tests/test_entry_removal.py) and
   verify that diagnostics for an unexpected smoke failure identify the
   request, status, and response error.
 - **AC-3** Verify that both image-validation steps complete in GitHub
   Actions and record the run URL and commit.
+
+### Fix and verification
+
+Removal refreshes the inventory once when the pending thumbnail job publishes
+a new JPEG during initial capture. Removal hashes that JPEG outside the asset
+publication lock and rechecks the full inventory before journaling. An
+inventoried worker temporary can disappear when its inode moves to the thumbnail
+path. A changed media identity still returns HTTP 409. The smoke check reports
+the request method, path, HTTP status, and response error.
+
+- `passed` — The upload-removal regression reproduced HTTP 409 on the
+  original code. The regression and the worker-temporary and media-replacement
+  cases passed with the fix. A loopback HTTP run with the smoke check's FFmpeg
+  fixture returned HTTP 200 after forced thumbnail publication and verified
+  that the SQLite row, MP4, and JPEG were removed.
+- `passed` — The existing file-replacement regression returned HTTP 409 and
+  preserved the replacement. A loopback HTTP 409 probe verified that the smoke
+  diagnostic included the request, status, and response error.
+- `passed` — The focused selections reported 180 Python tests, 47 Node
+  tests, and 10 media tests. The amd64 Podman build and shipping-container
+  smoke check exited with code 0.
+- `failed` — The focused Chromium run reported 110 passes and one timeout
+  opening Current Downloads in the Clear History case. The timed-out case
+  and the preceding Delete Library media case passed on a focused rerun and
+  on the unmodified baseline commit `fab539d`.
+- `passed` — `./tests/run-all.sh --unit` exited with code 0 on Python
+  3.12.14 with `TMPDIR=/dev/shm`. The gate reported 1,033 tests, 10 skips,
+  and 92.6% line coverage for `vdl.py`.
+- `not_run` — Hosted image validation requires a published revision. The
+  GitHub Actions run URL and tested commit are pending.

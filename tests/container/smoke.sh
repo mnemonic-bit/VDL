@@ -166,6 +166,7 @@ import subprocess
 import time
 import uuid
 import http.cookiejar
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -290,11 +291,19 @@ assert watched['source_type'] == 'upload', watched
 assert watched['resolution'] == '16p', watched
 assert watched['tags'] == ['First'], watched
 remove = urllib.request.Request(
-    f'http://127.0.0.1:5000/api/remove/{upload_id}',
+    f'{base_url}/api/remove/{upload_id}',
     data=b'',
     method='POST',
 )
-opener.open(remove, timeout=3).close()
+try:
+    opener.open(remove, timeout=3).close()
+except urllib.error.HTTPError as error:
+    with error:
+        body = error.read(4096).decode('utf-8', errors='replace').strip()
+    raise AssertionError(
+        f'{remove.get_method()} {remove.selector} returned HTTP {error.code}: '
+        f'{body or error.reason!r}'
+    ) from error
 PY
 
 # A source added after the startup snapshot must wait for a restart.

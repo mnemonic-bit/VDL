@@ -735,3 +735,99 @@ class EntryRemovalTest(AppCase):
         self.assertEqual(Path(item['retired']).read_bytes(), b'unrelated-hidden')
         self.assertEqual(self.operation(payload)['phase'], 'done')
         self.assertEqual(self.receipt(payload).status_code, 401)
+
+
+class UploadRemovalTest(AppCase):
+    def remove_upload_during_thumbnail_publication(self, *, capture_temporary=False, replace_media=None):
+        media = b'uploaded-video'
+        frame = b'\xff\xd8generated-thumbnail\xff\xd9'
+        start = self.client.post('/api/upload', json={'filename': 'Upload.mp4', 'filesize': len(media)})
+        self.assertEqual(start.status_code, 202, start.json)
+        upload_id = start.json['id']
+        with mock.patch.object(vdl, 'inspect_uploaded_video', return_value='720p'):
+            upload = self.client.put(f'/api/upload/{upload_id}', data=media,
+                                     content_type='application/octet-stream')
+        self.assertEqual(upload.status_code, 200, upload.json)
+        entry = vdl.db_get_download(upload_id)
+        self.assertEqual(entry['status'], 'finished')
+        source = Path(entry['filename'])
+        thumbnail = Path(vdl._thumbnail_path(entry))
+        self.assertEqual(source.read_bytes(), media)
+        self.assertFalse(thumbnail.exists())
+        assets = vdl._get_asset_queue()
+        capture_identity = vdl._removal_identity
+        encoding = threading.Event()
+        publish = threading.Event()
+        temporary = None
+        captured_temporary = False
+        published = False
+
+        def generate(_source, destination):
+            nonlocal temporary
+            temporary = Path(destination)
+            temporary.write_bytes(frame)
+            encoding.set()
+            return publish.wait(5)
+
+        def publish_after_capture(path):
+            nonlocal captured_temporary, published
+            identity = capture_identity(path)
+            if temporary is not None and path == str(temporary):
+                captured_temporary = True
+            if path == str(source) and not published:
+                # The inventory has already checked the absent dot-prefixed thumbnail.
+                worker = generation or pool.submit(assets._step_thumbnail)
+                publish.set()
+                self.assertTrue(worker.result(timeout=5))
+                self.assertTrue(thumbnail.is_file(), 'thumbnail publication did not complete')
+                self.assertEqual(thumbnail.read_bytes(), frame)
+                if replace_media is not None:
+                    replacement = Path(self.download_dir, 'Replacement.mp4')
+                    replacement.write_bytes(replace_media)
+                    os.replace(replacement, source)
+                published = True
+            return identity
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              mock.patch.object(vdl, 'generate_video_thumbnail', side_effect=generate),
+              mock.patch.object(vdl, '_removal_identity', side_effect=publish_after_capture)):
+            generation = pool.submit(assets._step_thumbnail) if capture_temporary else None
+            try:
+                if capture_temporary:
+                    self.assertTrue(encoding.wait(5), 'thumbnail encoding did not start')
+                response = self.client.post(f'/api/remove/{upload_id}')
+            finally:
+                publish.set()
+
+        self.assertTrue(published)
+        self.assertEqual(captured_temporary, capture_temporary)
+        self.assertFalse(temporary.exists())
+        return upload_id, source, thumbnail, response
+
+    def assert_upload_removed(self, upload_id, source, thumbnail, response):
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json, {'id': upload_id, 'message': 'Removed'})
+        self.assertIsNone(vdl.db_get_download(upload_id))
+        self.assertFalse(source.exists())
+        self.assertFalse(thumbnail.exists())
+
+    def test_finished_upload_removal_includes_thumbnail_published_during_inventory(self):
+        self.assert_upload_removed(*self.remove_upload_during_thumbnail_publication())
+
+    def test_finished_upload_removal_accounts_for_thumbnail_temporary_move(self):
+        result = self.remove_upload_during_thumbnail_publication(capture_temporary=True)
+        self.assert_upload_removed(*result)
+
+    def test_thumbnail_publication_does_not_hide_media_replacement(self):
+        replacement = b'replacement-media'
+        upload_id, source, thumbnail, response = self.remove_upload_during_thumbnail_publication(
+            replace_media=replacement,
+        )
+        self.assertEqual(response.status_code, 409, response.json)
+        self.assertEqual(response.json['error'], 'Files changed during removal; review the current state')
+        self.assertIsNotNone(vdl.db_get_download(upload_id))
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertTrue(thumbnail.is_file())
+        with vdl.db() as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM removal_operations WHERE target_id = ?',
+                                           (upload_id,)).fetchone())
