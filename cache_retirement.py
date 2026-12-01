@@ -42,7 +42,7 @@ class CacheRetirement:
 
     def discover(self, entry):
         """Checkpoint exact reserved legacy paths; never infer montage ownership."""
-        with self.q.publication_lock:
+        with self.q.publication_scope(entry['id']):
             resolved = self.q._resolve(entry['id'])
             if resolved is None:
                 return
@@ -70,7 +70,7 @@ class CacheRetirement:
 
     def replacement_ready(self, entry):
         """Publication resolves a missing replacement without delaying retirement."""
-        with self.q.publication_lock:
+        with self.q.publication_scope(entry['id']):
             resolved = self.q._resolve(entry['id'])
             if resolved is None:
                 return
@@ -78,7 +78,7 @@ class CacheRetirement:
                 conn.execute("UPDATE thumbnail_retirements SET retry_at=0,blocked_reason='' "
                              "WHERE download_id=? AND source=? AND blocked_reason='replacement_unavailable'",
                              (entry['id'], resolved[1]))
-            self.cleanup()
+        self.cleanup()
 
     def _unlink(self, row, entry, current):
         # Pin the directory before the final identity checks. A rename or
@@ -102,12 +102,12 @@ class CacheRetirement:
 
     def cleanup(self):
         """A bounded retry pass; the replacement and both identities must agree."""
-        with self.q.publication_lock:
-            with self.q.db() as conn:
-                rows = conn.execute('SELECT * FROM thumbnail_retirements WHERE retry_at<=? '
-                                    'ORDER BY retry_at,path LIMIT ?',
-                                    (self.q.clock(), self.q.BATCH_SIZE)).fetchall()
-            for row in rows:
+        with self.q.db() as conn:
+            rows = conn.execute('SELECT * FROM thumbnail_retirements WHERE retry_at<=? '
+                                'ORDER BY retry_at,path LIMIT ?',
+                                (self.q.clock(), self.q.BATCH_SIZE)).fetchall()
+        for row in rows:
+            with self.q.publication_scope(row['download_id']):
                 resolved = self.q._resolve(row['download_id'])
                 if resolved is None or resolved[1] != row['source']:
                     self._block(row, 'source_changed_or_missing')

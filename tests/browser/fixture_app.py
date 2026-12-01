@@ -17,6 +17,7 @@ from tests.support.fake_ytdlp import FakeYoutubeDL  # noqa: E402
 
 
 vdl.yt_dlp.YoutubeDL = FakeYoutubeDL
+vdl._extract_url_probe = lambda url, _timeout: vdl.url_probe.extract(url, {})
 vdl.ffprobe_resolution = lambda _path: "360p"
 # Most fixture rows contain dummy video bytes. Native extraction makes bulk
 # seeding depend on ffmpeg availability and CPU scheduling; the unit and media
@@ -134,23 +135,35 @@ def test_bulk_clear_failure():
 
 @vdl.app.route("/__test__/asset-hold/<kind>", methods=["GET", "POST", "DELETE"])
 def test_asset_hold(kind):
-    if kind not in ("removal", "montage"):
+    if kind not in ("removal", "montage", "publication"):
         return jsonify({"error": "Unknown asset hold"}), 404
     if request.method == "GET":
         hold = asset_holds.get(kind)
         return jsonify({"active": hold is not None and hold.active.is_set()})
     if request.method == "POST":
         asset_holds[kind] = AssetHold(request.get_json()["target"])
-        if kind == "montage":
-            vdl._get_asset_queue().generate = generate_test_asset
+        if kind in ("montage", "publication"):
+            queue = vdl._get_asset_queue()
+            queue.generate = generate_test_asset
+            if kind == "publication":
+                def sync_publication(path):
+                    hold = asset_holds.get("publication")
+                    if hold and os.path.basename(path).startswith(f".vdl_{hold.target}.preview-"):
+                        hold.wait()
+                    type(queue)._sync_file(path)
+
+                queue._sync_file = sync_publication
             vdl.start_asset_generation()
     else:
         hold = asset_holds.pop(kind, None)
         if hold:
             hold.release.set()
-        if kind == "montage":
+        if kind in ("montage", "publication"):
             vdl.stop_asset_generation()
-            vdl._get_asset_queue().generate = vdl._generate_asset
+            queue = vdl._get_asset_queue()
+            queue.generate = vdl._generate_asset
+            if kind == "publication" and "_sync_file" in vars(queue):
+                del queue._sync_file
     return jsonify({"ok": True})
 
 

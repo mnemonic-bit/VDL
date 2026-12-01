@@ -515,16 +515,19 @@ test('actual partial cleanup remains accepted and visible until explicit journal
     await expect(card(page, 'bulk-partial-blocked')).toBeVisible();
     expect((await page.request.get('/api/file/bulk-partial-good')).status()).toBe(404);
     await seed(page, { id: 'bulk-partial-later', status: 'finished' });
-    expect(receipts).toBe(0);
+    const initialReceipts = receipts;
     expect((await page.request.post('/__test__/bulk-clear-failure', { data: { id: 'bulk-partial-blocked', enabled: false } })).ok()).toBe(true);
     await action(page, 'library', 'check').click();
+    await expect.poll(() => receipts).toBeGreaterThan(initialReceipts);
+    await expect(status(page, 'library')).toContainText('1 pending');
+    expect(writes).toBe(1);
+    await action(page, 'library', 'replay').click();
     await expect(status(page, 'library')).toContainText(/2.*removed|removed.*2/i);
     await expect(status(page, 'library')).toContainText(/complete/i);
     await expect(card(page, 'bulk-partial-blocked')).toHaveCount(0);
     expect((await page.request.get('/api/file/bulk-partial-later')).ok()).toBe(true);
     expect((await historyItems(page)).length).toBe(3);
-    expect(writes).toBe(1);
-    expect(receipts).toBe(1);
+    expect(writes).toBe(2);
 });
 
 test('current access denial fences bulk recovery without claiming deletion or retrying', async ({ page }) => {

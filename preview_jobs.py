@@ -81,18 +81,30 @@ class PreviewJobs:
         conn.execute('INSERT INTO preview_queue(job_id,generation,priority) VALUES (?,?,?)',
                      (job['id'], job['generation'], priority))
 
-    def _adopt(self, conn, entry, source):
-        return self.q.maintenance.adopt_delivery(conn, entry, source)
+    def cached(self, resolved):
+        if resolved is None:
+            return None, []
+        entry, source = resolved
+        with self.q.db() as conn:
+            usable, legacy = self.q.maintenance._read_deliveries(conn, entry, source)
+        selected = self.q.maintenance._select(usable + legacy)
+        return selected if selected['available'] else None, legacy
 
     def request(self, entry, *, direct, authorize):
         download_id = entry['id']
         accepted = False
-        with self.q.db_lock, self.q.db() as conn:
-            if authorize is None:
-                resolved = self.q._resolve(download_id)
-            else:
+        if authorize is None:
+            resolved = self.q._resolve(download_id)
+        else:
+            with self.q.db() as conn:
                 entry = authorize(conn)
-                resolved = self.q._source(entry)
+            resolved = self.q._source(entry)
+        cache, legacy = self.cached(resolved)
+        with self.q.db_lock, self.q.db() as conn:
+            if authorize is not None:
+                current = authorize(conn)
+                if current['filename'] != entry['filename'] or current['status'] != entry['status']:
+                    return 'pending'
             if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
                             (download_id,)).fetchone():
                 return 'unavailable'
@@ -105,7 +117,7 @@ class PreviewJobs:
                 self.set_state(conn, download_id, state, None)
                 return state
             entry, source = resolved
-            cache = self._adopt(conn, entry, source)
+            self.q.maintenance._adopt_legacy(conn, entry, source, legacy)
             job = self._job(conn, download_id, source)
             if cache and cache['current']:
                 state = 'ready'
@@ -143,59 +155,64 @@ class PreviewJobs:
         return 'source_ineligible'
 
     def next(self):
-        """Select and claim the highest-priority eligible entry in one transaction."""
-        notifications = []
-        with self.q.publication_lock:
-            if self.q._shutdown:
-                return None, False, notifications
+        """Select work in priority order, then atomically claim the surviving job."""
+        if self.q._shutdown:
+            return None, False, []
+        with self.q.db_lock, self.q.db() as conn:
+            tasks = conn.execute(
+                "SELECT j.*, q.entry_id, q.generation AS queued_generation FROM preview_queue q "
+                "JOIN preview_jobs j ON j.id=q.job_id "
+                "WHERE j.generation<>q.generation OR j.state<>'queued' OR j.retry_at<=? "
+                "ORDER BY q.priority, CASE WHEN q.priority=1 THEN -q.entry_id ELSE q.entry_id END LIMIT ?",
+                (self.q.clock(), self.q.BATCH_SIZE),
+            ).fetchall()
+            for row in tasks:
+                if row['state'] == 'queued' and row['generation'] == row['queued_generation']:
+                    break
+                conn.execute('DELETE FROM preview_queue WHERE entry_id=?', (row['entry_id'],))
+            else:
+                return None, len(tasks) == self.q.BATCH_SIZE, []
+            task = dict(row, kind='montage')
+        download_id = task['download_id']
+        with self.q.publication_scope(download_id):
+            resolved = self.q._resolve(download_id)
+            reason = self._reason(download_id, resolved, task['source'])
+            cache, legacy = self.cached(resolved)
             with self.q.db_lock, self.q.db() as conn:
-                tasks = conn.execute(
-                    "SELECT j.*, q.entry_id, q.generation AS queued_generation FROM preview_queue q "
-                    "JOIN preview_jobs j ON j.id=q.job_id "
-                    "WHERE j.generation<>q.generation OR j.state<>'queued' OR j.retry_at<=? "
-                    "ORDER BY q.priority, CASE WHEN q.priority=1 THEN -q.entry_id ELSE q.entry_id END LIMIT ?",
-                    (self.q.clock(), self.q.BATCH_SIZE),
-                ).fetchall()
-                for row in tasks:
-                    if row['state'] == 'queued' and row['generation'] == row['queued_generation']:
-                        break
-                    conn.execute('DELETE FROM preview_queue WHERE entry_id=?', (row['entry_id'],))
-                else:
-                    return None, len(tasks) == self.q.BATCH_SIZE, notifications
-                task = dict(row, kind='montage')
-                resolved = self.q._resolve(task['download_id'])
-                reason = self._reason(task['download_id'], resolved, task['source'])
+                active = conn.execute("SELECT 1 FROM preview_jobs WHERE id=? AND generation=? AND state='queued'",
+                                      (task['id'], task['generation'])).fetchone()
+                if not active or self.q._shutdown:
+                    return None, True, []
+                if resolved:
+                    entry, source = resolved
+                    self.q.maintenance._adopt_legacy(conn, entry, source, legacy)
                 if reason:
-                    self.finish(conn, task, resolved, 'unavailable', reason)
-                    return None, True, [task['download_id']]
-                entry, source = resolved
-                cache = self._adopt(conn, entry, source)
+                    self.finish(conn, task, resolved, 'unavailable', reason, cache=cache)
+                    return None, True, [download_id]
                 if cache and cache['current']:
                     self.finish(conn, task, resolved, 'ready', '', cache=cache)
-                    return None, True, [task['download_id']]
+                    return None, True, [download_id]
                 if task['attempts'] >= 3:
                     self.finish(conn, task, resolved, 'failed', 'retries_exhausted', cache=cache)
-                    return None, True, [task['download_id']]
+                    return None, True, [download_id]
                 output = self.q.asset_path(entry, 'montage')
                 token = uuid.uuid4().hex
                 temporary = f'{output}.{token}.asset-tmp.mp4'
                 conn.execute("UPDATE preview_jobs SET state='generating',attempts=attempts+1,"
                              "token=?,temporary_path=? WHERE id=?", (token, temporary, task['id']))
-                self.set_state(conn, task['download_id'], 'generating', cache['version'] if cache else None)
+                self.set_state(conn, download_id, 'generating', cache['version'] if cache else None)
                 task.update(token=token, temporary_path=temporary, entry=entry,
                             attempts=task['attempts'] + 1)
-        return task, True, notifications
+        return task, True, []
 
-    def finish(self, conn, task, resolved, state, reason, *, cache=None, published=False, retry_at=0):
+    def finish(self, conn, task, resolved, state, reason, *, cache, published=False, retry_at=0):
         """Update ownership, the video summary, and the outcome log together."""
         conn.execute('UPDATE preview_jobs SET state=?,retry_at=?,reason=?,token=NULL,temporary_path=NULL WHERE id=?',
                      (state, retry_at, reason, task['id']))
         if resolved is None:
             self.set_state(conn, task['download_id'], 'unavailable', None)
         else:
-            entry, source = resolved
-            if cache is None:
-                cache = self._adopt(conn, entry, source)
+            _entry, source = resolved
             active = self._job(conn, task['download_id'], source)
             self.set_state(conn, task['download_id'], self.state(active, cache),
                            cache['version'] if cache else None)
@@ -204,14 +221,14 @@ class PreviewJobs:
         if published or state in ('failed', 'unavailable'):
             self.q.maintenance.log_outcome(conn, task, state, reason)
 
-    def failure(self, conn, task, resolved, reason, *, failed_at):
+    def failure(self, conn, task, resolved, reason, *, failed_at, cache):
         if reason == 'zero_excerpts' or reason.startswith('source_'):
-            self.finish(conn, task, resolved, 'unavailable', reason)
+            self.finish(conn, task, resolved, 'unavailable', reason, cache=cache)
         elif task['attempts'] >= 3:
-            self.finish(conn, task, resolved, 'failed', 'retries_exhausted')
+            self.finish(conn, task, resolved, 'failed', 'retries_exhausted', cache=cache)
         else:
             retry_at = failed_at + self.q.RETRY_DELAYS[task['attempts'] - 1]
-            self.finish(conn, task, resolved, 'queued', reason, retry_at=retry_at)
+            self.finish(conn, task, resolved, 'queued', reason, retry_at=retry_at, cache=cache)
 
     def owned(self, conn, task):
         return conn.execute("SELECT 1 FROM preview_jobs WHERE id=? AND token=? AND state='generating'",

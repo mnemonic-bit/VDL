@@ -721,6 +721,10 @@
                 {
                     "path": "vdl.py",
                     "scope": "summarize_formats, pick_best_format_id, _is_format_unavailable_error, _background_download"
+                },
+                {
+                    "path": "url_probe.py",
+                    "scope": "Deadline-bound yt-dlp extraction subprocess"
                 }
             ],
             "tests": {
@@ -1348,6 +1352,10 @@
                 {
                     "path": "vdl.py",
                     "scope": "Shared mutation payload validation, fingerprinting, receipts, and quotas"
+                },
+                {
+                    "path": "command_dispatch.py",
+                    "scope": "Durable command dispatch, conflict eligibility, worker capacity, and compatibility waits"
                 }
             ],
             "tests": {

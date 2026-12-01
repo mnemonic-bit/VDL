@@ -77,6 +77,44 @@ class DownloadCommandTest(AppCase):
             self.assertEqual(history['job_id'], first.json['job_id'])
             self.assertEqual(vdl.db_get_download(target)['status'], 'starting')
 
+    def test_async_retry_keeps_status_and_unrelated_dispatch_available(self):
+        target = self.terminal()
+        second = self.terminal('other')
+        payload = self.command(target)
+        entered, release = threading.Event(), threading.Event()
+        request_thread = threading.get_ident()
+        worker_threads = []
+        headers = {'X-VDL-Async': '1'}
+
+        def cleanup(*_args):
+            worker_threads.append(threading.get_ident())
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        with mock.patch.object(vdl, 'delete_download_artifacts', side_effect=cleanup), \
+                mock.patch.object(vdl, 'enqueue_download') as enqueue:
+            try:
+                reply = self.client.post(f'/api/retry/{target}', json=payload, headers=headers)
+                self.assertEqual(reply.status_code, 202)
+                self.assertTrue(entered.wait(2))
+                self.assertNotEqual(worker_threads, [request_thread])
+                status = self.client.get(reply.json['status_url'], headers=headers)
+                self.assertEqual(status.json['operation_status'], 'running')
+                self.assertEqual(status.json['operation_id'], reply.json['operation_id'])
+                self.assertEqual(self.client.get('/api/current-downloads').status_code, 200)
+                self.assertEqual(self.send('resume', second, self.command(second)).status_code, 202)
+                enqueue.assert_called_once_with('https://fixture.invalid/video', second)
+                replay = self.client.post(f'/api/retry/{target}', json=payload, headers=headers)
+                self.assertEqual(replay.json['operation_id'], reply.json['operation_id'])
+            finally:
+                release.set()
+                with vdl._download_dispatch_lock:
+                    futures = list(vdl._download_dispatch_futures.values())
+                for future in futures:
+                    future.result(timeout=5)
+            self.assertEqual(len(worker_threads), 1)
+            self.assertEqual(self.client.get(reply.json['status_url'], headers=headers).json['operation_status'], 'succeeded')
+
     def test_simultaneous_replay_dispatches_exactly_once(self):
         target = self.terminal()
         payload = self.command(target)

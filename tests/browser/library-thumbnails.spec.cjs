@@ -20,6 +20,13 @@ async function expectDecodedThumbnail(row) {
     ).toBe(1);
 }
 
+async function expectCompletedRemoval(page, removal) {
+    const acceptance = await removal;
+    expect(acceptance.status()).toBe(202);
+    const { status_url: statusUrl } = await acceptance.json();
+    await expect.poll(async () => (await page.request.get(statusUrl)).status()).toBe(200);
+}
+
 test.beforeEach(async ({ page }) => {
     await reset(page);
     await page.goto('about:blank');
@@ -51,7 +58,7 @@ test('a cached Library thumbnail loads while Delete is paused for another video'
         expect(await held.active()).toBe(true);
     } finally {
         await held.release();
-        expect((await removal).status()).toBe(200);
+        await expectCompletedRemoval(page, removal);
     }
     expect((await page.request.get(`/api/thumbnail/${target}`)).status()).toBe(404);
 });
@@ -97,7 +104,7 @@ test('a finished download publishes its thumbnail while Delete is paused for ano
         } finally {
             await held.release();
             await finishing;
-            expect((await removal).status()).toBe(200);
+            await expectCompletedRemoval(page, removal);
         }
     } finally {
         await generator.release();

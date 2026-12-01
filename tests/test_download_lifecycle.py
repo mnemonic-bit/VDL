@@ -454,9 +454,7 @@ class DownloadLifecycleTest(AppCase):
         responses = {}
 
         def post(name, path):
-            # Both routes now authorize and read under the file-operation lock.
-            # Contend at request entry; a barrier inside those serialized reads
-            # would require an impossible second reader and deadlock the test.
+            # Race admission before either request records ownership of the attempt.
             request_barrier.wait(timeout=2)
             responses[name] = clients[name].post(path).status_code
 
@@ -484,6 +482,7 @@ class DownloadLifecycleTest(AppCase):
             [
                 {"resume": 200, "remove": 409},
                 {"resume": 404, "remove": 200},
+                {"resume": 409, "remove": 200},
             ],
         )
         if responses["resume"] == 200:

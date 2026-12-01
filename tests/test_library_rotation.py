@@ -221,8 +221,9 @@ class LibraryRotationTest(AppCase):
         self.enable()
         self.enable(3)
         self.client.post('/api/preferences', json={'library_rotation_enabled': False})
-        self.assertEqual(subscriber.qsize(), 1)
-        self.assertEqual(subscriber.get_nowait(), ('change', {'reason': 'library_rotation'}))
+        events = [subscriber.get_nowait() for _ in range(subscriber.qsize())]
+        rotation_events = [event for event in events if event[1].get('reason') == 'library_rotation']
+        self.assertEqual(rotation_events, [('change', {'reason': 'library_rotation'})])
 
     def test_fisher_yates_uses_unbiased_bounded_choices(self):
         self.shuffle_patch.stop()

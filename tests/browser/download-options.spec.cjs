@@ -54,15 +54,20 @@ test('probe quality controls never emit NaN selectors', async ({ page }) => {
 });
 
 test('only the newest probe can update Options', async ({ page }) => {
-    await page.locator('#urlInput').fill('https://fixture.invalid/slow-probe-A');
-    await page.waitForRequest(request => request.url().endsWith('/api/probe'));
-    const slowProbe = page.waitForResponse(response => (
+    const slowAcceptance = page.waitForResponse(response => (
         response.url().endsWith('/api/probe')
         && response.request().postDataJSON().url.endsWith('/slow-probe-A')
     ));
+    await page.locator('#urlInput').fill('https://fixture.invalid/slow-probe-A');
+    const acknowledged = await slowAcceptance;
+    expect(acknowledged.status()).toBe(202);
+    const { operation } = await acknowledged.json();
+    expect(operation.status).toBe('accepted');
+    await expect(page.locator('#optionsContent')).toHaveAttribute('aria-busy', 'true');
     await page.locator('#urlInput').fill('https://fixture.invalid/fast-B');
     await expect(page.locator('#optionsFilename')).toHaveAttribute('placeholder', /fast-B/);
-    await slowProbe;
+    await expect.poll(async () => (await (await page.request.get(operation.status_url)).json()).operation.status)
+        .toBe('succeeded');
     await expect(page.locator('#optionsFilename')).toHaveAttribute('placeholder', /fast-B/);
 });
 

@@ -753,6 +753,12 @@
             dispatch(domainKey, targetId);
             return { accepted: true, intentId: intent.id };
         }
+        function replayAttempt(intent, capturedEpoch) {
+            update(intent, { status: 'sending', message: connectionAction(intent.kind) ? 'Checking the original revocation…' : bulkAction(intent.kind) ? 'Checking the original clear…' : removalAction(intent.kind) ? 'Checking the original removal…' : submissionAction(intent.kind) || commandAction(intent.kind) ? 'Checking the original request…' : 'Checking the original save…', delayed: false });
+            armWait(intent);
+            transmit(intent, capturedEpoch);
+        }
+
         async function recover(id, recoveryOptions = {}) {
             const intent = intents.get(id);
             if (!intent || intent.status !== 'unconfirmed' || !intent.attempt) return false;
@@ -763,11 +769,17 @@
             const work = (async () => {
                 try {
                     if (userAction(intent.kind) || connectionAction(intent.kind) || pairingAction(intent.kind) || intent.kind === 'visibility.set' || bulkAction(intent.kind) || removalAction(intent.kind) || uploadAction(intent.kind) || submissionAction(intent.kind) || commandAction(intent.kind)) emit(intent.kind, 'reconciliation', intent, now());
-                    const reply = await read({ url: `/api/mutations/${encodeURIComponent(intent.attempt.body.client_mutation_id)}`, method: 'GET' });
+                    const statusUrl = `/api/mutations/${encodeURIComponent(attempt.body.client_mutation_id)}`;
+                    const reply = await read({ url: statusUrl, method: 'GET' });
                     if (capturedEpoch !== epoch || intent.attempt !== attempt || !intents.has(id) || !state.isAvailable(intent.targetId)) return false;
                     if (!authorizedReply(reply, intent, true)) return false;
                     if (reply.status !== 404) {
                         finishReply(intent, reply, capturedEpoch);
+                        if (recoveryOptions.replay && intent.status === 'unconfirmed'
+                                && ['library.clear', 'entry.remove', 'rename.set'].includes(intent.kind)
+                                && reply.body?.operation_status === 'interrupted' && reply.body.status_url === statusUrl) {
+                            replayAttempt(intent, capturedEpoch);
+                        }
                         return intent.status === 'confirmed' || intent.status === 'rejected' || intent.status === 'conflicted';
                     }
                     if (reply.body?.error !== 'Mutation unavailable' || typeof reply.body.final !== 'boolean') return false;
@@ -803,9 +815,7 @@
                     const current = state.writer.confirmed(intent.targetId);
                     if (!userAction(intent.kind) && !connectionAction(intent.kind) && !bulkAction(intent.kind) && !removalAction(intent.kind) && !uploadAction(intent.kind) && !commandAction(intent.kind) && !['rename.set', 'playlist.create', 'download.submit'].includes(intent.kind) && current && BigInt(current[descriptor(intent).revision]) > BigInt(intent.attempt.body.expected_revision)) intent.safeToResolve = true;
                     if (recoveryOptions.replay && !reply.body?.final && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) <= 86400000) {
-                        update(intent, { status: 'sending', message: connectionAction(intent.kind) ? 'Checking the original revocation…' : bulkAction(intent.kind) ? 'Checking the original clear…' : removalAction(intent.kind) ? 'Checking the original removal…' : submissionAction(intent.kind) || commandAction(intent.kind) ? 'Checking the original request…' : 'Checking the original save…', delayed: false });
-                        armWait(intent);
-                        transmit(intent, capturedEpoch);
+                        replayAttempt(intent, capturedEpoch);
                     }
                     return false;
                 } catch (_) { return false; }

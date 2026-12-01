@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -58,9 +60,67 @@ class FormatContractTest(AppCase):
             def extract_info(self, _url, download=False):
                 return {"title": "fixture", "formats": FORMATS}
 
-        with mock.patch.object(vdl.yt_dlp, "YoutubeDL", Probe):
+        with (mock.patch.object(vdl.yt_dlp, "YoutubeDL", Probe),
+              mock.patch.object(vdl.url_probe, "extract_with_deadline",
+                                side_effect=lambda url, options, timeout: vdl.url_probe.extract(url, options))):
             response = self.client.post("/api/probe", json={"url": "https://fixture.invalid"})
         self.assertEqual(response.get_json()["resolutions"], ["720p", "360p"])
+
+    def test_async_probe_status_is_private_and_does_not_hold_media_reads(self):
+        entered = threading.Event()
+        release = threading.Event()
+        worker_threads = []
+        request_thread = threading.get_ident()
+        self.insert('probe-media')
+        self.finished_file('probe-media', data=b'readable')
+        vdl.db_create_user('probe-viewer', 'viewer-password', 'normal')
+        other = self.authenticated_client('probe-viewer', 'viewer-password')
+
+        def extract(_url, _deadline):
+            worker_threads.append(threading.get_ident())
+            entered.set()
+            release.wait(5)
+            return {'title': 'fixture', 'resolutions': ['720p'], 'containers': ['mp4'], 'formats': []}
+
+        headers = {'X-VDL-Async': '1'}
+        with (mock.patch.object(vdl, '_extract_url_probe', side_effect=extract),
+              mock.patch.object(vdl, 'PROBE_ACTIVE_PER_ACTOR', 1)):
+            try:
+                accepted = self.client.post('/api/probe', json={'url': 'https://fixture.invalid/private'}, headers=headers)
+                self.assertEqual(accepted.status_code, 202)
+                status_url = accepted.json['operation']['status_url']
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.client.get(status_url).json['operation']['status'], 'running')
+                self.assertEqual(other.get(status_url).status_code, 404)
+                overload = self.client.post('/api/probe', json={'url': 'https://fixture.invalid/other'}, headers=headers)
+                self.assertEqual(overload.status_code, 429)
+                started = time.monotonic()
+                self.assertEqual(self.client.get('/api/current-downloads').status_code, 200)
+                with self.client.get('/api/file/probe-media', headers={'Range': 'bytes=0-3'}) as media:
+                    self.assertEqual((media.status_code, media.data), (206, b'read'))
+                self.assertLess(time.monotonic() - started, 1)
+            finally:
+                release.set()
+            for _ in range(100):
+                outcome = self.client.get(status_url).json
+                if outcome['operation']['status'] != 'running':
+                    break
+                time.sleep(0.01)
+        self.assertEqual(outcome['operation']['status'], 'succeeded')
+        self.assertEqual(outcome['result']['title'], 'fixture')
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], request_thread)
+
+    def test_restart_records_ephemeral_probe_input_as_interrupted(self):
+        user_id = vdl.db_get_user_by_username('admin')['id']
+        with vdl.db() as conn:
+            conn.execute("INSERT INTO url_probes VALUES ('probe-id', ?, "
+                         "(SELECT session_version FROM users WHERE id=?), 'running', NULL, ?, ?)",
+                         (user_id, user_id, time.time(), time.time()))
+        vdl.init_db()
+        with mock.patch.object(vdl, '_extract_url_probe', side_effect=AssertionError('status started a probe')):
+            status = self.client.get('/api/probe/probe-id')
+        self.assertEqual(status.json['operation']['status'], 'interrupted')
 
     def test_combined_source_audio_selection_configures_audio_extraction(self):
         FakeYoutubeDL.reset()

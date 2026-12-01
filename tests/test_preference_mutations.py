@@ -199,16 +199,84 @@ class PreferenceMutationProtocolTest(AppCase):
         filename = self.finished_file('preferences_directory')
         folder = os.path.join(self.temp_dir.name, 'next', 'nested')
         payload = self.attempt({'download_dir': '  ' + folder + '  '})
-        original = vdl._write_preferences
         with mock.patch.object(vdl, '_write_preferences', side_effect=RuntimeError('crash before DB write')):
             with self.assertRaises(RuntimeError):
                 self.mutate(payload)
         self.assertTrue(os.path.isdir(folder))
         self.assertNotEqual(self.state().json['download_dir'], folder)
-        self.assertEqual(self.mutate(payload).json['values']['download_dir'], folder)
         with mock.patch.object(vdl, '_prepare_download_directory', side_effect=AssertionError('replay touched filesystem')):
-            self.assertEqual(self.mutate(payload).status_code, 200)
+            self.assertEqual(self.mutate(payload).status_code, 503)
+        fresh = self.attempt(payload['values'])
+        self.assertEqual(self.mutate(fresh).json['values']['download_dir'], folder)
+        with mock.patch.object(vdl, '_prepare_download_directory', side_effect=AssertionError('replay touched filesystem')):
+            self.assertEqual(self.mutate(fresh).status_code, 200)
         self.assertEqual(vdl.db_get_download('preferences_directory')['filename'], filename)
+
+    def test_async_directory_preparation_rechecks_revision_without_blocking_reads(self):
+        folder = os.path.join(self.temp_dir.name, 'queued')
+        payload = self.attempt({'download_dir': folder})
+        headers = {'X-VDL-Async': '1'}
+        waiting = threading.Event()
+        release = threading.Event()
+        request_thread = threading.get_ident()
+        worker_threads = []
+        prepare = vdl._prepare_download_directory
+
+        def prepare_directory(directory):
+            worker_threads.append(threading.get_ident())
+            waiting.set()
+            release.wait(5)
+            return prepare(directory)
+
+        with mock.patch.object(vdl, '_prepare_download_directory', side_effect=prepare_directory):
+            try:
+                accepted = self.client.post('/api/preferences', json=payload, headers=headers)
+                self.assertEqual(accepted.status_code, 202)
+                self.assertEqual(accepted.json['operation_status'], 'accepted')
+                self.assertTrue(waiting.wait(2))
+                status_url = accepted.json['status_url']
+                self.assertEqual(self.client.get(status_url).json['operation_status'], 'running')
+                replay = self.client.post('/api/preferences', json=payload, headers=headers)
+                self.assertEqual(replay.json['operation_id'], accepted.json['operation_id'])
+                self.assertEqual(self.state().json['download_dir'], self.download_dir)
+                # Change the revision while preparation still owns its worker.
+                self.assertEqual(self.client.post('/api/preferences', json={'theme': 'dark'}).status_code, 200)
+            finally:
+                release.set()
+            for _ in range(100):
+                status = self.client.get(status_url, headers=headers)
+                if status.status_code != 202:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(status.status_code, 409)
+        self.assertEqual(status.json['mutation']['outcome'], 'conflicted')
+        self.assertEqual(self.state().json['download_dir'], self.download_dir)
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], request_thread)
+
+    def test_restart_discovers_accepted_directory_job_without_a_wake(self):
+        folder = os.path.join(self.temp_dir.name, 'restarted')
+        payload = self.attempt({'download_dir': folder})
+        headers = {'X-VDL-Async': '1'}
+        with mock.patch.object(vdl._command_dispatcher, 'wake') as wake:
+            response = self.client.post('/api/preferences', json=payload, headers=headers)
+            self.assertEqual(response.status_code, 202)
+            status_url = response.json['status_url']
+            wake.reset_mock()
+            self.assertEqual(self.client.get(status_url).json['operation_status'], 'accepted')
+            wake.assert_not_called()
+        self.assertFalse(os.path.exists(folder))
+        with mock.patch.object(vdl, '_prepare_download_directory', wraps=vdl._prepare_download_directory) as prepare:
+            vdl.init_db()
+            for _ in range(100):
+                outcome = self.client.get(status_url, headers=headers)
+                if outcome.status_code != 202:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(outcome.json['operation_status'], 'succeeded')
+            self.assertEqual(outcome.json['values']['download_dir'], folder)
+            self.assertEqual(self.client.post('/api/preferences', json=payload, headers=headers).json, outcome.json)
+            prepare.assert_called_once_with(folder)
 
     def test_directory_rejections_hide_private_paths_and_do_not_change_values(self):
         before = self.state().json['values']
@@ -323,7 +391,7 @@ class PreferenceMutationProtocolTest(AppCase):
         for security_change in (True, False):
             with self.subTest(security_change=security_change):
                 client = self.authenticated_client()
-                payload = self.attempt({'theme': 'dark', 'download_dir': self.download_dir})
+                payload = self.attempt({'theme': 'dark', 'download_dir': os.path.join(self.temp_dir.name, 'changed')})
                 def change(updates):
                     original(updates)
                     with vdl._db_lock, vdl.db() as conn:
@@ -337,40 +405,37 @@ class PreferenceMutationProtocolTest(AppCase):
                 self.assertNotEqual(vdl.db_get_preferences()['theme'], 'dark')
                 self.client = self.authenticated_client()
 
-    def test_preflight_rechecks_expiry_shared_receipt_namespace_and_quotas(self):
+    def test_durable_preference_admission_reserves_namespace_and_quota(self):
         self.insert('preflight_metadata')
         other = self.authenticated_client()
         original = vdl._prepare_preference_directory
         for race in ('expiry', 'namespace', 'quota'):
             with self.subTest(race=race):
                 clock = [time.time()]
-                payload = self.attempt({'theme': 'dark'}, created=clock[0] - vdl.MUTATION_REPLAY_SECONDS + 1)
+                folder = os.path.join(self.temp_dir.name, race)
+                payload = self.attempt({'download_dir': folder}, created=clock[0] - vdl.MUTATION_REPLAY_SECONDS + 1)
+
                 def change(updates):
                     original(updates)
                     if race == 'expiry':
                         clock[0] += 2
-                    else:
-                        favorite = {
-                            'favorite': True, 'expected_revision': '0',
-                            'client_mutation_id': payload['client_mutation_id'] if race == 'namespace' else self.attempt()['client_mutation_id'],
-                        }
-                        self.assertEqual(other.post('/api/favorite/preflight_metadata', json=favorite).status_code, 200)
+                        return
+                    favorite = {
+                        'favorite': True, 'expected_revision': '0',
+                        'client_mutation_id': payload['client_mutation_id'] if race == 'namespace' else self.attempt()['client_mutation_id'],
+                    }
+                    reply = other.post('/api/favorite/preflight_metadata', json=favorite)
+                    self.assertEqual(reply.status_code, 409 if race == 'namespace' else 429)
+
+                with vdl.db() as conn:
+                    recent = conn.execute('SELECT COUNT(*) FROM mutation_receipts WHERE recorded_at > ?',
+                                          (clock[0] - 60,)).fetchone()[0]
                 with mock.patch.object(vdl.time, 'time', side_effect=lambda: clock[0]), \
-                        mock.patch.object(vdl, '_prepare_preference_directory', side_effect=change):
-                    if race == 'quota':
-                        with vdl.db() as conn:
-                            count = conn.execute('SELECT COUNT(*) FROM mutation_receipts').fetchone()[0]
-                        with mock.patch.object(vdl, 'MUTATION_ACTOR_MINUTE_LIMIT', count + 1):
-                            response = self.mutate(payload)
-                    else:
-                        response = self.mutate(payload)
-                self.assertEqual(response.status_code, {'expiry': 400, 'namespace': 409, 'quota': 429}[race])
-                self.assertNotEqual(self.state().json['theme'], 'dark')
-                if race != 'expiry':
-                    # Keep the next side-effect's favorite precondition simple.
-                    with vdl._db_lock, vdl.db() as conn:
-                        conn.execute("UPDATE downloads SET favorite = 0, favorite_revision = 0 WHERE id = 'preflight_metadata'")
-                        conn.execute("UPDATE downloads SET favorite_revision = 0 WHERE id = 'preflight_metadata'")
+                        mock.patch.object(vdl, '_prepare_preference_directory', side_effect=change), \
+                        mock.patch.object(vdl, 'MUTATION_ACTOR_MINUTE_LIMIT', recent + 1 if race == 'quota' else 100):
+                    response = self.mutate(payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(self.state().json['download_dir'], folder)
 
     def test_filesystem_scan_does_not_hold_database_write_serialization(self):
         self.insert('during_preference_scan')
@@ -409,7 +474,15 @@ class PreferenceMutationProtocolTest(AppCase):
             rotation = dict(conn.execute('SELECT * FROM library_rotation').fetchone())
             self.assertEqual(conn.execute('SELECT runtime_pending FROM preference_state').fetchone()[0], 1)
         timer = vdl._rotation_timer
-        self.receipt(payload)
+        with mock.patch.object(vdl, '_reconcile_preference_runtime', wraps=vdl._reconcile_preference_runtime) as reconcile:
+            self.receipt(payload)
+            reconcile.assert_not_called()
+        for _ in range(100):
+            with vdl.db() as conn:
+                pending = conn.execute('SELECT runtime_pending FROM preference_state').fetchone()[0]
+            if not pending:
+                break
+            time.sleep(0.02)
         self.assertIs(vdl._rotation_timer, timer)
         with vdl.db() as conn:
             self.assertEqual(dict(conn.execute('SELECT * FROM library_rotation').fetchone()), rotation)

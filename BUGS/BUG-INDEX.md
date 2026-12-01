@@ -546,6 +546,16 @@ validation under QEMU. A controlled amd64 reproduction returned 409 when
 thumbnail publication changed the artifact inventory during removal.
 The hosted response body is unavailable.
 
+Issue 104 tracks a preview queue that appears or remains stalled in History
+Logs. A controlled worker exit left 38 preview jobs waiting. A separate
+Chromium reproduction retained the same count after the queue had drained.
+The reported installation's trigger remains unconfirmed.
+
+Issue 105 tracks Library Delete restoring hidden tiles with recovery controls
+and holding up playback of unrelated videos. Chromium reproduced both
+symptoms. A process restart recovered the first journaled Delete and lost
+the second request while it was waiting for the same file-operation lock.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -651,6 +661,8 @@ The hosted response body is unavailable.
 - [Bug 0101 — Playwright tag-feedback tests match the History preview spinner](bug-0101-playwright-tag-feedback-matches-history-preview-spinner.md)
 - [Bug 0102 — Current Downloads shows routine status text and queued downloads lack Start](bug-0102-current-downloads-status-and-queued-start.md)
 - [Bug 0103 — Container smoke upload removal can conflict with thumbnail publication](bug-0103-container-smoke-upload-removal-conflicts-with-thumbnail.md)
+- [Bug 0104 — History Logs can show a preview queue that appears or remains stalled](bug-0104-preview-queue-can-appear-or-remain-stalled.md)
+- [Bug 0105 — Library Delete restores videos and blocks unrelated playback](bug-0105-library-delete-restores-tiles-and-blocks-playback.md)
 
 ## Accepted UI decisions
 

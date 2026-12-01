@@ -168,7 +168,7 @@ class AssetQueueTests(unittest.TestCase):
 
             def execute(self, sql, arguments=()):
                 if (sql.startswith("UPDATE generated_assets SET state='ready'")
-                        and arguments == (thumbnail_sequence,)
+                        and arguments[0] == thumbnail_sequence
                         and failure['remaining']):
                     failure['remaining'] -= 1
                     raise sqlite3.OperationalError('database is locked')

@@ -238,6 +238,43 @@ class AssetApiTest(AppCase):
         self.assertEqual(response.status_code, 304)
         response.close()
 
+    def test_cached_media_ranges_do_not_wait_for_filesystem_operation_locks(self):
+        self.finished_file(data=bytes(range(100)))
+        entry = vdl.db_get_download('test0001')
+        self.seed_preview(entry, bytes(range(100)))
+        with open(vdl._thumbnail_path(entry), 'wb') as stream:
+            stream.write(bytes(range(100)))
+        queue = vdl._get_asset_queue()
+
+        def ranged(route):
+            with self.client.get(f'/api/{route}/test0001', headers={'Range': 'bytes=10-19'}) as response:
+                return response.status_code, response.data
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with queue.publication_lock, vdl._file_operation_lock:
+                for route in ('file', 'thumbnail', 'preview'):
+                    with self.subTest(route=route):
+                        result = pool.submit(ranged, route).result(timeout=1)
+                        self.assertEqual(result, (206, bytes(range(10, 20))))
+
+    def test_open_range_keeps_its_bytes_during_removal_and_revocation(self):
+        vdl.db_create_user('range-viewer', 'viewer-password', 'normal')
+        viewer = self.authenticated_client('range-viewer', 'viewer-password')
+        data = bytes(range(256)) * 100
+        self.finished_file(data=data)
+        path = '/api/file/test0001'
+        headers = {'Range': 'bytes=10-20000'}
+        with viewer.get(path, headers=headers, buffered=False) as response:
+            self.assertEqual(response.status_code, 206)
+            endpoint, elapsed = vdl._media_first_reads[-1]
+            self.assertEqual(endpoint, 'stream_file')
+            self.assertGreaterEqual(elapsed, 0)
+            vdl.db_set_download_visibility('test0001', 'private')
+            self.assertEqual(viewer.get(path, headers=headers).status_code, 404)
+            self.assertEqual(self.client.post('/api/remove/test0001').status_code, 200)
+            self.assertEqual(response.data, data[10:20001])
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 404)
+
     def test_cached_montage_rechecks_visibility_before_opening_the_file(self):
         vdl.db_create_user('preview-viewer', 'viewer-password', 'normal')
         viewer = self.authenticated_client('preview-viewer', 'viewer-password')

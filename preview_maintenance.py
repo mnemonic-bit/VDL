@@ -17,6 +17,7 @@ class PreviewMaintenance:
                 version INTEGER NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
                 selected INTEGER NOT NULL DEFAULT 1, lease_until REAL NOT NULL DEFAULT 0,
                 cleanup_failed INTEGER NOT NULL DEFAULT 0, cleanup_retry_at REAL NOT NULL DEFAULT 0,
+                retiring INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(download_id,source,version,path)
             );
             CREATE INDEX IF NOT EXISTS preview_delivery_selection
@@ -35,8 +36,11 @@ class PreviewMaintenance:
                 message TEXT NOT NULL, data TEXT NOT NULL, counters TEXT NOT NULL
             );
         """)
-        if 'cleanup_retry_at' not in {row[1] for row in conn.execute('PRAGMA table_info(preview_deliveries)')}:
+        delivery_columns = {row[1] for row in conn.execute('PRAGMA table_info(preview_deliveries)')}
+        if 'cleanup_retry_at' not in delivery_columns:
             conn.execute('ALTER TABLE preview_deliveries ADD COLUMN cleanup_retry_at REAL NOT NULL DEFAULT 0')
+        if 'retiring' not in delivery_columns:
+            conn.execute('ALTER TABLE preview_deliveries ADD COLUMN retiring INTEGER NOT NULL DEFAULT 0')
         conn.execute('CREATE INDEX IF NOT EXISTS preview_cleanup_retry ON preview_deliveries(selected,cleanup_retry_at,lease_until)')
         if 'job_id' not in {row[1] for row in conn.execute('PRAGMA table_info(preview_publications)')}:
             conn.execute('ALTER TABLE preview_publications ADD COLUMN job_id INTEGER')
@@ -92,7 +96,7 @@ class PreviewMaintenance:
     def _verified_deliveries(self, source, deliveries):
         current = self.q.versions['montage']
         for row in deliveries:
-            if row['source'] != source or row['version'] > current:
+            if row['retiring'] or row['source'] != source or row['version'] > current:
                 continue
             try:
                 if (self.q.confined(row['path']) and self.q._nonempty(row['path'])
@@ -133,7 +137,8 @@ class PreviewMaintenance:
             elif has_current and not row['selected']:
                 continue
             return dict(available=True, current=row['version'] == current, version=row['version'],
-                        identity=row['identity'], path=row['path'])
+                        identity=row['identity'], path=row['path'], source=row['source'],
+                        file_identity=row['file_identity'])
         return {'available': False, 'current': False, 'identity': None}
 
     def delivery_metadata(self, entry, source, records, deliveries):
@@ -152,52 +157,73 @@ class PreviewMaintenance:
 
     def _adopt_legacy(self, conn, entry, source, legacy):
         for row in legacy:
+            if not conn.execute("SELECT 1 FROM generated_assets WHERE download_id=? AND kind='montage' "
+                                "AND version=? AND source=? AND state='ready'",
+                                (entry['id'], row['version'], source)).fetchone():
+                continue
             self.add_delivery(conn, entry, source, row['version'], row['path'], row['file_identity'], row['identity'])
             # A later file at the same path cannot reuse migrated provenance.
             conn.execute("DELETE FROM generated_assets WHERE download_id=? AND kind='montage' "
                          "AND version=? AND source=? AND state='ready'",
                          (entry['id'], row['version'], source))
 
-    def adopt_delivery(self, conn, entry, source):
-        """Persist provenance from legacy queue records on access."""
-        usable, legacy = self._read_deliveries(conn, entry, source)
-        self._adopt_legacy(conn, entry, source, legacy)
-        selected = self._select(usable + legacy)
-        return selected if selected['available'] else None
-
-    def delivery(self, entry, identity=None, lease=False):
+    def delivery(self, entry, identity=None, lease=False, *, authorize=None):
         empty = {'available': False, 'current': False, 'identity': None}
         resolved = self.q._resolve(entry['id'])
         if resolved is None:
             return empty
         entry, source = resolved
         with self.q.db() as conn:
+            conn.execute('BEGIN')
+            if authorize is not None:
+                authorize(conn)
             if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?', (entry['id'],)).fetchone():
                 return empty
             usable, legacy = self._read_deliveries(conn, entry, source)
+            expected_current = conn.execute(
+                'SELECT identity FROM preview_deliveries WHERE download_id=? AND source=? AND version=? '
+                'AND selected=1',
+                (entry['id'], source, self.q.versions['montage']),
+            ).fetchone()
         selected = self._select(usable + legacy, identity)
         if selected['available'] and (lease or legacy):
             with self.q.db_lock, self.q.db() as conn:
+                if authorize is not None:
+                    authorize(conn)
                 if conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?', (entry['id'],)).fetchone():
                     return empty
-                usable, legacy = self._read_deliveries(conn, entry, source)
                 self._adopt_legacy(conn, entry, source, legacy)
-                selected = self._select(usable + legacy, identity)
                 if legacy:
                     cache = self._select(usable + legacy)
                     self.q.previews.record_availability(conn, entry, source, cache if cache['available'] else None)
-                if selected['available'] and lease:
-                    conn.execute('UPDATE preview_deliveries SET lease_until=? WHERE identity=?',
-                                 (self.q.clock() + self.LEASE_SECONDS, selected['identity']))
+                if lease:
+                    now = self.q.clock()
+                    # Permit fallback after the current file went missing. A
+                    # newly published current delivery fences expired leases.
+                    missing_current = ''
+                    if (expected_current and not any(
+                            row['identity'] == expected_current['identity'] for row in usable)):
+                        missing_current = expected_current['identity']
+                    updated = conn.execute(
+                        'UPDATE preview_deliveries SET lease_until=MAX(lease_until,?) '
+                        'WHERE identity=? AND file_identity=? AND retiring=0 '
+                        'AND (selected=1 OR lease_until>? OR NOT EXISTS ('
+                        'SELECT 1 FROM preview_deliveries WHERE download_id=? AND source=? AND version=? '
+                        'AND selected=1 AND identity<>?))',
+                        (now + self.LEASE_SECONDS, selected['identity'], selected['file_identity'], now,
+                         entry['id'], source, self.q.versions['montage'], missing_current),
+                    ).rowcount
+                    if not updated:
+                        return empty
         return selected
 
     def cleanup(self):
         self.q.cache_retirement.cleanup()
-        with self.q.publication_lock:
-            with self.q.db() as conn:
-                rows = conn.execute('SELECT * FROM preview_deliveries WHERE selected=0 AND lease_until<=? '
-                                    'AND cleanup_retry_at<=? ORDER BY cleanup_retry_at,identity LIMIT ?', (self.q.clock(), self.q.clock(), self.q.BATCH_SIZE)).fetchall()
-            for row in rows:
+        with self.q.db() as conn:
+            rows = conn.execute('SELECT * FROM preview_deliveries WHERE selected=0 AND lease_until<=? '
+                                'AND cleanup_retry_at<=? ORDER BY cleanup_retry_at,identity LIMIT ?', (self.q.clock(), self.q.clock(), self.q.BATCH_SIZE)).fetchall()
+        for row in rows:
+            with self.q.publication_scope(row['download_id']):
                 entry = self.q.get_entry(row['download_id'])
                 replacement = self.delivery(entry) if entry else {'available': False}
                 if not replacement['available'] or not replacement['current']:
@@ -208,6 +234,14 @@ class PreviewMaintenance:
                         or row['path'] != expected
                         or os.path.realpath(row['path']) == os.path.realpath(entry['filename'])):
                     self._defer_cleanup(row)
+                    continue
+                with self.q.db_lock, self.q.db() as conn:
+                    # Fence lease renewal before unlinking, including after
+                    # a restart between removing the file and deleting the row.
+                    claimed = conn.execute('UPDATE preview_deliveries SET retiring=1 '
+                                           'WHERE identity=? AND selected=0 AND lease_until<=?',
+                                           (row['identity'], self.q.clock())).rowcount
+                if not claimed:
                     continue
                 try:
                     # A reused filename is no longer the artifact we own.
@@ -228,7 +262,7 @@ class PreviewMaintenance:
 
     def _defer_cleanup(self, row):
         with self.q.db_lock, self.q.db() as conn:
-            conn.execute('UPDATE preview_deliveries SET cleanup_retry_at=? WHERE identity=?',
+            conn.execute('UPDATE preview_deliveries SET retiring=0,cleanup_retry_at=? WHERE identity=?',
                          (self.q.clock() + self.COOLDOWN, row['identity']))
 
     def logs(self, *, page=1, page_size=50, text='', severity='', snapshot_id=None):

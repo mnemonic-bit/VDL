@@ -376,7 +376,7 @@ class EntryRemovalTest(AppCase):
             self.assertEqual(self.receipt(payload).status_code, 503)
             self.assertEqual(Path(item['retired']).read_bytes(), b'not-owned')
         os.unlink(item['retired'])
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_pending_removal_denies_new_cached_preview_reads_and_leases(self):
         entry = vdl.db_get_download('removeproto')
@@ -462,7 +462,7 @@ class EntryRemovalTest(AppCase):
         self.assertEqual(self.client.post('/api/retry/removeproto').status_code, 409)
         self.assertEqual(self.client.post('/api/resume/removeproto').status_code, 409)
         self.assertEqual(self.client.post('/api/library/clear').status_code, 500)
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_missing_media_is_allowed_without_touching_unrelated_files(self):
         os.unlink(self.source)
@@ -499,7 +499,7 @@ class EntryRemovalTest(AppCase):
                 self.assertIsNotNone(conn.execute('SELECT 1 FROM mutation_receipts WHERE mutation_id = ?', (payload['client_mutation_id'],)).fetchone())
         other = {'client_mutation_id': payload['client_mutation_id'], 'expected_revision': '0', 'favorite': True}
         self.assertEqual(self.client.post('/api/favorite/removeproto', json=other).status_code, 409)
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_expired_absence_finality_serializes_behind_admitted_filesystem_work(self):
         payload = self.attempt(created=time.time() - 24 * 3600 - 10)
@@ -524,7 +524,7 @@ class EntryRemovalTest(AppCase):
         with vdl.db() as conn:
             receipt = conn.execute('SELECT status FROM mutation_receipts WHERE mutation_id = ?', (payload['client_mutation_id'],)).fetchone()
             self.assertEqual(receipt['status'], 503)
-        result = self.receipt(payload)
+        result = self.mutate(payload)
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(self.mutate(payload).json, result.json)
 
@@ -560,7 +560,7 @@ class EntryRemovalTest(AppCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn(self.download_dir, str(response.json))
         self.assertIsNotNone(vdl.db_get_download('removeproto'))
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_unknown_fields_and_non_json_body_never_enter_legacy_removal(self):
         self.assertEqual(self.client.post('/api/remove/removeproto', json={'unexpected': True}).status_code, 400)
@@ -586,14 +586,14 @@ class EntryRemovalTest(AppCase):
                 'favorite': True, 'expected_revision': '0',
                 'client_mutation_id': str(int(time.time() * 1000)) + '-' + secrets.token_hex(16)})
         self.assertEqual(response.status_code, 429)
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_old_journal_completion_retains_new_terminal_receipt_for_full_retention(self):
         payload = self.attempt()
         self.crash(payload, 'prepared')
         with vdl._db_lock, vdl.db() as conn:
             conn.execute('UPDATE removal_operations SET recorded_at = ? WHERE mutation_id = ?', (time.time() - 3 * 24 * 3600, payload['client_mutation_id']))
-        result = self.receipt(payload)
+        result = self.mutate(payload)
         self.assertEqual(result.status_code, 200)
         with vdl._db_lock, vdl.db() as conn:
             vdl._prune_mutation_receipts(conn, time.time())
@@ -616,31 +616,169 @@ class EntryRemovalTest(AppCase):
         self.assertEqual(self.receipt(payload).status_code, 503)
         self.assertIsNotNone(vdl.db_get_download('removeproto'))
 
-    def test_expired_recovery_waits_behind_an_already_admitted_write(self):
+    def test_status_and_unrelated_rename_progress_during_removal(self):
+        self.finished_file('unrelated', 'Neighbor.mp4')
         payload = self.attempt()
-        clients = [self.authenticated_client(), self.authenticated_client()]
-        entered, release, lookup_started = threading.Event(), threading.Event(), threading.Event()
-        def checkpoint(phase, operation):
+        rename_revision = self.client.get('/api/downloads/unrelated/editable-state').json['rename_revision']
+        rename = {'client_mutation_id': str(int(time.time() * 1000)) + '-' + secrets.token_hex(16),
+                  'expected_revision': rename_revision, 'filename': 'Changed'}
+        held, release = threading.Event(), threading.Event()
+        threads = {}
+        headers = {'X-VDL-Async': '1'}
+
+        def checkpoint(phase, _operation):
             if phase == 'prepared':
-                entered.set()
+                threads['worker'] = threading.get_ident()
+                self.assertFalse(vdl.has_request_context())
+                held.set()
                 self.assertTrue(release.wait(5))
-        def lookup():
-            lookup_started.set()
-            return self.receipt(payload, clients[1])
-        now = time.time()
-        with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint), ThreadPoolExecutor(max_workers=2) as pool:
-            write = pool.submit(self.mutate, payload, clients[0])
-            self.assertTrue(entered.wait(5))
-            with mock.patch.object(vdl.time, 'time', return_value=now + vdl.MUTATION_REPLAY_SECONDS + 10):
-                recovery = pool.submit(lookup)
-                self.assertTrue(lookup_started.wait(5))
-                self.assertFalse(recovery.done())
+
+        original_admit = vdl._admit_removal_mutation
+
+        def admit(*args, **kwargs):
+            threads['request'] = threading.get_ident()
+            return original_admit(*args, **kwargs)
+
+        def bounded_request(path, data=None):
+            started = time.monotonic()
+            if data is None:
+                result = self.client.get(path, headers=headers)
+            else:
+                result = self.client.post(path, headers=headers, json=data)
+            self.assertLess(time.monotonic() - started, 1)
+            return result
+
+        with (mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint),
+              mock.patch.object(vdl, '_admit_removal_mutation', side_effect=admit)):
+            try:
+                deletion = bounded_request('/api/remove/removeproto', payload)
+                self.assertEqual(deletion.status_code, 202, deletion.json)
+                self.assertTrue(held.wait(2))
+                self.assertNotEqual(threads['request'], threads['worker'])
+                replay = bounded_request('/api/remove/removeproto', payload)
+                self.assertEqual(replay.json['operation_id'], deletion.json['operation_id'])
+                running = bounded_request(deletion.json['status_url'])
+                self.assertEqual(running.status_code, 202)
+                self.assertEqual(running.json['operation_status'], 'running')
+                self.assertEqual(bounded_request('/api/current-downloads').status_code, 200)
+                response = bounded_request('/api/rename/unrelated', rename)
+                self.assertEqual(response.status_code, 202, response.json)
+                deadline = time.monotonic() + 1
+                while response.status_code == 202 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    response = bounded_request(response.json['status_url'])
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['operation_status'], 'succeeded')
+                self.assertEqual(response.json['filename'], 'Changed.mp4')
+                self.assertTrue(Path(self.source).exists())
+            finally:
                 release.set()
-                first = write.result(5)
-                result = recovery.result(5)
-            self.assertEqual(first.status_code, 200, first.json)
-            self.assertEqual(result.status_code, 200, result.json)
-            self.assertEqual(result.json, first.json)
+        deadline = time.monotonic() + 3
+        finished = bounded_request(deletion.json['status_url'])
+        while finished.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            finished = bounded_request(deletion.json['status_url'])
+        self.assertEqual(finished.status_code, 200, finished.json)
+        self.assertFalse(Path(self.source).exists())
+
+    def test_startup_discovers_admitted_command_after_lost_wake(self):
+        payload = self.attempt()
+        headers = {'X-VDL-Async': '1'}
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            accepted = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+        self.assertEqual(accepted.status_code, 202)
+        receipt_url = accepted.json['status_url']
+        self.assertEqual(self.client.get(receipt_url, headers=headers).json['operation_status'], 'accepted')
+        self.assertTrue(Path(self.source).exists())
+
+        vdl.init_db()
+
+        deadline = time.monotonic() + 3
+        status = self.client.get(receipt_url, headers=headers)
+        while status.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.client.get(receipt_url, headers=headers)
+        self.assertEqual(status.status_code, 200, status.json)
+        self.assertEqual(status.json['operation_status'], 'succeeded')
+        replay = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+        self.assertEqual(replay.json, status.json)
+        self.assertFalse(Path(self.source).exists())
+        with vdl.db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM removal_operations').fetchone()[0], 1)
+
+    def test_admission_limit_rejects_before_recording_a_receipt(self):
+        self.finished_file('next', 'Next.mp4')
+        first, second = self.attempt(), self.attempt(target='next')
+        headers = {'X-VDL-Async': '1'}
+        held, release = threading.Event(), threading.Event()
+
+        def checkpoint(phase, _operation):
+            if phase == 'prepared':
+                held.set()
+                self.assertTrue(release.wait(5))
+
+        with (mock.patch.object(vdl.command_dispatch, 'ACTOR_LIMIT', 1),
+              mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint)):
+            try:
+                accepted = self.client.post('/api/remove/removeproto', json=first, headers=headers)
+                self.assertEqual(accepted.status_code, 202)
+                self.assertTrue(held.wait(2))
+                rejected = self.client.post('/api/remove/next', json=second, headers=headers)
+                self.assertEqual(rejected.status_code, 429)
+                self.assertEqual(rejected.json['code'], 'operation_limit')
+                self.assertEqual(self.receipt(second).status_code, 404)
+                self.assertIsNone(self.operation(second))
+            finally:
+                release.set()
+        deadline = time.monotonic() + 3
+        receipt = self.receipt(first)
+        while receipt.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            receipt = self.receipt(first)
+        self.assertEqual(receipt.status_code, 200)
+        self.assertEqual(self.mutate(second, target='next').status_code, 200)
+
+    def test_hardlink_alias_waits_for_the_owning_operation(self):
+        alias = Path(self.download_dir, 'Alias.mp4')
+        os.link(self.source, alias)
+        self.insert('alias')
+        vdl.db_update_download('alias', status='finished', filename=str(alias), output_dir=self.download_dir)
+        first, second = self.attempt(), self.attempt(target='alias')
+        headers = {'X-VDL-Async': '1'}
+        held, release = threading.Event(), threading.Event()
+
+        def checkpoint(phase, operation):
+            if phase == 'prepared' and operation['target_id'] == 'removeproto':
+                held.set()
+                self.assertTrue(release.wait(5))
+
+        with mock.patch.object(vdl, '_removal_checkpoint', side_effect=checkpoint):
+            try:
+                first_ack = self.client.post('/api/remove/removeproto', json=first, headers=headers)
+                self.assertEqual(first_ack.status_code, 202)
+                self.assertTrue(held.wait(2))
+                second_ack = self.client.post('/api/remove/alias', json=second, headers=headers)
+                self.assertEqual(second_ack.status_code, 202)
+                with self.client.session_transaction() as browser_session:
+                    key = (browser_session['user_id'], second['client_mutation_id'])
+                with vdl._command_dispatcher.condition:
+                    self.assertTrue(vdl._command_dispatcher.condition.wait_for(
+                        lambda: key in vdl._command_dispatcher.resolved, timeout=1,
+                    ))
+                queued = self.client.get(second_ack.json['status_url'], headers=headers)
+                self.assertEqual(queued.json['operation_status'], 'accepted')
+                self.assertEqual(alias.read_bytes(), b'admitted-media')
+            finally:
+                release.set()
+        for ack in (first_ack, second_ack):
+            deadline = time.monotonic() + 3
+            status = self.client.get(ack.json['status_url'], headers=headers)
+            while status.status_code == 202 and time.monotonic() < deadline:
+                time.sleep(0.01)
+                status = self.client.get(ack.json['status_url'], headers=headers)
+            self.assertEqual(status.json['operation_status'], 'succeeded', status.json)
+        self.assertFalse(Path(self.source).exists())
+        self.assertFalse(alias.exists())
 
     def test_rename_acknowledgement_supplies_immediately_usable_removal_generation(self):
         rename = self.client.post('/api/rename/removeproto', json={'filename': 'Renamed.mp4'})
@@ -667,17 +805,20 @@ class EntryRemovalTest(AppCase):
     def test_inaccessible_source_during_recovery_cannot_be_mistaken_for_absence(self):
         payload = self.attempt()
         self.crash(payload, 'anchored')
+        with mock.patch.object(vdl, '_recover_removal_operation') as recover:
+            self.assertEqual(self.receipt(payload).status_code, 503)
+            recover.assert_not_called()
         original = vdl.os.lstat
         def inaccessible(path, *args, **kwargs):
             if os.fspath(path) == self.source:
                 raise PermissionError('private source')
             return original(path, *args, **kwargs)
         with mock.patch.object(vdl.os, 'lstat', side_effect=inaccessible):
-            result = self.receipt(payload)
+            result = self.mutate(payload)
         self.assertEqual(result.status_code, 503)
         self.assertIsNotNone(vdl.db_get_download('removeproto'))
         self.assertEqual(Path(self.source).read_bytes(), b'admitted-media')
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_inaccessible_cleanup_cannot_publish_cleaned_or_confirm_file_removal(self):
         payload = self.attempt()
@@ -689,11 +830,11 @@ class EntryRemovalTest(AppCase):
                 raise PermissionError('private cleanup')
             return original(path, *args, **kwargs)
         with mock.patch.object(vdl.os, 'lstat', side_effect=inaccessible):
-            result = self.receipt(payload)
+            result = self.mutate(payload)
         self.assertEqual(result.status_code, 503)
         self.assertEqual(self.operation(payload)['phase'], 'done')
         self.assertEqual(Path(retired).read_bytes(), b'admitted-media')
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_startup_cleans_only_committed_owned_bytes_after_actor_revocation_or_deletion(self):
         for action in ('revoked', 'deleted'):

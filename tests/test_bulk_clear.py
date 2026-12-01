@@ -226,7 +226,7 @@ class BulkClearTest(AppCase):
         self.assertNotIn('/private', str(result.json))
         self.assertFalse(os.path.exists(other))
         survivor = self.finished_file('survivor', 'Survivor.mp4')
-        result = self.receipt(payload)
+        result = self.mutate(payload)
         self.assert_counts(result, total=2, removed=2, pending=0)
         self.assertTrue(os.path.exists(survivor))
 
@@ -274,7 +274,7 @@ class BulkClearTest(AppCase):
         with mock.patch.object(vdl, 'MUTATION_ACTOR_MINUTE_LIMIT', 2):
             result = self.mutate(payload)
         self.assert_counts(result, total=2, removed=1, pending=1)
-        self.assert_counts(self.receipt(payload), total=2, removed=2, pending=0)
+        self.assert_counts(self.mutate(payload), total=2, removed=2, pending=0)
 
     def test_admission_quota_is_correlated_and_has_no_side_effect_or_eviction(self):
         payload = self.attempt()
@@ -295,7 +295,7 @@ class BulkClearTest(AppCase):
             with vdl._db_lock, vdl.db() as conn:
                 vdl._prune_mutation_receipts(conn, later)
                 self.assertIsNotNone(conn.execute('SELECT 1 FROM mutation_receipts WHERE mutation_id=?', (payload['client_mutation_id'],)).fetchone())
-            result = self.receipt(payload)
+            result = self.mutate(payload)
         self.assert_counts(result, total=1, removed=1, pending=0)
         self.assertFalse(os.path.exists(self.source))
 

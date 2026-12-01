@@ -1,5 +1,7 @@
 import os
+import threading
 import unittest
+from unittest import mock
 from urllib.parse import quote
 
 import vdl
@@ -7,6 +9,27 @@ from tests.support.app_case import AppCase
 
 
 class PlaybackTest(AppCase):
+    def test_async_catalog_uses_recorded_readiness_while_eligibility_refresh_waits(self):
+        self.finished_file('catalog')
+        entered, release = threading.Event(), threading.Event()
+
+        def scan(_database):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        with mock.patch.object(vdl, '_refresh_library_eligibility', side_effect=scan), \
+                mock.patch.object(vdl.AssetQueue, '_source', side_effect=AssertionError('request resolved an asset path')):
+            try:
+                response = self.client.get('/api/library-catalog', headers={'X-VDL-Async': '1'})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([item['id'] for item in response.json], ['catalog'])
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(response.json[0]['assets']['thumbnail'], 'queued')
+            finally:
+                release.set()
+                if vdl._library_eligibility_refresh is not None:
+                    vdl._library_eligibility_refresh.result(timeout=5)
+
     def test_quality_classification_uses_compact_standard_tiers(self):
         cases = {
             "7680x4320": "8k",

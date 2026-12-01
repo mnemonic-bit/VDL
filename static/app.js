@@ -513,6 +513,11 @@ function hideServerStatus(source = 'events') {
 }
 
 async function apiFetch(url, options) {
+    if (tagCapabilities?.async_operations === 1 && /^\/api\/(library(?:-catalog)?|playback-sessions)(?:[/?]|$)/.test(url)) {
+        const headers = new Headers(options?.headers);
+        headers.set('X-VDL-Async', '1');
+        options = { ...options, headers };
+    }
     const authEpoch = tagSessionEpoch;
     const safeRead = (options?.method || 'GET').toUpperCase() === 'GET';
     try {
@@ -767,6 +772,42 @@ function recordUploadOutcome(upload, outcome, startedAt) {
     }
 }
 
+const operationStatusWaiters = new Set();
+
+function waitForOperationChange() {
+    return new Promise(resolve => {
+        const wake = () => {
+            operationStatusWaiters.delete(wake);
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(wake, 500);
+        operationStatusWaiters.add(wake);
+    });
+}
+
+async function checkUploadProcessing(upload) {
+    for (let attempt = 0; attempt < 120 && uploadIsCurrent(upload) && !upload.settled; attempt++) {
+        await waitForOperationChange();
+        if (!uploadIsCurrent(upload) || upload.settled) return;
+        try {
+            const response = await apiFetch(`/api/upload/${encodeURIComponent(upload.info.id)}/status`, {
+                headers: { 'X-VDL-Async': '1' },
+            });
+            if (!uploadIsCurrent(upload)) return;
+            if (response.status === 401) { resetTagSession(); return; }
+            if (response.status === 403 || response.status === 404) { tagMutations.fence(upload.info.id); return; }
+            if (response.ok && acceptUploadReply(upload, await response.json())) renderDroppedUploads();
+        } catch (_) {
+            // The authorized status remains available after transient failures.
+        }
+    }
+    if (uploadIsCurrent(upload) && !upload.settled) {
+        upload.unknown = true;
+        renderDroppedUploads();
+    }
+}
+
 function transferDroppedVideo(id, file) {
     const upload = droppedUploads.get(String(id));
     if (!upload || !uploadIsCurrent(upload) || activeUploadRequests.has(String(id))) return Promise.reject(new Error('Upload transfer is unavailable'));
@@ -777,6 +818,7 @@ function transferDroppedVideo(id, file) {
         const current = () => uploadIsCurrent(upload) && activeUploadRequests.get(String(id)) === request;
         request.open('PUT', '/api/upload/' + encodeURIComponent(id));
         request.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+        if (upload.protocol && tagCapabilities?.async_operations === 1) request.setRequestHeader('X-VDL-Async', '1');
         request.upload.onprogress = event => {
             if (!current() || upload.stopRequested) return;
             upload.info.downloaded_bytes = event.loaded;
@@ -799,9 +841,25 @@ function transferDroppedVideo(id, file) {
             try { data = JSON.parse(request.responseText || '{}'); } catch (_) { /* A malformed acknowledgement leaves publication unknown. */ }
             if (request.status === 401) { resetTagSession(); resolve(null); return; }
             if (request.status === 403 || request.status === 404) { tagMutations.fence(String(id)); resolve(null); return; }
+            if ([429, 503].includes(request.status) && data?.code === 'upload_transfer_capacity') {
+                // Capacity rejection happens before the transfer claim, so the file can be sent again.
+                upload.transferStarted = false;
+                upload.phase = 'registered';
+                upload.capacityRetries = (upload.capacityRetries || 0) + 1;
+                if (upload.capacityRetries <= 6) {
+                    setTimeout(() => beginDroppedTransfer(upload), upload.capacityRetries * 1000);
+                } else {
+                    upload.unknown = true;
+                }
+                resolve(data);
+                return;
+            }
             if (upload.protocol) {
                 if (!acceptUploadReply(upload, data)) { recordUploadOutcome(upload, 'unconfirmed', sentAt); upload.unknown = true; }
-                else recordUploadOutcome(upload, 'confirmed', sentAt);
+                else {
+                    recordUploadOutcome(upload, 'confirmed', sentAt);
+                    if (request.status === 202 && data?.operation_id === id) checkUploadProcessing(upload);
+                }
             } else if (request.status >= 200 && request.status < 300 && data?.id === id) {
                 upload.phase = 'published'; upload.settled = true; upload.file = null;
                 recordUploadOutcome(upload, 'confirmed', sentAt);
@@ -1525,6 +1583,7 @@ let probeTimeout;
 // checks keep those callbacks from restoring options for an obsolete input.
 let probeGeneration = 0;
 let probeState = 'empty';
+let probeStatusWait = null;
 let probedUrl = '';
 let probedTitle = '';
 let downloadDraftGeneration = 0;
@@ -1575,6 +1634,7 @@ function invalidateProbe(state = 'empty') {
     downloadRestoredOptions = null;
     clearTimeout(probeTimeout);
     probeGeneration += 1;
+    probeStatusWait?.wake();
     probedUrl = '';
     resetOptions(state);
 }
@@ -1684,6 +1744,43 @@ document.getElementById('optionsRetry').addEventListener('click', () => {
     scheduleProbe(urlInput.value.trim(), 0);
 });
 
+async function readProbeResult(response, isCurrent) {
+    if (!response.ok) throw new Error('Probe failed');
+    let body = await response.json();
+    if (response.status !== 202) return body;
+
+    const id = body?.operation?.id;
+    const statusUrl = body?.operation?.status_url;
+    if (typeof id !== 'string' || statusUrl !== '/api/probe/' + encodeURIComponent(id)) {
+        throw new Error('Invalid probe acknowledgement');
+    }
+    const deadline = Date.now() + 45000;
+    while (isCurrent() && Date.now() < deadline) {
+        const status = await apiFetch(statusUrl);
+        if (!status.ok) throw new Error('Probe status unavailable');
+        body = await status.json();
+        if (body.operation?.id !== id) throw new Error('Invalid probe identity');
+        if (body.operation.status === 'succeeded') return body.result;
+        if (!['accepted', 'running'].includes(body.operation.status)) throw new Error('Probe failed');
+        if (!isCurrent()) return null;
+
+        await new Promise(resolve => {
+            const wait = {
+                id,
+                wake() {
+                    clearTimeout(timer);
+                    if (probeStatusWait === wait) probeStatusWait = null;
+                    resolve();
+                },
+            };
+            const timer = setTimeout(wait.wake, 350);
+            probeStatusWait = wait;
+        });
+    }
+    if (isCurrent()) throw new Error('Probe status deadline elapsed');
+    return null;
+}
+
 function probeVideoUrl(url, generation) {
     const isCurrent = () => generation === probeGeneration
         && url === urlInput.value.trim();
@@ -1691,13 +1788,13 @@ function probeVideoUrl(url, generation) {
 
     apiFetch('/api/probe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url })
+        headers: {
+            'Content-Type': 'application/json',
+            ...(tagCapabilities?.async_probe === 1 ? { 'X-VDL-Async': '1' } : {}),
+        },
+        body: JSON.stringify({ url })
     })
-    .then(res => {
-        if (!res.ok) throw new Error('Probe failed');
-        return res.json();
-    })
+    .then(response => readProbeResult(response, isCurrent))
     .then(data => {
         if (!isCurrent()) return;
         if (!data || typeof data !== 'object' || Array.isArray(data)
@@ -1862,14 +1959,31 @@ const tagMutations = VDL.createMutations({
             if (url.startsWith('/api/playlists') || [...playlistSubmissions.values(), ...playlistActions.values()].some(entry => entry.mutationId && url.endsWith(entry.mutationId))) playlistMutationMetrics.reconciliationReads++;
             if (url === '/api/preferences' || (preferenceSubmission?.mutationId && url === `/api/mutations/${encodeURIComponent(preferenceSubmission.mutationId)}`)) preferenceMutationMetrics.reconciliationReads++;
         }
-        const response = await apiFetch(url, {
-            method,
-            ...(body === undefined ? {} : {
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            }),
+        const actorEpoch = tagSessionEpoch;
+        const asynchronous = tagCapabilities?.async_operations === 1;
+        const headers = {};
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+        if (asynchronous) headers['X-VDL-Async'] = '1';
+        let response = await apiFetch(url, {
+            method, headers,
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
-        return { status: response.status, body: await response.json().catch(() => null) };
+        let result = await response.json().catch(() => null);
+        const statusUrl = body?.client_mutation_id
+            ? `/api/mutations/${encodeURIComponent(body.client_mutation_id)}`
+            : url;
+        const pending = () => response.status === 202 && result?.status_url === statusUrl
+            && ['accepted', 'running'].includes(result?.operation_status)
+            && !['download-submission', 'download-command'].includes(result?.mutation?.domain);
+        for (let attempt = 0; asynchronous && pending() && attempt < 120; attempt++) {
+            await waitForOperationChange();
+            if (actorEpoch !== tagSessionEpoch) throw new Error('Authentication changed');
+            mutationMetrics.reconciliationReads++;
+            response = await apiFetch(statusUrl, { method: 'GET', headers: { 'X-VDL-Async': '1' } });
+            result = await response.json().catch(() => null);
+        }
+        if (asynchronous && pending()) throw new Error('Operation is still pending');
+        return { status: response.status, body: result };
     },
     onEvent: event => {
         const domainMetrics = ['history.clear', 'library.clear'].includes(event.action) ? bulkClearMetrics : event.action === 'entry.remove' ? removalMutationMetrics : event.action.startsWith('upload.') ? uploadMutationMetrics : event.action === 'download.submit' ? downloadSubmissionMetrics : event.action.startsWith('download.') ? downloadCommandMetrics : event.action.startsWith('playlist.') ? playlistMutationMetrics : event.action === 'preference.set' ? preferenceMutationMetrics : event.action === 'rename.set' ? renameMutationMetrics : event.action === 'visibility.set' ? visibilityMutationMetrics : event.action === 'favorite.set' ? favoriteMutationMetrics : tagMutationMetrics;
@@ -11622,6 +11736,12 @@ function connectEventStream() {
         recoverUnconfirmedTags();
         scheduleAssetDemand({ reconcile: true, interaction: false });
     });
+    es.addEventListener('probe', event => {
+        try {
+            const { id } = JSON.parse(event.data);
+            if (probeStatusWait?.id === id) probeStatusWait.wake();
+        } catch (_) { /* The next status request reconciles a missed hint. */ }
+    });
     es.addEventListener('assets', event => {
         try { applyAssetReadiness(JSON.parse(event.data).assets || {}); } catch (_) { }
         scheduleAssetDemand({ reconcile: true, interaction: false });
@@ -11629,7 +11749,10 @@ function connectEventStream() {
     es.addEventListener('change', event => {
         let change;
         try { change = JSON.parse(event.data); } catch (_) { /* Reconcile unknown events fully. */ }
-        if (change?.reason === 'library_rotation') invalidateLibraryOrder();
+        if (['library_rotation', 'library-eligibility'].includes(change?.reason)) invalidateLibraryOrder();
+        if (['operations', 'upload', 'download-command', 'download-submission'].includes(change?.reason)) {
+            for (const wake of operationStatusWaiters) wake();
+        }
         const currentOnly = change?.reason === 'update'
             && collectionSnapshots.current.some(info => String(info.id) === String(change.id));
         scheduleFetch({ currentOnly });

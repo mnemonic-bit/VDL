@@ -129,6 +129,11 @@ test('a published preview replays through the range endpoint while Delete is pau
         await targetCard.locator('.kebab-btn').click();
         await targetCard.getByRole('button', { name: 'Delete', exact: true }).click();
         await expect.poll(holdIsActive).toBe(true);
+        const range = await page.request.get(`${previewPath}?asset=${identity}`, {
+            headers: { Range: 'bytes=0-31' }, timeout: 1_000,
+        });
+        expect(range.status()).toBe(206);
+        expect(await range.body()).toHaveLength(32);
         const replayStart = Date.now();
         const [replay] = await Promise.all([waitForRange(identity), preview.hover()]);
         expect(replay.request().headers().range).toMatch(/^bytes=/);
@@ -142,6 +147,49 @@ test('a published preview replays through the range endpoint while Delete is pau
         expect(await holdIsActive()).toBe(true);
     } finally {
         expect((await page.request.delete(holdEndpoint)).ok()).toBe(true);
-        expect((await removal).status()).toBe(200);
+        const accepted = await removal;
+        if (accepted.status() === 202) {
+            const { status_url: url } = await accepted.json();
+            await expect.poll(async () => (await page.request.get(url)).status()).toBe(200);
+        } else {
+            expect(accepted.status()).toBe(200);
+        }
+    }
+});
+
+test('a cached hover plays and serves ranges while another preview is waiting for file synchronization', async ({ page }) => {
+    test.skip(!hasFfmpeg, 'Native MP4 playback requires ffmpeg.');
+    test.setTimeout(25_000);
+    const retained = 'cached-before-publication';
+    const target = 'held-publication';
+    const holdEndpoint = '/__test__/asset-hold/publication';
+    await reset(page);
+    await page.goto('about:blank');
+    await seed(page, {
+        id: retained, status: 'finished', thumbnail: 'decodable', montage: true,
+        montage_base64: makeMontage(['lime', 'lime']).toString('base64'),
+    });
+    await seed(page, { id: target, status: 'finished' });
+    await page.goto('/');
+    const preview = page.locator(`[data-row-id="${retained}"] .history-preview`);
+    const holdIsActive = async () => (await (await page.request.get(holdEndpoint)).json()).active;
+    expect((await page.request.post(holdEndpoint, { data: { target } })).ok()).toBe(true);
+    try {
+        expect((await page.request.post(`/api/preview/${target}/demand`)).ok()).toBe(true);
+        await expect.poll(holdIsActive).toBe(true);
+        const range = await page.request.get(`/api/preview/${retained}`, {
+            headers: { Range: 'bytes=0-31' }, timeout: 1_000,
+        });
+        expect(range.status()).toBe(206);
+        expect(await range.body()).toHaveLength(32);
+        const start = Date.now();
+        await preview.hover();
+        await expect(preview).toHaveClass(/preview-playing/, { timeout: Math.max(1, 3_000 - (Date.now() - start)) });
+        expect(Date.now() - start).toBeLessThan(3_000);
+        expect(await holdIsActive()).toBe(true);
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, 10_000 - (Date.now() - start))));
+        expect(await holdIsActive()).toBe(true);
+    } finally {
+        expect((await page.request.delete(holdEndpoint)).ok()).toBe(true);
     }
 });

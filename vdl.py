@@ -33,6 +33,9 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import TimeoutError as WorkerTimeout
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import wraps
@@ -40,7 +43,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zlib import adler32
 
+import command_dispatch
 import download_history
+import url_probe
+from url_probe import summarize_formats
 from asset_generation import AssetQueue, PreviewUnavailable
 
 from download_bandwidth import SharedBandwidth, govern_download, canonical_mbps
@@ -338,7 +344,7 @@ def companion_response_headers(response):
     """Apply the narrow CORS and cache boundary to companion responses."""
     if request.endpoint in ('library_storage', 'client_capabilities',
                             'editable_download_state', 'mutation_receipt', 'download_tags',
-                            'set_download_favorite', 'set_download_visibility', 'users', 'user', 'preferences', 'start_video_upload', 'upload_status', 'cancel_video_upload', 'receive_video_upload'):
+                            'set_download_favorite', 'set_download_visibility', 'users', 'user', 'preferences', 'probe_url', 'probe_status', 'start_video_upload', 'upload_status', 'cancel_video_upload', 'receive_video_upload'):
         response.headers['Cache-Control'] = 'no-store'
     if request.endpoint not in EXTENSION_NO_STORE_ENDPOINTS:
         return response
@@ -484,7 +490,21 @@ _rotation_lock = threading.RLock()
 _rotation_snapshot_revision = 0
 _rotation_timer = None
 _rotation_timer_db = None
-_upload_lock = threading.RLock()
+_UPLOAD_TRANSFER_WORKERS = 4
+_UPLOAD_ACTOR_TRANSFERS = 2
+_UPLOAD_TRANSFER_SECONDS = 3600
+_upload_transfers = command_dispatch.WorkerPool(max_workers=_UPLOAD_TRANSFER_WORKERS, thread_name_prefix='vdl-upload')
+_upload_transfer_counts = {}
+_upload_directory_workers = command_dispatch.WorkerPool(max_workers=2, thread_name_prefix='vdl-upload-directory')
+_upload_directory_capacity = threading.BoundedSemaphore(2)
+_download_dispatch = command_dispatch.WorkerPool(max_workers=2, thread_name_prefix='vdl-download-dispatch')
+_download_cleanup_dispatch = command_dispatch.WorkerPool(max_workers=2, thread_name_prefix='vdl-download-retry')
+_download_dispatch_lock = threading.Lock()
+_download_dispatch_futures = {}
+_DOWNLOAD_DISPATCH_ACTOR_LIMIT = 16
+_DOWNLOAD_DISPATCH_PROCESS_LIMIT = 128
+_download_compatibility = threading.BoundedSemaphore(8)
+_download_handoff = command_dispatch.WorkerPool(max_workers=2, thread_name_prefix='vdl-download-handoff')
 # One queue instance belongs to one database and one serving process.
 _asset_queue = None
 _asset_queue_db = None
@@ -590,6 +610,184 @@ def db():
             )
 
 
+def _operation_handlers():
+    return {
+        'rename': _run_rename_operation,
+        'rename.recover': _run_legacy_rename_operation,
+        'removal': _run_removal_operation,
+        'download.remove': _run_removal_operation,
+        'library.clear': _run_library_clear_operation,
+        'preferences.prepare': _run_preferences_operation,
+    }
+
+
+def _execute_operation(operation):
+    return _operation_handlers()[operation['kind']](operation)
+
+
+_command_dispatcher = command_dispatch.Dispatcher(
+    db, _db_lock, _execute_operation,
+    lambda: _publish_metadata_change('operations'), app.logger,
+)
+
+
+def _command_resources(download_id, filename):
+    resources = ['download:' + download_id] if download_id else []
+    if filename:
+        resources.append('path:' + os.path.normcase(os.path.abspath(filename)))
+    return resources
+
+
+def _operation_overload():
+    return {'error': 'Too many operations; retry shortly', 'code': 'operation_limit'}, 429
+
+
+def _operation_capacity(conn, actor_id, lane):
+    count, owned = conn.execute(
+        'SELECT COUNT(*), COALESCE(SUM(actor_id=?), 0) FROM command_operations '
+        "WHERE lane=? AND operation_status IN ('accepted','running')", (actor_id, lane),
+    ).fetchone()
+    return count < command_dispatch.PROCESS_LIMIT and owned < command_dispatch.ACTOR_LIMIT
+
+
+def _requeue_interrupted_operation(conn, actor_id, mutation_id, *, cancelled=False):
+    operation = conn.execute('SELECT lane,operation_status FROM command_operations WHERE actor_id=? AND mutation_id=?',
+                             (actor_id, mutation_id)).fetchone()
+    recoverable = ('interrupted', 'cancelled') if cancelled else ('interrupted',)
+    if operation is None or operation['operation_status'] not in recoverable:
+        return True
+    if not _operation_capacity(conn, actor_id, operation['lane']):
+        return False
+    conn.execute("UPDATE command_operations SET operation_status='accepted',accepted_at=? "
+                 "WHERE actor_id=? AND mutation_id=? AND operation_status=?",
+                 (time.time(), actor_id, mutation_id, operation['operation_status']))
+    return True
+
+
+def _admit_operation(conn, actor, mutation_id, kind, target_id, fingerprint, pending_result, *, payload, resources=()):
+    lane = {
+        'library.clear': 'bulk', 'preferences.prepare': 'preferences', 'download.remove': 'download-removal',
+    }.get(kind, 'interactive')
+    if not _operation_capacity(conn, actor['id'], lane):
+        return False
+    now = time.time()
+    pending = json.dumps(pending_result)
+    conn.execute(
+        'INSERT INTO mutation_receipts(actor_id,mutation_id,target_id,fingerprint,status,response,recorded_at) '
+        'VALUES (?,?,?,?,202,?,?) ON CONFLICT(actor_id,mutation_id) DO NOTHING',
+        (actor['id'], mutation_id, target_id, fingerprint, pending, now),
+    )
+    conn.execute(
+        'INSERT INTO command_operations(actor_id,mutation_id,actor_session_version,kind,target_id,lane,'
+        'payload,resources,pending_response,accepted_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        (actor['id'], mutation_id, actor['session_version'], kind, target_id, lane,
+         json.dumps(payload), json.dumps(list(resources)), pending, now),
+    )
+    return True
+
+
+def _operation_status_fields(result, mutation_id, outcome):
+    return dict(result, operation_id=result.get('operation_id', mutation_id),
+                operation_status=outcome, status_url='/api/mutations/' + mutation_id)
+
+
+def _read_operation(conn, actor, mutation_id, *, include_operation=True):
+    operation = conn.execute(
+        'SELECT o.*, r.response, r.status FROM command_operations o '
+        'JOIN mutation_receipts r USING(actor_id, mutation_id) WHERE o.actor_id=? AND o.mutation_id=?',
+        (actor['id'], mutation_id),
+    ).fetchone()
+    if operation is None:
+        return None
+    outcome = operation['operation_status']
+    pending = outcome in command_dispatch.ACTIVE
+    result = json.loads(operation['pending_response'] if pending else operation['response'])
+    status = 202 if pending else operation['status']
+    kind = operation['kind']
+    authorized = actor['session_version'] == operation['actor_session_version']
+    if kind == 'library.clear':
+        if authorized and 'admin' not in actor['roles']:
+            return _bulk_clear_denied(403)
+    elif kind in ('removal', 'download.remove'):
+        journal = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        if journal is not None:
+            authorized = authorized and _removal_authorized(conn, dict(journal), True)[2] == 200
+            if pending and journal['phase'] == 'stopping':
+                result['code'] = 'removal_waiting_for_worker'
+        else:
+            authorized = authorized and _tag_visible_row(conn, operation['target_id'], actor) is not None
+    elif kind != 'preferences.prepare':
+        authorized = authorized and _tag_visible_row(conn, operation['target_id'], actor) is not None
+    if kind in ('removal', 'download.remove') and outcome == 'interrupted':
+        if journal is not None and journal['phase'] == 'cleaned' and status == 200:
+            outcome = 'succeeded'
+        else:
+            result, status = _removal_unresolved()
+    if kind in ('rename', 'rename.recover'):
+        if outcome == 'interrupted':
+            journal = conn.execute('SELECT phase FROM rename_operations WHERE actor_id=? AND mutation_id=?',
+                                   (actor['id'], mutation_id)).fetchone()
+            if journal is None and status == 200:
+                outcome = 'succeeded'
+            elif kind == 'rename.recover':
+                result, status = _rename_unresolved()
+        result = _public_rename_result(result)
+    if not authorized:
+        match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
+        expired = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
+        return {'error': 'Mutation unavailable', 'final': expired}, 404
+    if include_operation or pending:
+        result = _operation_status_fields(result, mutation_id, outcome)
+    return result, status
+
+
+def _operation_reply(actor_id, mutation_id, *, asynchronous, acceptance=None):
+    def read():
+        with db() as conn:
+            conn.execute('BEGIN')
+            actor = _tag_actor(conn)
+            if actor is None or actor['id'] != actor_id:
+                return {'error': 'Authentication required'}, 401
+            return _read_operation(conn, actor, mutation_id, include_operation=asynchronous) or (
+                {'error': 'Mutation unavailable'}, 404,
+            )
+
+    if acceptance is not None:
+        _publish_metadata_change('operations')
+        if asynchronous:
+            _command_dispatcher.wake()
+            return _operation_status_fields(acceptance, mutation_id, 'accepted'), 202
+    if asynchronous:
+        result = read()
+        if result[1] == 202:
+            _command_dispatcher.wake()
+        return result
+    _command_dispatcher.wake()
+    return _command_dispatcher.wait(actor_id, mutation_id, read)
+
+
+@contextmanager
+def _operation_compatibility(asynchronous):
+    if asynchronous:
+        yield True
+        return
+    acquired = _command_dispatcher.compatibility.acquire(blocking=False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _command_dispatcher.compatibility.release()
+
+
+def _queued_command_actor(conn, operation):
+    actor = _db_user(conn, 'id = ?', (operation['actor_id'],))
+    if (actor is not None and not actor['suspended'] and actor['password_hash'] is not None
+            and actor['session_version'] == operation['actor_session_version']):
+        return actor
+    return None
+
+
 def init_db():
     with db() as conn:
         try:
@@ -643,6 +841,16 @@ def init_db():
                 session_version INTEGER NOT NULL DEFAULT 0,
                 created_at      REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS url_probes (
+                id TEXT PRIMARY KEY,
+                actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                actor_session_version INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                result TEXT,
+                requested_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS url_probes_status ON url_probes(status, updated_at);
             CREATE TABLE IF NOT EXISTS user_roles (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
@@ -1216,6 +1424,10 @@ def init_db():
             CREATE INDEX IF NOT EXISTS upload_operations_actor
                 ON upload_operations(actor_id, phase, recorded_at);
         """)
+        # URL and extractor state live in process memory. A new process can
+        # report the lost work without retaining or replaying the source URL.
+        conn.execute("UPDATE url_probes SET status='interrupted', updated_at=? "
+                     "WHERE status IN ('accepted', 'running')", (time.time(),))
         download_history.initialize(conn)
         conn.executescript("""
             CREATE TRIGGER IF NOT EXISTS download_attempt_delete_command_revision
@@ -1232,6 +1444,11 @@ def init_db():
         conn.execute("UPDATE download_commands SET phase = 'interrupted' "
                      "WHERE phase IN ('accepted', 'dispatching', 'dispatched')")
         AssetQueue.init_schema(conn)
+        command_dispatch.initialize(conn)
+        conn.execute("UPDATE command_operations SET operation_status='accepted' WHERE operation_status='running'")
+        queued_operations = conn.execute(
+            "SELECT 1 FROM command_operations WHERE operation_status='accepted' LIMIT 1"
+        ).fetchone()
 
         # Any download that was active when the app died is now orphaned.
         # A manual pause already released its worker. Legacy in-place pauses
@@ -1255,6 +1472,8 @@ def init_db():
     if ((__name__ != '__main__' and os.environ.get('FLASK_RUN_FROM_CLI') != 'true')
             or os.environ.get('FLASK_DEBUG', '1') != '1'
             or os.environ.get('WERKZEUG_RUN_MAIN') == 'true'):
+        if queued_operations:
+            _command_dispatcher.wake()
         start_library_storage()
 
 
@@ -1661,9 +1880,13 @@ def _serialize_tag_state(download_id, items, revision):
 
 def _tag_actor(conn):
     # Resolve current security state after entering the write serialization seam.
-    user = _db_user(conn, 'id = ?', (session.get('user_id'),))
+    return _session_actor(conn, session.get('user_id'), session.get('session_version'))
+
+
+def _session_actor(conn, actor_id, session_version):
+    user = _db_user(conn, 'id = ?', (actor_id,))
     if (user is None or user['suspended'] or user['password_hash'] is None
-            or user['session_version'] != session.get('session_version')):
+            or user['session_version'] != session_version):
         return None
     return user
 
@@ -1936,7 +2159,8 @@ def _public_rename_result(result):
 
 
 def _rename_checkpoint(phase, operation):
-    """Crash-injection seam; callers have already persisted each boundary."""
+    """Check the execution deadline at durable recovery boundaries."""
+    command_dispatch.check_deadline()
 
 
 def _rename_identity(path):
@@ -2015,7 +2239,7 @@ def _rename_unresolved():
             'code': 'rename_recovery_required'}, 503
 
 
-def _assert_no_pending_rename(entry, exclude=None, *, connection=None):
+def _assert_no_pending_rename(entry, exclude=None, *, connection=None, exclude_removal=None):
     with db() if connection is None else nullcontext(connection) as conn:
         operations = conn.execute('SELECT * FROM rename_operations').fetchall()
         removals = conn.execute("SELECT * FROM removal_operations WHERE phase NOT IN ('done', 'cleaned')").fetchall()
@@ -2025,6 +2249,8 @@ def _assert_no_pending_rename(entry, exclude=None, *, connection=None):
     path = entry.get('filename')
     real = os.path.realpath(path) if path else None
     for removal in removals:
+        if exclude_removal == (removal['actor_id'], removal['mutation_id']):
+            continue
         if entry['id'] == removal['target_id'] or any(real == os.path.realpath(item['source'])
                 for item in json.loads(removal['artifacts'])):
             raise OSError('Removal recovery requires intervention before another file operation')
@@ -2232,7 +2458,8 @@ def _recover_rename_operation(operation, request_actor=False):
             result = dict(state, changed=changed, server_time=int(time.time() * 1000),
                           mutation={'id': operation['mutation_id'], 'domain': 'rename',
                                     'outcome': 'committed', 'revision': state['rename_revision']})
-            conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?) '
+                         'ON CONFLICT(actor_id,mutation_id) DO UPDATE SET status=excluded.status,response=excluded.response,recorded_at=excluded.recorded_at',
                          (operation['actor_id'], operation['mutation_id'], row['id'], operation['fingerprint'], 200, json.dumps(result), time.time()))
             identity['published_revisions'] = {target_id: str(conn.execute('SELECT rename_revision FROM downloads WHERE id = ?', (target_id,)).fetchone()[0]) for target_id in set(affected_ids)}
             operation['identity'] = json.dumps(identity)
@@ -2258,10 +2485,16 @@ def _recover_rename_operation(operation, request_actor=False):
 
 
 def _recover_rename_operations():
-    with _file_operation_lock:
-        with db() as conn:
-            operations = [dict(row) for row in conn.execute('SELECT * FROM rename_operations')]
-        for operation in operations:
+    with db() as conn:
+        operations = [dict(row) for row in conn.execute(
+            "SELECT j.* FROM rename_operations j WHERE NOT EXISTS "
+            "(SELECT 1 FROM command_operations o WHERE o.actor_id=j.actor_id AND o.mutation_id=j.mutation_id "
+            "AND o.operation_status IN ('accepted','running'))"
+        )]
+    for operation in operations:
+        resources = _command_resources(operation['target_id'], operation['source'])
+        resources.extend(_command_resources(None, operation['destination']))
+        with _command_dispatcher.hold_resources(resources):
             if operation['phase'] == 'done':
                 try:
                     _finish_rename_cleanup(operation)
@@ -2269,6 +2502,14 @@ def _recover_rename_operations():
                     app.logger.warning('rename recovery outcome=cleanup-required')
             else:
                 _recover_rename_operation(operation)
+            with _db_lock, db() as conn:
+                conn.execute("UPDATE command_operations SET operation_status='succeeded' "
+                             "WHERE actor_id=? AND mutation_id=? AND operation_status='interrupted' AND EXISTS "
+                             "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=command_operations.actor_id "
+                             "AND r.mutation_id=command_operations.mutation_id AND r.status=200) AND NOT EXISTS "
+                             "(SELECT 1 FROM rename_operations j WHERE j.actor_id=command_operations.actor_id "
+                             "AND j.mutation_id=command_operations.mutation_id)",
+                             (operation['actor_id'], operation['mutation_id']))
 
 
 def _legacy_display_filename(row, renamed):
@@ -2350,7 +2591,7 @@ def _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, 
     return result, status
 
 
-def _rename_filename_error(row, value, conn):
+def _rename_filename_error(row, value):
     if not isinstance(value, str) or not value.strip():
         return None, 'Filename must not be empty', 400
     name = value.strip()
@@ -2361,9 +2602,7 @@ def _rename_filename_error(row, value, conn):
     if row['status'] != 'finished':
         return None, 'Only finished downloads can be renamed', 409
     source = row['filename']
-    if not source or not _is_allowed_download_path(source, _trusted_download_directories(conn)):
-        return None, 'Original file is missing on disk', 410
-    if not os.path.isfile(source):
+    if not source:
         return None, 'Original file is missing on disk', 410
     stem = os.path.splitext(name)[0]
     final_name = stem + os.path.splitext(source)[1]
@@ -2376,79 +2615,157 @@ def _rename_filename_error(row, value, conn):
     return final_name, None, 200
 
 
-def _execute_rename_mutation(download_id, payload):
+def _execute_rename_mutation(download_id, payload, *, asynchronous=False):
     protocol = 'client_mutation_id' in payload or 'expected_revision' in payload
-    committed = False
-    with _file_operation_lock:
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            actor = _tag_actor(conn)
-            if actor is None:
-                return {'error': 'Authentication required'}, 401
-            row = _tag_visible_row(conn, download_id, actor)
-            if row is None:
-                return {'error': 'Unknown download id'}, 404
-            revision = str(row['rename_revision'])
-            expected = payload.get('expected_revision') if protocol else revision
-            now = time.time()
-            mutation_id = payload.get('client_mutation_id') if protocol else str(int(now * 1000)) + '-' + secrets.token_hex(16)
-            match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
-            if match is None:
-                return {'error': 'Invalid mutation identifier'}, 400
-            value = payload.get('filename')
-            fingerprint = hashlib.sha256(json.dumps(['POST', 'rename.set', download_id, value, expected],
-                                                    ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
-            receipt = conn.execute('SELECT fingerprint, status, response FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone()
-            operation = conn.execute('SELECT * FROM rename_operations WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id)).fetchone()
-            if receipt is not None or operation is not None:
-                recorded = receipt if receipt is not None else operation
-                if recorded['fingerprint'] != fingerprint:
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                result, status = (json.loads(receipt['response']), receipt['status']) if receipt is not None else (None, None)
-                operation = dict(operation) if operation is not None else None
-            else:
-                _prune_mutation_receipts(conn, now)
-                counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id = ?', (now - 60, actor['id'])).fetchone()
-                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS (SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (actor['id'],)).fetchone()[0]
-                if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                    return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429
-                created = int(match.group(1)) / 1000
-                if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
-                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Mutation identifier expired or clock is incorrect', 400)
-                if not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
-                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Expected revision must be a decimal string', 400)
-                if expected != revision:
-                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Editable state changed; review the current state', 409, 'conflicted')
-                try:
-                    _assert_no_pending_rename(dict(row), connection=conn)
-                    final_name, error, status = _rename_filename_error(row, value, conn)
-                except OSError:
-                    return _rename_unresolved()
-                if error is not None:
-                    return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, status)
-                changed = final_name != _display_filename(dict(row))
-                if changed:
-                    conn.execute('UPDATE downloads SET display_filename = ? WHERE id = ?', (final_name, download_id))
-                state = _public_rename_result(_rename_snapshot(conn, download_id))
-                result = dict(state, changed=changed, server_time=int(now * 1000),
-                              mutation={'id': mutation_id, 'domain': 'rename',
-                                        'outcome': 'committed', 'revision': state['rename_revision']})
-                conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                             (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), now))
-                committed = True
-        if operation is not None:
-            result, status = _recover_rename_operation(operation, request_actor=True)
-            if status == 200:
-                _migrate_display_filenames()
-        if committed:
-            _rename_checkpoint('committed', result)
-            if result['changed']:
-                _publish_metadata_change('rename')
-        if not protocol and status == 200:
-            return {'message': 'Renamed' if result['changed'] else 'Unchanged', 'id': download_id,
-                    'filename': _display_filename(result)}, status
-        return result, status
+    acceptance = None
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor = _tag_actor(conn)
+        if actor is None:
+            return {'error': 'Authentication required'}, 401
+        row = _tag_visible_row(conn, download_id, actor)
+        if row is None:
+            return {'error': 'Unknown download id'}, 404
+        revision = str(row['rename_revision'])
+        expected = payload.get('expected_revision') if protocol else revision
+        now = time.time()
+        mutation_id = payload.get('client_mutation_id') if protocol else str(int(now * 1000)) + '-' + secrets.token_hex(16)
+        match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
+        if match is None:
+            return {'error': 'Invalid mutation identifier'}, 400
+        value = payload.get('filename')
+        fingerprint = hashlib.sha256(json.dumps(['POST', 'rename.set', download_id, value, expected],
+                                                ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+        receipt = conn.execute('SELECT fingerprint, status, response FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        journal = conn.execute('SELECT * FROM rename_operations WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        recorded = receipt or journal
+        if recorded is not None:
+            if recorded['fingerprint'] != fingerprint:
+                return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+            if _read_operation(conn, actor, mutation_id) is None:
+                if journal is None:
+                    return json.loads(receipt['response']), receipt['status']
+                if actor['session_version'] != journal['actor_session_version']:
+                    return {'error': 'Authentication required'}, 401
+                pending = dict(_public_rename_result(_rename_snapshot(conn, download_id, row)), changed=False,
+                               mutation={'id': mutation_id, 'domain': 'rename', 'outcome': 'accepted',
+                                         'revision': revision})
+                resources = set(_command_resources(download_id, journal['source']))
+                resources.update(_command_resources(None, journal['destination']))
+                if not _admit_operation(conn, actor, mutation_id, 'rename.recover', download_id, fingerprint,
+                                        pending, payload={}, resources=sorted(resources)):
+                    return _operation_overload()
+                acceptance = pending
+        else:
+            _prune_mutation_receipts(conn, now)
+            counts = conn.execute(
+                'SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id=?',
+                (now - 60, actor['id']),
+            ).fetchone()
+            active = conn.execute(
+                'SELECT COUNT(*) FROM rename_operations o WHERE o.actor_id=? AND NOT EXISTS '
+                '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=o.actor_id AND r.mutation_id=o.mutation_id)',
+                (actor['id'],),
+            ).fetchone()[0]
+            if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
+                return {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 429
+            created = int(match.group(1)) / 1000
+            if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
+                return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Mutation identifier expired or clock is incorrect', 400)
+            if not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
+                return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Expected revision must be a decimal string', 400)
+            if expected != revision:
+                return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, 'Editable state changed; review the current state', 409, 'conflicted')
+            final_name, error, status = _rename_filename_error(row, value)
+            if error is not None:
+                return _record_rename_rejection(conn, actor, row, mutation_id, fingerprint, error, status)
+            pending = dict(_public_rename_result(_rename_snapshot(conn, download_id, row)), changed=False,
+                           mutation={'id': mutation_id, 'domain': 'rename', 'outcome': 'accepted', 'revision': revision})
+            if not _admit_operation(conn, actor, mutation_id, 'rename', download_id, fingerprint, pending,
+                                    payload={'expected_revision': expected, 'filename': final_name},
+                                    resources=_command_resources(download_id, row['filename'])):
+                return _operation_overload()
+            acceptance = pending
+        if journal is not None and not _requeue_interrupted_operation(conn, actor['id'], mutation_id, cancelled=True):
+            return _operation_overload()
+    result, status = _operation_reply(actor['id'], mutation_id, asynchronous=asynchronous, acceptance=acceptance)
+    if not protocol and not asynchronous and status == 200:
+        return {'message': 'Renamed' if result['changed'] else 'Unchanged', 'id': download_id,
+                'filename': _display_filename(result)}, status
+    return result, status
 
+
+def _run_legacy_rename_operation(operation):
+    with db() as conn:
+        journal = conn.execute('SELECT * FROM rename_operations WHERE actor_id=? AND mutation_id=?',
+                               (operation['actor_id'], operation['mutation_id'])).fetchone()
+        receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                               (operation['actor_id'], operation['mutation_id'])).fetchone()
+    if journal is None:
+        if receipt is not None and receipt['status'] != 202:
+            return json.loads(receipt['response']), receipt['status']
+        return _rename_unresolved()
+    result, status = _recover_rename_operation(dict(journal))
+    if status == 200:
+        _migrate_display_filenames()
+    return _public_rename_result(result), status
+
+
+def _run_rename_operation(operation):
+    download_id, mutation_id = operation['target_id'], operation['mutation_id']
+    expected, final_name = operation['payload']['expected_revision'], operation['payload']['filename']
+    with db() as conn:
+        actor = _queued_command_actor(conn, operation)
+        if actor is None:
+            return {'error': 'Authentication required'}, 401
+        row = _tag_visible_row(conn, download_id, actor)
+        if row is None:
+            return {'error': 'Unknown download id'}, 404
+        row = dict(row)
+        allowed = _trusted_download_directories(conn)
+        receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        if receipt['status'] != 202:
+            return json.loads(receipt['response']), receipt['status']
+    try:
+        _assert_no_pending_rename(row)
+    except OSError:
+        return _rename_unresolved()
+    if (not row['filename'] or not _is_allowed_download_path(row['filename'], allowed)
+            or not os.path.isfile(row['filename'])):
+        result = _public_rename_result(_rename_snapshot(None, download_id, row))
+        result.update(error='Original file is missing on disk', changed=False, server_time=int(time.time() * 1000),
+                      mutation={'id': mutation_id, 'domain': 'rename', 'outcome': 'rejected',
+                                'revision': result['rename_revision']})
+        return result, 410
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor = _queued_command_actor(conn, operation)
+        latest = _tag_visible_row(conn, download_id, actor) if actor is not None else None
+        if latest is None:
+            return {'error': 'Unknown download id'}, 404
+        changed = False
+        status, outcome = 200, 'committed'
+        if str(latest['rename_revision']) != expected or latest['status'] != 'finished':
+            status, outcome = 409, 'conflicted'
+        elif final_name != _display_filename(dict(latest)):
+            conn.execute('UPDATE downloads SET display_filename=? WHERE id=?', (final_name, download_id))
+            changed = True
+        state = _public_rename_result(_rename_snapshot(conn, download_id))
+        result = dict(state, changed=changed, server_time=int(time.time() * 1000),
+                      mutation={'id': mutation_id, 'domain': 'rename',
+                                'outcome': outcome, 'revision': state['rename_revision']})
+        if status != 200:
+            result['error'] = 'Editable state changed; review the current state'
+        conn.execute('UPDATE mutation_receipts SET response=?,status=?,recorded_at=? WHERE actor_id=? AND mutation_id=?',
+                     (json.dumps(result), status, time.time(), actor['id'], mutation_id))
+    if status == 200:
+        _rename_checkpoint('committed', result)
+        if changed:
+            _publish_metadata_change('rename')
+    return result, status
 
 def _validated_tag_name(value):
     """Return display and identity forms for one user-entered tag."""
@@ -2651,6 +2968,7 @@ def _remove_empty_download_work_dir(directory, entry_id):
 
 def _removal_checkpoint(phase, operation):
     """Crash-injection seam after durable ownership boundaries."""
+    command_dispatch.check_deadline()
 
 
 _CURRENT_DOWNLOAD_REMOVAL_SCOPE = 'current-download-and-files'
@@ -2783,7 +3101,7 @@ def _published_removal_thumbnail(row, thumbnail, job, captured, current):
 @contextmanager
 def _lock_removal_inventory(assets, row, scope):
     if scope == 'entry':
-        with assets.publication_lock:
+        with assets.publication_scope(row['id']):
             yield [], True
         return
     paths = _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)
@@ -2801,7 +3119,7 @@ def _lock_removal_inventory(assets, row, scope):
         for path, item in artifacts.items()
     }
 
-    with assets.publication_lock:
+    with assets.publication_scope(row['id']):
         current = _removal_inventory(row)
         if current == captured or not _published_removal_thumbnail(row, thumbnail, job, captured, current):
             yield list(artifacts.values()), current == captured
@@ -2817,7 +3135,7 @@ def _lock_removal_inventory(assets, row, scope):
     else:
         artifacts[thumbnail] = artifact
         thumbnail_matches = all(artifact['identity'][key] == value for key, value in current[thumbnail].items())
-    with assets.publication_lock:
+    with assets.publication_scope(row['id']):
         yield ([item for path, item in artifacts.items() if path in current],
                thumbnail_matches and current == _removal_inventory(row))
 
@@ -2884,52 +3202,30 @@ def _recover_removal_operation(operation, request_actor=False, *, wait_for_worke
     if operation['phase'] == 'stopping':
         return _complete_current_download_removal(operation, request_actor, wait_for_worker)
     assets = _get_asset_queue()
-    with _file_operation_lock, _worker_condition:
-        with db() as conn:
-            actor, row, status = _removal_authorized(conn, operation, request_actor)
-            asset_fenced = conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
-                                        (operation['target_id'],)).fetchone() is not None
+    with db() as conn:
+        actor, row, status = _removal_authorized(conn, operation, request_actor)
+        asset_fenced = conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
+                                    (operation['target_id'],)).fetchone() is not None
+    if operation['phase'] == 'admitted':
         if status != 200:
-            if operation['phase'] not in ('done', 'cleaned'):
+            return {'error': 'Unknown download id'}, status
+        if str(row['removal_revision']) != operation['expected_revision']:
+            return _removal_response(row['id'], operation['mutation_id'], row['removal_revision'], operation['scope'],
+                                     outcome='conflicted', error='Entry changed; review the current state'), 409
+        return _prepare_removal_operation(operation, dict(row))
+    if status != 200:
+        if operation['phase'] not in ('done', 'cleaned'):
+            _restore_aborted_removal(assets, operation)
+        return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
+    try:
+        if operation['phase'] not in ('done', 'cleaned'):
+            if (str(row['removal_revision']) != operation['expected_revision']
+                    or row['status'] in download_history.ACTIVE
+                    or _removal_worker_pending(row['id'])):
                 _restore_aborted_removal(assets, operation)
-            return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
-        try:
-            if operation['phase'] not in ('done', 'cleaned'):
-                if (str(row['removal_revision']) != operation['expected_revision']
-                        or row['status'] in download_history.ACTIVE
-                        or _removal_worker_pending(row['id'])):
-                    _restore_aborted_removal(assets, operation)
-                    return _removal_unresolved()
-                if not asset_fenced:
-                    # Older journals could reach this phase before fencing asset publication.
-                    with assets.publication_lock, _db_lock, db() as conn:
-                        conn.execute('BEGIN IMMEDIATE')
-                        actor, row, status = _removal_authorized(conn, operation, request_actor)
-                        if status != 200:
-                            raise _RenameAuthorizationLost(status)
-                        if str(row['removal_revision']) != operation['expected_revision']:
-                            raise OSError('Resource changed during removal')
-                        assets.invalidate([operation['target_id']], conn=conn, preserve_cached=True)
-                for item in json.loads(operation['artifacts']):
-                    source, anchor, retired, identity = item['source'], item['anchor'], item['retired'], item['identity']
-                    if not _removal_exists(anchor):
-                        if not _removal_matches(source, identity, pristine=True):
-                            if item.get('asset_temporary') and not _removal_exists(source):
-                                continue
-                            return _removal_unresolved()
-                        try:
-                            os.link(source, anchor, follow_symlinks=False)
-                        except FileNotFoundError:
-                            # An invalidated asset worker can still clean its own temporary file.
-                            if item.get('asset_temporary') and not _removal_exists(source):
-                                continue
-                            raise
-                        _rename_sync(os.path.dirname(source))
-                        _removal_checkpoint('anchor_created', operation)
-                    if not _removal_matches(anchor, identity):
-                        return _removal_unresolved()
-                if operation['phase'] == 'prepared':
-                    _removal_phase(operation, 'anchored')
+                return _removal_unresolved()
+            if not asset_fenced:
+                # Older journals could reach this phase before fencing asset publication.
                 with assets.publication_lock, _db_lock, db() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     actor, row, status = _removal_authorized(conn, operation, request_actor)
@@ -2937,103 +3233,136 @@ def _recover_removal_operation(operation, request_actor=False, *, wait_for_worke
                         raise _RenameAuthorizationLost(status)
                     if str(row['removal_revision']) != operation['expected_revision']:
                         raise OSError('Resource changed during removal')
-                    assets.invalidate([operation['target_id']], conn=conn)
-                for item in json.loads(operation['artifacts']):
-                    source, retired, identity = item['source'], item['retired'], item['identity']
-                    if _removal_exists(retired):
-                        if not _removal_matches(retired, identity):
-                            # A crash may precede the post-move identity check.
-                            # Put a raced replacement back at its empty name.
-                            try:
-                                _rename_noreplace(retired, source)
-                                _rename_sync(os.path.dirname(source))
-                            except OSError:
-                                pass
-                            return _removal_unresolved()
-                    elif _removal_exists(source):
-                        if not _removal_matches(source, identity):
-                            return _removal_unresolved()
-                        _removal_checkpoint('before_retire', dict(operation, source=source))
-                        _rename_noreplace(source, retired)
-                        _rename_sync(os.path.dirname(source))
-                        _removal_checkpoint('source_retired', operation)
-                        if not _removal_matches(retired, identity):
-                            try:
-                                _rename_noreplace(retired, source)
-                                _rename_sync(os.path.dirname(source))
-                            except OSError:
-                                pass
-                            return _removal_unresolved()
-                    # Once retirement is durable, a newly installed source is
-                    # an unrelated replacement and is never considered again.
-                _removal_phase(operation, 'retired')
-                with _db_lock, db() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    actor, row, status = _removal_authorized(conn, operation, request_actor)
-                    if status != 200:
-                        raise _RenameAuthorizationLost(status)
-                    if str(row['removal_revision']) != operation['expected_revision']:
-                        raise OSError('Resource changed during removal')
-                    result = _removal_response(operation['target_id'], operation['mutation_id'],
-                                               int(operation['expected_revision']) + 1, operation['scope'], removed=True)
-                    _db_remove_download_from_playlists(conn, operation['target_id'])
-                    if operation['scope'] == _CURRENT_DOWNLOAD_REMOVAL_SCOPE:
-                        download_history.mark_removed(conn, operation['target_id'])
-                    conn.execute('DELETE FROM downloads WHERE id = ?', (operation['target_id'],))
-                    conn.execute('UPDATE mutation_receipts SET response = ?, status = 200, recorded_at = ? '
-                                 'WHERE actor_id = ? AND mutation_id = ?',
-                                 (json.dumps(result), time.time(), operation['actor_id'], operation['mutation_id']))
-                    conn.execute("UPDATE removal_operations SET phase = 'done', recorded_at = ? WHERE actor_id = ? AND mutation_id = ?",
-                                 (time.time(), operation['actor_id'], operation['mutation_id']))
-                operation['phase'] = 'done'
-                _removal_checkpoint('committed', operation)
-            if operation['phase'] == 'done':
-                _finish_removal_cleanup(operation)
-            with db() as conn:
-                actor, _row, status = _removal_authorized(conn, operation, request_actor)
+                    assets.invalidate([operation['target_id']], conn=conn, preserve_cached=True)
+            for item in json.loads(operation['artifacts']):
+                source, anchor, retired, identity = item['source'], item['anchor'], item['retired'], item['identity']
+                if not _removal_exists(anchor):
+                    if not _removal_matches(source, identity, pristine=True):
+                        if item.get('asset_temporary') and not _removal_exists(source):
+                            continue
+                        return _removal_unresolved()
+                    try:
+                        os.link(source, anchor, follow_symlinks=False)
+                    except FileNotFoundError:
+                        # An invalidated asset worker can still clean its own temporary file.
+                        if item.get('asset_temporary') and not _removal_exists(source):
+                            continue
+                        raise
+                    _rename_sync(os.path.dirname(source))
+                    _removal_checkpoint('anchor_created', operation)
+                if not _removal_matches(anchor, identity):
+                    return _removal_unresolved()
+            if operation['phase'] == 'prepared':
+                _removal_phase(operation, 'anchored')
+            with assets.publication_lock, _db_lock, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                actor, row, status = _removal_authorized(conn, operation, request_actor)
                 if status != 200:
-                    return {'error': 'Authentication required'}, status
-                receipt = conn.execute('SELECT response, status FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?',
-                                       (operation['actor_id'], operation['mutation_id'])).fetchone()
-            _publish_metadata_change('entry-removal')
-            return json.loads(receipt['response']), receipt['status']
-        except _RenameAuthorizationLost as denied:
-            _restore_aborted_removal(assets, operation)
-            return {'error': 'Authentication required' if denied.status == 401 else 'Unknown download id'}, denied.status
-        except OSError:
-            if operation['phase'] not in ('done', 'cleaned'):
-                _restore_removal_sources(operation)
-            return _removal_unresolved()
+                    raise _RenameAuthorizationLost(status)
+                if str(row['removal_revision']) != operation['expected_revision']:
+                    raise OSError('Resource changed during removal')
+                assets.invalidate([operation['target_id']], conn=conn)
+            for item in json.loads(operation['artifacts']):
+                source, retired, identity = item['source'], item['retired'], item['identity']
+                if _removal_exists(retired):
+                    if not _removal_matches(retired, identity):
+                        # A crash may precede the post-move identity check.
+                        # Put a raced replacement back at its empty name.
+                        try:
+                            _rename_noreplace(retired, source)
+                            _rename_sync(os.path.dirname(source))
+                        except OSError:
+                            pass
+                        return _removal_unresolved()
+                elif _removal_exists(source):
+                    if not _removal_matches(source, identity):
+                        return _removal_unresolved()
+                    _removal_checkpoint('before_retire', dict(operation, source=source))
+                    _rename_noreplace(source, retired)
+                    _rename_sync(os.path.dirname(source))
+                    _removal_checkpoint('source_retired', operation)
+                    if not _removal_matches(retired, identity):
+                        try:
+                            _rename_noreplace(retired, source)
+                            _rename_sync(os.path.dirname(source))
+                        except OSError:
+                            pass
+                        return _removal_unresolved()
+                # Once retirement is durable, a newly installed source is
+                # an unrelated replacement and is never considered again.
+            _removal_phase(operation, 'retired')
+            with _db_lock, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                actor, row, status = _removal_authorized(conn, operation, request_actor)
+                if status != 200:
+                    raise _RenameAuthorizationLost(status)
+                if str(row['removal_revision']) != operation['expected_revision']:
+                    raise OSError('Resource changed during removal')
+                result = _removal_response(operation['target_id'], operation['mutation_id'],
+                                           int(operation['expected_revision']) + 1, operation['scope'], removed=True)
+                _db_remove_download_from_playlists(conn, operation['target_id'])
+                if operation['scope'] == _CURRENT_DOWNLOAD_REMOVAL_SCOPE:
+                    download_history.mark_removed(conn, operation['target_id'])
+                conn.execute('DELETE FROM downloads WHERE id = ?', (operation['target_id'],))
+                conn.execute('UPDATE mutation_receipts SET response = ?, status = 200, recorded_at = ? '
+                             'WHERE actor_id = ? AND mutation_id = ?',
+                             (json.dumps(result), time.time(), operation['actor_id'], operation['mutation_id']))
+                conn.execute("UPDATE removal_operations SET phase = 'done', recorded_at = ? WHERE actor_id = ? AND mutation_id = ?",
+                             (time.time(), operation['actor_id'], operation['mutation_id']))
+            operation['phase'] = 'done'
+            _removal_checkpoint('committed', operation)
+        if operation['phase'] == 'done':
+            _finish_removal_cleanup(operation)
+        with db() as conn:
+            actor, _row, status = _removal_authorized(conn, operation, request_actor)
+            if status != 200:
+                return {'error': 'Authentication required'}, status
+            receipt = conn.execute('SELECT response, status FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?',
+                                   (operation['actor_id'], operation['mutation_id'])).fetchone()
+        _publish_metadata_change('entry-removal')
+        return json.loads(receipt['response']), receipt['status']
+    except _RenameAuthorizationLost as denied:
+        _restore_aborted_removal(assets, operation)
+        return {'error': 'Authentication required' if denied.status == 401 else 'Unknown download id'}, denied.status
+    except OSError:
+        if operation['phase'] not in ('done', 'cleaned'):
+            _restore_removal_sources(operation)
+        return _removal_unresolved()
 
 
 def _recover_removal_operations():
-    with _file_operation_lock, db() as conn:
-        operations = [dict(row) for row in conn.execute("SELECT * FROM removal_operations WHERE phase != 'cleaned'")]
+    with db() as conn:
+        operations = [dict(row) for row in conn.execute(
+            "SELECT r.*,d.filename FROM removal_operations r LEFT JOIN downloads d ON d.id=r.target_id "
+            "WHERE r.phase!='cleaned' AND NOT EXISTS "
+            "(SELECT 1 FROM command_operations o WHERE o.actor_id=r.actor_id AND o.mutation_id=r.mutation_id "
+            "AND o.operation_status IN ('accepted','running'))"
+        )]
     for operation in operations:
-        if operation['phase'] == 'done':
-            # Publication already removed the row. Cleanup owns only its pinned
-            # hidden names, even if the original actor can no longer sign in.
-            # Request recovery still authorizes before returning any receipt.
-            try:
-                with _file_operation_lock:
+        resources = _command_resources(operation['target_id'], operation.pop('filename'))
+        for artifact in json.loads(operation['artifacts']):
+            resources.extend(_command_resources(None, artifact['source']))
+        with _command_dispatcher.hold_resources(resources):
+            if operation['phase'] == 'done':
+                # Publication already removed the row. Cleanup owns its
+                # pinned hidden names even after the originating actor leaves.
+                try:
                     _finish_removal_cleanup(operation)
-            except OSError:
-                app.logger.warning('removal recovery outcome=cleanup-required')
-        else:
-            _recover_removal_operation(operation)
+                except OSError:
+                    app.logger.warning('removal recovery outcome=cleanup-required')
+            else:
+                _recover_removal_operation(operation)
+        with _db_lock, db() as conn:
+            conn.execute("UPDATE command_operations SET operation_status='succeeded' "
+                         "WHERE actor_id=? AND mutation_id=? AND operation_status='interrupted' AND EXISTS "
+                         "(SELECT 1 FROM removal_operations r WHERE r.actor_id=command_operations.actor_id "
+                         "AND r.mutation_id=command_operations.mutation_id AND r.phase='cleaned')",
+                         (operation['actor_id'], operation['mutation_id']))
 
 
 def _complete_current_download_removal(operation, request_actor, wait_for_worker):
     target_id = operation['target_id']
-    if wait_for_worker:
-        # Release the scheduler condition while waiting. The worker must be
-        # able to finish, and other downloads can start while this one stops.
-        with _worker_condition:
-            with db() as conn:
-                _actor, _row, status = _removal_authorized(conn, operation, request_actor)
-            if status == 200:
-                _worker_condition.wait_for(lambda: not _removal_worker_pending(target_id))
-    with _file_operation_lock, _worker_condition:
+    with _worker_condition:
         with db() as conn:
             current = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
                                    (operation['actor_id'], operation['mutation_id'])).fetchone()
@@ -3043,30 +3372,56 @@ def _complete_current_download_removal(operation, request_actor, wait_for_worker
             _actor, row, status = _removal_authorized(conn, current, request_actor)
         if status != 200:
             return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
-        if current['phase'] != 'stopping':
-            return _recover_removal_operation(current, request_actor)
-        if _removal_worker_pending(target_id):
-            if not is_cancel_requested(target_id):
+        if current['phase'] == 'stopping':
+            if _removal_worker_pending(target_id) and not is_cancel_requested(target_id):
                 request_cancel(target_id)
-            return {'error': 'Removal is waiting for the download worker to release its files',
-                    'code': 'removal_waiting_for_worker'}, 503
-        if row['status'] in download_history.ACTIVE:
-            # A paused download without a worker has no thread to publish a
-            # terminal state. Settle the live row before inventory.
-            db_update_download(target_id, status='cancelled', finished_at=time.time())
+            if wait_for_worker:
+                _worker_condition.wait_for(lambda: not _removal_worker_pending(target_id), timeout=30)
+            if _removal_worker_pending(target_id):
+                return {'error': 'Removal is waiting for the download worker to release its files',
+                        'code': 'removal_waiting_for_worker'}, 503
             with db() as conn:
-                row = conn.execute('SELECT * FROM downloads WHERE id = ?', (target_id,)).fetchone()
-        current['expected_revision'] = str(row['removal_revision'])
-        return _prepare_removal_operation(current, dict(row))
+                _actor, row, status = _removal_authorized(conn, current, request_actor)
+            if status != 200:
+                return {'error': 'Unknown download id'}, status
+            if row['status'] in download_history.ACTIVE:
+                # A paused download without a worker has no thread to settle it.
+                db_update_download(target_id, status='cancelled', finished_at=time.time())
+                with db() as conn:
+                    row = conn.execute('SELECT * FROM downloads WHERE id=?', (target_id,)).fetchone()
+            current['expected_revision'] = str(row['removal_revision'])
+    if current['phase'] != 'stopping':
+        return _recover_removal_operation(current, request_actor)
+    return _prepare_removal_operation(current, dict(row))
 
 
-def _execute_removal_mutation(download_id, payload, *, _bulk=None):
+def _execute_removal_mutation(download_id, payload, *, _bulk=None, asynchronous=False):
     result, status = _admit_removal_mutation(download_id, payload, _bulk=_bulk)
-    if status != 202:
-        return result, status
-    result, status = _recover_removal_operation(result, request_actor=True, wait_for_worker=True)
-    if status == 200 and 'client_mutation_id' not in payload:
+    if status == 202:
+        if _bulk is None:
+            result, status = _operation_reply(result['actor_id'], result['mutation_id'], asynchronous=asynchronous,
+                                              acceptance=result.get('acceptance'))
+        else:
+            result, status = _recover_removal_operation(result, wait_for_worker=True)
+    if status == 200 and 'client_mutation_id' not in payload and not asynchronous:
         return {'message': 'Removed', 'id': download_id}, status
+    return result, status
+
+
+def _run_removal_operation(command):
+    with db() as conn:
+        operation = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                                 (command['actor_id'], command['mutation_id'])).fetchone()
+    if operation is None:
+        return _removal_unresolved()
+    operation = dict(operation)
+    if operation['phase'] == 'stopping':
+        _removal_checkpoint('stopping', operation)
+    result, status = _recover_removal_operation(operation, wait_for_worker=True)
+    if status >= 400 and operation['phase'] == 'admitted':
+        with _db_lock, db() as conn:
+            conn.execute("DELETE FROM removal_operations WHERE actor_id=? AND mutation_id=? AND phase='admitted'",
+                         (operation['actor_id'], operation['mutation_id']))
     return result, status
 
 
@@ -3076,161 +3431,125 @@ def _admit_removal_mutation(download_id, payload, *, _bulk=None):
         key in payload for key in ('client_mutation_id', 'expected_revision', 'scope'))
     if payload and not (protocol or current_scope_only):
         return {'error': 'Unsupported removal fields'}, 400
-    mutation_id = payload.get('client_mutation_id') if protocol else str(int(time.time() * 1000)) + '-' + secrets.token_hex(16)
+    now = time.time()
+    mutation_id = payload.get('client_mutation_id') if protocol else str(int(now * 1000)) + '-' + secrets.token_hex(16)
     match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
     if match is None:
         return {'error': 'Invalid mutation identifier'}, 400
-    with _file_operation_lock, _worker_condition:
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            actor = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
-            if actor is None:
-                return {'error': 'Authentication required'}, 401
-            operation = conn.execute('SELECT * FROM removal_operations WHERE actor_id = ? AND mutation_id = ?',
-                                     (actor['id'], mutation_id)).fetchone()
-            row = _tag_visible_row(conn, download_id, actor)
-            if row is None and operation is None:
-                return {'error': 'Unknown download id'}, 404
-            expected = payload.get('expected_revision') if protocol else str(row['removal_revision'])
-            scope = payload.get('scope') if payload else 'entry-and-files'
-            removing_current = scope == _CURRENT_DOWNLOAD_REMOVAL_SCOPE
-            fingerprint = hashlib.sha256(json.dumps(['POST', 'entry.remove', download_id, payload if protocol else
-                {'expected_revision': expected, 'scope': scope}], sort_keys=True,
-                ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
-            receipt = conn.execute('SELECT * FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?',
-                                   (actor['id'], mutation_id)).fetchone()
-            if receipt is not None:
-                if receipt['fingerprint'] != fingerprint or receipt['target_id'] != download_id:
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                if operation is None:
-                    return json.loads(receipt['response']), receipt['status']
-                operation = dict(operation)
-            else:
-                if conn.execute('SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ?',
-                                (actor['id'], mutation_id)).fetchone():
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                now = time.time()
-                _prune_mutation_receipts(conn, now)
-                counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
-                                      'FROM mutation_receipts WHERE actor_id = ?', (now - 60, actor['id'])).fetchone()
-                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
-                                      "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (actor['id'],)).fetchone()[0]
-                error, status, outcome = None, 200, 'rejected'
-                if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                    error, status = 'Too many mutations; wait before submitting more', 429
-                elif not _bulk and (int(match.group(1)) / 1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > now + 300):
-                    error, status = 'Mutation identifier expired or clock is incorrect', 400
-                elif protocol and set(payload) != {'client_mutation_id', 'expected_revision', 'scope'}:
-                    error, status = 'Unsupported removal fields', 400
-                elif scope not in ('entry', 'entry-and-files', _CURRENT_DOWNLOAD_REMOVAL_SCOPE):
-                    error, status = 'Removal scope must be explicit', 400
-                elif not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
-                    error, status = 'Expected revision must be a decimal string', 400
-                elif expected != str(row['removal_revision']):
-                    error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
-                elif removing_current and (row['source_type'] != 'download'
-                        or row['status'] not in (*download_history.ACTIVE, 'cancelled', 'interrupted')):
-                    error, status = 'Only URL downloads in Current Downloads can be removed with this action', 409
-                elif not removing_current and (row['status'] in download_history.ACTIVE
-                                               or _removal_worker_pending(download_id)):
-                    error, status = 'Cannot remove a download until its worker has fully stopped.', 409
-                elif conn.execute("SELECT 1 FROM removal_operations WHERE target_id = ? AND phase NOT IN ('done','cleaned')", (download_id,)).fetchone():
-                    error, status = 'Resolve the pending removal first', 409
-                if error is not None:
-                    result = _removal_response(download_id, mutation_id, row['removal_revision'], scope,
-                                               outcome=outcome, error=error)
-                    if status != 429:
-                        conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                     (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), now))
-                    return result, status
-                row = dict(row)
-                operation = None
-                if removing_current:
-                    try:
-                        _assert_no_pending_rename(row, connection=conn)
-                    except OSError:
-                        return _removal_unresolved()
-                    operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
-                                     fingerprint=fingerprint, actor_session_version=actor['session_version'],
-                                     expected_revision=expected, scope=scope, artifacts='[]',
-                                     phase='stopping', recorded_at=now)
-                    _insert_removal_operation(conn, operation)
-        if operation is not None:
-            if operation['phase'] == 'stopping':
-                _removal_checkpoint('stopping', operation)
-                if _removal_worker_pending(download_id):
-                    request_cancel(download_id)
-                return operation, 202
-            return _recover_removal_operation(operation, request_actor=has_request_context())
+    with _worker_condition, _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor = _bulk_clear_actor(conn, _bulk, request_actor=False)[0] if _bulk else _tag_actor(conn)
+        if actor is None:
+            return {'error': 'Authentication required'}, 401
+        operation = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                                 (actor['id'], mutation_id)).fetchone()
+        row = _tag_visible_row(conn, download_id, actor)
+        expected = payload.get('expected_revision') if protocol else str(row['removal_revision']) if row else None
+        scope = payload.get('scope') if payload else 'entry-and-files'
+        removing_current = scope == _CURRENT_DOWNLOAD_REMOVAL_SCOPE
+        fingerprint = hashlib.sha256(json.dumps(['POST', 'entry.remove', download_id, payload if protocol else
+            {'expected_revision': expected, 'scope': scope}], sort_keys=True,
+            ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+        receipt = conn.execute('SELECT * FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        if row is None and operation is None:
+            return {'error': 'Unknown download id'}, 404
+        if receipt is not None:
+            if receipt['fingerprint'] != fingerprint or receipt['target_id'] != download_id:
+                return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+            if _bulk is not None and operation is not None:
+                return dict(operation), 202
+            if _read_operation(conn, actor, mutation_id) is not None:
+                if (operation is not None and operation['phase'] != 'cleaned'
+                        and not _requeue_interrupted_operation(conn, actor['id'], mutation_id)):
+                    return _operation_overload()
+                return {'actor_id': actor['id'], 'mutation_id': mutation_id}, 202
+            return json.loads(receipt['response']), receipt['status']
+        if conn.execute('SELECT 1 FROM rename_operations WHERE actor_id=? AND mutation_id=?',
+                        (actor['id'], mutation_id)).fetchone():
+            return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+        _prune_mutation_receipts(conn, now)
+        counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
+                              'FROM mutation_receipts WHERE actor_id=?', (now - 60, actor['id'])).fetchone()
+        active = conn.execute('SELECT COUNT(*) FROM rename_operations o WHERE o.actor_id=? AND NOT EXISTS '
+                              '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=o.actor_id AND r.mutation_id=o.mutation_id)',
+                              (actor['id'],)).fetchone()[0]
+        error, status, outcome = None, 200, 'rejected'
+        if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
+            error, status = 'Too many mutations; wait before submitting more', 429
+        elif _bulk is None and (int(match.group(1)) / 1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > now + 300):
+            error, status = 'Mutation identifier expired or clock is incorrect', 400
+        elif protocol and set(payload) != {'client_mutation_id', 'expected_revision', 'scope'}:
+            error, status = 'Unsupported removal fields', 400
+        elif scope not in ('entry', 'entry-and-files', _CURRENT_DOWNLOAD_REMOVAL_SCOPE):
+            error, status = 'Removal scope must be explicit', 400
+        elif not isinstance(expected, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', expected):
+            error, status = 'Expected revision must be a decimal string', 400
+        elif expected != str(row['removal_revision']):
+            error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
+        elif removing_current and (row['source_type'] != 'download'
+                or row['status'] not in (*download_history.ACTIVE, 'cancelled', 'interrupted')):
+            error, status = 'Only URL downloads in Current Downloads can be removed with this action', 409
+        elif not removing_current and (row['status'] in download_history.ACTIVE
+                                       or _removal_worker_pending(download_id)):
+            error, status = 'Cannot remove a download until its worker has fully stopped.', 409
+        elif conn.execute("SELECT 1 FROM removal_operations WHERE target_id=? AND phase NOT IN ('done','cleaned')",
+                          (download_id,)).fetchone():
+            error, status = 'Resolve the pending removal first', 409
+        if error is not None:
+            result = _removal_response(download_id, mutation_id, row['removal_revision'], scope,
+                                       outcome=outcome, error=error)
+            if status != 429:
+                conn.execute('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?,?)',
+                             (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), now))
+            return result, status
         operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
                          fingerprint=fingerprint, actor_session_version=actor['session_version'],
-                         expected_revision=expected, scope=scope,
-                         phase='prepared', recorded_at=time.time())
-        result, status = _prepare_removal_operation(operation, row, _bulk=_bulk)
-        if not protocol and status == 200:
-            return {'message': 'Removed', 'id': download_id}, status
-        return result, status
+                         expected_revision=expected, scope=scope, artifacts='[]',
+                         phase='stopping' if removing_current else 'admitted', recorded_at=now)
+        if _bulk is None:
+            pending = _removal_response(download_id, mutation_id, expected, scope, outcome='accepted')
+            kind = 'download.remove' if removing_current else 'removal'
+            if not _admit_operation(conn, actor, mutation_id, kind, download_id, fingerprint, pending,
+                                    payload={}, resources=_command_resources(download_id, row['filename'])):
+                return _operation_overload()
+        _insert_removal_operation(conn, operation, insert_receipt=_bulk is not None)
+        if _bulk is None:
+            operation['acceptance'] = pending
+        return operation, 202
 
 
-def _insert_removal_operation(conn, operation):
+def _insert_removal_operation(conn, operation, *, insert_receipt=True):
     conn.execute('INSERT INTO removal_operations(' + ','.join(operation) + ') VALUES ('
                  + ','.join('?' for _ in operation) + ')', tuple(operation.values()))
-    unknown, status = _removal_unresolved()
-    conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) '
-                 'VALUES (?, ?, ?, ?, ?, ?, ?)',
-                 (operation['actor_id'], operation['mutation_id'], operation['target_id'],
-                  operation['fingerprint'], status, json.dumps(unknown), operation['recorded_at']))
+    if insert_receipt:
+        unknown, status = _removal_unresolved()
+        conn.execute('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?,?)',
+                     (operation['actor_id'], operation['mutation_id'], operation['target_id'],
+                      operation['fingerprint'], status, json.dumps(unknown), operation['recorded_at']))
 
 
-def _prepare_removal_operation(operation, row, *, _bulk=None):
-    download_id, mutation_id, scope, expected, fingerprint = (
-        operation['target_id'], operation['mutation_id'], operation['scope'],
-        operation['expected_revision'], operation['fingerprint'],
+def _prepare_removal_operation(operation, row):
+    download_id, mutation_id, scope, expected = (
+        operation['target_id'], operation['mutation_id'], operation['scope'], operation['expected_revision'],
     )
     assets = _get_asset_queue()
-    match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
-    stopping = operation['phase'] == 'stopping'
     try:
-        if not stopping:
-            _assert_no_pending_rename(row)
+        _assert_no_pending_rename(row, exclude_removal=(operation['actor_id'], mutation_id))
         with _lock_removal_inventory(assets, row, scope) as (artifacts, inventory_unchanged):
             with _db_lock, db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
-                if stopping:
-                    current, latest, _status = _removal_authorized(conn, operation, has_request_context())
-                else:
-                    current = _bulk_clear_actor(conn, _bulk, has_request_context())[0] if _bulk else _tag_actor(conn)
-                    latest = _tag_visible_row(conn, download_id, current) if current else None
-                if current is None:
-                    return {'error': 'Authentication required'}, 401
-                if latest is None:
-                    return {'error': 'Unknown download id'}, 404
-                # Filesystem discovery deliberately ran outside the write lock;
-                # every admission condition is checked again at this boundary.
-                counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
-                                      'FROM mutation_receipts WHERE actor_id = ?', (time.time() - 60, current['id'])).fetchone()
-                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS "
-                                      "(SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (current['id'],)).fetchone()[0]
-                error, status, outcome = None, 200, 'rejected'
-                if not stopping and conn.execute('SELECT 1 FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?', (current['id'], mutation_id)).fetchone():
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                if not stopping and (counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT):
-                    error, status = 'Too many mutations; wait before submitting more', 429
-                elif not stopping and not _bulk and (int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > time.time() + 300):
-                    error, status = 'Mutation identifier expired or clock is incorrect', 400
-                elif str(latest['removal_revision']) != expected:
-                    error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
+                current, latest, status = _removal_authorized(conn, operation, False)
+                if status != 200:
+                    return {'error': 'Authentication required' if status == 401 else 'Unknown download id'}, status
+                error = None
+                if str(latest['removal_revision']) != expected:
+                    error = 'Entry changed; review the current state'
                 elif not inventory_unchanged:
-                    error, status, outcome = 'Files changed during removal; review the current state', 409, 'conflicted'
+                    error = 'Files changed during removal; review the current state'
                 if error:
-                    if stopping:
-                        return _removal_unresolved()
-                    result = _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
-                                               outcome=outcome, error=error)
-                    if status != 429:
-                        conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                     (current['id'], mutation_id, download_id, fingerprint, status, json.dumps(result), time.time()))
-                    return result, status
+                    return _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
+                                             outcome='conflicted', error=error), 409
                 # Only the encoder's journaled temporaries can disappear during anchoring.
                 temporary_paths = [record[0] for record in conn.execute(
                     "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
@@ -3247,21 +3566,19 @@ def _prepare_removal_operation(operation, row, *, _bulk=None):
                         item['asset_temporary'] = True
                 operation['artifacts'] = json.dumps(artifacts)
                 operation['phase'] = 'prepared'
-                if stopping:
-                    conn.execute("UPDATE removal_operations SET expected_revision=?, artifacts=?, phase='prepared' "
-                                 "WHERE actor_id=? AND mutation_id=?",
-                                 (expected, operation['artifacts'], operation['actor_id'], mutation_id))
-                else:
-                    _insert_removal_operation(conn, operation)
+                conn.execute("UPDATE removal_operations SET expected_revision=?, artifacts=?, phase='prepared' "
+                             "WHERE actor_id=? AND mutation_id=?",
+                             (expected, operation['artifacts'], operation['actor_id'], mutation_id))
                 assets.invalidate([download_id], conn=conn, preserve_cached=True)
         _removal_checkpoint('prepared', operation)
-        return _recover_removal_operation(operation, request_actor=has_request_context())
+        return _recover_removal_operation(operation)
     except OSError:
         return _removal_unresolved()
 
 
 def _bulk_clear_checkpoint(phase, operation):
-    """Crash-injection seam after durable bulk acceptance and target results."""
+    """Check the execution deadline between captured targets."""
+    command_dispatch.check_deadline()
 
 
 def _bulk_clear_actor(conn, operation=None, request_actor=True):
@@ -3375,90 +3692,102 @@ def _save_bulk_clear_result(conn, operation):
 def _recover_bulk_clear_operation(operation, request_actor=True):
     # Match single-entry removal's file/scheduler boundary. SQLite transactions
     # only cover admission/results; discovery and all file effects run outside.
-    with _file_operation_lock:
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            current = conn.execute('SELECT * FROM bulk_clear_scopes WHERE id=?', (operation['id'],)).fetchone()
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        current = conn.execute('SELECT * FROM bulk_clear_scopes WHERE id=?', (operation['id'],)).fetchone()
+        actor, status = _bulk_clear_actor(conn, operation, request_actor)
+        if actor is None:
+            return _bulk_clear_denied(status)
+        if current is None:
+            receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                                   (operation['actor_id'], operation['mutation_id'])).fetchone()
+            if receipt is not None:
+                return json.loads(receipt['response']), receipt['status']
+            match = MUTATION_ID_PATTERN.fullmatch(operation['mutation_id'])
+            return {'error': 'Mutation unavailable', 'final': bool(match and int(match.group(1))/1000 < time.time()-MUTATION_REPLAY_SECONDS)}, 404
+        operation = dict(current)
+        actor, status = _bulk_clear_actor(conn, operation, request_actor)
+        if actor is None:
+            return _bulk_clear_denied(status)
+        if operation['phase'] == 'completed':
+            receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                                   (operation['actor_id'], operation['mutation_id'])).fetchone()
+            return (json.loads(receipt['response']), receipt['status']) if receipt else (_bulk_clear_result(conn, operation), 200)
+        targets = [dict(row) for row in conn.execute("SELECT * FROM bulk_clear_targets WHERE scope_id=? AND state='pending' ORDER BY target_id", (operation['id'],))]
+    for target in targets:
+        with db() as conn:
             actor, status = _bulk_clear_actor(conn, operation, request_actor)
             if actor is None:
                 return _bulk_clear_denied(status)
-            if current is None:
-                receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
-                                       (operation['actor_id'], operation['mutation_id'])).fetchone()
-                if receipt is not None:
-                    return json.loads(receipt['response']), receipt['status']
-                match = MUTATION_ID_PATTERN.fullmatch(operation['mutation_id'])
-                return {'error': 'Mutation unavailable', 'final': bool(match and int(match.group(1))/1000 < time.time()-MUTATION_REPLAY_SECONDS)}, 404
-            operation = dict(current)
-            actor, status = _bulk_clear_actor(conn, operation, request_actor)
-            if actor is None:
+            child = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                                 (actor['id'], target['child_mutation_id'])).fetchone()
+            row = conn.execute('SELECT removal_revision,status,filename FROM downloads WHERE id=?', (target['target_id'],)).fetchone()
+        state, files_deleted = 'pending', 0
+        if child is None and (row is None or str(row['removal_revision']) != target['expected_revision']
+                              or row['status'] not in HISTORY_STATUSES):
+            state = 'retained'
+        else:
+            payload = {'client_mutation_id': target['child_mutation_id'],
+                       'expected_revision': target['expected_revision'], 'scope': 'entry-and-files'}
+            with _command_dispatcher.hold_resources(_command_resources(
+                target['target_id'], row['filename'] if row else None,
+            )):
+                result, status = _execute_removal_mutation(target['target_id'], payload, _bulk=operation)
+            if status in (401, 403):
                 return _bulk_clear_denied(status)
-            if operation['phase'] == 'completed':
-                receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
-                                       (operation['actor_id'], operation['mutation_id'])).fetchone()
-                return (json.loads(receipt['response']), receipt['status']) if receipt else (_bulk_clear_result(conn, operation), 200)
-            targets = [dict(row) for row in conn.execute("SELECT * FROM bulk_clear_targets WHERE scope_id=? AND state='pending' ORDER BY target_id", (operation['id'],))]
-        for target in targets:
-            with db() as conn:
+            if status == 429:
+                # The accepted set survives shared admission limits. A later
+                # deliberate check continues it without choosing new targets.
+                break
+            if status == 200 and result.get('removed') is True:
+                state = 'removed'
+                with db() as conn:
+                    child = conn.execute('SELECT artifacts FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                                         (operation['actor_id'], target['child_mutation_id'])).fetchone()
+                files_deleted = len(json.loads(child['artifacts'])) if child else 0
+            elif status in (400, 404, 409):
+                state = 'retained' if result.get('mutation', {}).get('outcome') == 'conflicted' else 'failed'
+        if state != 'pending':
+            with _db_lock, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
                 actor, status = _bulk_clear_actor(conn, operation, request_actor)
                 if actor is None:
                     return _bulk_clear_denied(status)
-                child = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
-                                     (actor['id'], target['child_mutation_id'])).fetchone()
-                row = conn.execute('SELECT removal_revision,status FROM downloads WHERE id=?', (target['target_id'],)).fetchone()
-            state, files_deleted = 'pending', 0
-            if child is None and (row is None or str(row['removal_revision']) != target['expected_revision']
-                                  or row['status'] not in HISTORY_STATUSES):
-                state = 'retained'
-            else:
-                payload = {'client_mutation_id': target['child_mutation_id'],
-                           'expected_revision': target['expected_revision'], 'scope': 'entry-and-files'}
-                result, status = _execute_removal_mutation(target['target_id'], payload, _bulk=operation)
-                if status in (401, 403):
-                    return _bulk_clear_denied(status)
-                if status == 429:
-                    # The accepted set survives shared admission limits. A later
-                    # deliberate check continues it without choosing new targets.
-                    break
-                if status == 200 and result.get('removed') is True:
-                    state = 'removed'
-                    with db() as conn:
-                        child = conn.execute('SELECT artifacts FROM removal_operations WHERE actor_id=? AND mutation_id=?',
-                                             (operation['actor_id'], target['child_mutation_id'])).fetchone()
-                    files_deleted = len(json.loads(child['artifacts'])) if child else 0
-                elif status in (400, 404, 409):
-                    state = 'retained' if result.get('mutation', {}).get('outcome') == 'conflicted' else 'failed'
-            if state != 'pending':
-                with _db_lock, db() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    actor, status = _bulk_clear_actor(conn, operation, request_actor)
-                    if actor is None:
-                        return _bulk_clear_denied(status)
-                    conn.execute('UPDATE bulk_clear_targets SET state=?,files_deleted=? WHERE scope_id=? AND target_id=?',
-                                 (state, files_deleted, operation['id'], target['target_id']))
-                    operation['revision'] += 1
-                    conn.execute('UPDATE bulk_clear_scopes SET revision=?,recorded_at=? WHERE id=?',
-                                 (operation['revision'], time.time(), operation['id']))
-                _bulk_clear_checkpoint('target_completed', operation)
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            actor, status = _bulk_clear_actor(conn, operation, request_actor)
-            if actor is None:
-                return _bulk_clear_denied(status)
-            operation, result = _save_bulk_clear_result(conn, operation)
-        _bulk_clear_checkpoint('completed' if operation['phase'] == 'completed' else 'pending', operation)
-        _publish_metadata_change('bulk-clear')
-        return result, 200
+                conn.execute('UPDATE bulk_clear_targets SET state=?,files_deleted=? WHERE scope_id=? AND target_id=?',
+                             (state, files_deleted, operation['id'], target['target_id']))
+                operation['revision'] += 1
+                conn.execute('UPDATE bulk_clear_scopes SET revision=?,recorded_at=? WHERE id=?',
+                             (operation['revision'], time.time(), operation['id']))
+            _bulk_clear_checkpoint('target_completed', operation)
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor, status = _bulk_clear_actor(conn, operation, request_actor)
+        if actor is None:
+            return _bulk_clear_denied(status)
+        operation, result = _save_bulk_clear_result(conn, operation)
+    _bulk_clear_checkpoint('completed' if operation['phase'] == 'completed' else 'pending', operation)
+    _publish_metadata_change('bulk-clear')
+    return result, 200
 
 
 def _recover_bulk_clear_operations():
     with db() as conn:
-        operations = [dict(row) for row in conn.execute("SELECT * FROM bulk_clear_scopes WHERE phase='pending'")]
+        operations = [dict(row) for row in conn.execute(
+            "SELECT s.* FROM bulk_clear_scopes s WHERE s.phase='pending' AND NOT EXISTS "
+            "(SELECT 1 FROM command_operations o WHERE o.actor_id=s.actor_id AND o.mutation_id=s.mutation_id "
+            "AND o.operation_status IN ('accepted','running'))"
+        )]
     for operation in operations:
-        _recover_bulk_clear_operation(operation, request_actor=False)
+        result, status = _recover_bulk_clear_operation(operation, request_actor=False)
+        if status == 200 and not result.get('pending'):
+            with _db_lock, db() as conn:
+                conn.execute("UPDATE command_operations SET operation_status='succeeded' "
+                             "WHERE actor_id=? AND mutation_id=? AND operation_status='interrupted'",
+                             (operation['actor_id'], operation['mutation_id']))
 
 
-def _execute_bulk_clear(kind, payload):
+def _execute_bulk_clear(kind, payload, *, asynchronous=False):
+    acceptance = None
     mutation_id = payload.get('client_mutation_id')
     match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
     if (set(payload) != {'client_mutation_id','scope_id','expected_revision'} or match is None
@@ -3466,80 +3795,108 @@ def _execute_bulk_clear(kind, payload):
             or not re.fullmatch('[0-9a-f]{32}', payload['scope_id'])):
         return {'error': 'Invalid clear request; use a confirmed scope'}, 400
     fingerprint = hashlib.sha256(json.dumps([kind + '.clear', payload], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    with _file_operation_lock:
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            actor, status = _bulk_clear_actor(conn)
-            if actor is None:
-                return _bulk_clear_denied(status)
-            receipt = conn.execute('SELECT * FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
-                                   (actor['id'], mutation_id)).fetchone()
-            if receipt is not None and receipt['fingerprint'] != fingerprint:
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        actor, status = _bulk_clear_actor(conn)
+        if actor is None:
+            return _bulk_clear_denied(status)
+        receipt = conn.execute('SELECT * FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
+        if receipt is not None and receipt['fingerprint'] != fingerprint:
+            return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+        operation = conn.execute('SELECT * FROM bulk_clear_scopes WHERE id=? AND actor_id=? AND kind=?',
+                                 (payload['scope_id'], actor['id'], kind)).fetchone()
+        if operation is None:
+            return {'error': 'Clear scope unavailable; preview again'}, 409
+        operation = dict(operation)
+        actor, status = _bulk_clear_actor(conn, operation)
+        if actor is None:
+            return _bulk_clear_denied(status)
+        if receipt is not None and not operation['mutation_id']:
+            return json.loads(receipt['response']), receipt['status']
+        if operation['mutation_id']:
+            if operation['mutation_id'] != mutation_id or operation['fingerprint'] != fingerprint:
+                return {'error': 'Clear scope already accepted', 'code': 'mutation_id_conflict'}, 409
+        else:
+            now = time.time()
+            _prune_mutation_receipts(conn, now)
+            if conn.execute('SELECT 1 FROM rename_operations WHERE actor_id=? AND mutation_id=?', (actor['id'], mutation_id)).fetchone():
                 return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-            operation = conn.execute('SELECT * FROM bulk_clear_scopes WHERE id=? AND actor_id=? AND kind=?',
-                                     (payload['scope_id'], actor['id'], kind)).fetchone()
-            if operation is None:
-                return {'error': 'Clear scope unavailable; preview again'}, 409
-            operation = dict(operation)
-            actor, status = _bulk_clear_actor(conn, operation)
-            if actor is None:
-                return _bulk_clear_denied(status)
-            if receipt is not None and not operation['mutation_id']:
-                return json.loads(receipt['response']), receipt['status']
-            if operation['mutation_id']:
-                if operation['mutation_id'] != mutation_id or operation['fingerprint'] != fingerprint:
-                    return {'error': 'Clear scope already accepted', 'code': 'mutation_id_conflict'}, 409
-            else:
-                now = time.time()
-                _prune_mutation_receipts(conn, now)
-                if conn.execute('SELECT 1 FROM rename_operations WHERE actor_id=? AND mutation_id=?', (actor['id'], mutation_id)).fetchone():
-                    return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
-                counts = conn.execute('SELECT COUNT(*), COALESCE(SUM(recorded_at > ?),0) FROM mutation_receipts WHERE actor_id=?',
-                                      (now - 60, actor['id'])).fetchone()
-                active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id=? AND (phase != 'done' OR NOT EXISTS "
-                                      '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=rename_operations.actor_id AND r.mutation_id=rename_operations.mutation_id))', (actor['id'],)).fetchone()[0]
-                required = 1 + (conn.execute('SELECT COUNT(*) FROM bulk_clear_targets WHERE scope_id=?', (operation['id'],)).fetchone()[0] if kind == 'library' else 0)
-                reserved = conn.execute("SELECT COUNT(*) FROM bulk_clear_targets t JOIN bulk_clear_scopes s ON s.id=t.scope_id "
-                                        "WHERE s.actor_id=? AND s.phase='pending' AND t.state='pending' AND NOT EXISTS "
-                                        '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=s.actor_id AND r.mutation_id=t.child_mutation_id)',
-                                        (actor['id'],)).fetchone()[0]
-                if counts[0] + active + reserved + required > MUTATION_ACTOR_RECEIPT_LIMIT or counts[1] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
-                    limited = dict(operation, mutation_id=mutation_id)
-                    return _bulk_clear_result(conn, limited, outcome='rejected', error='Too many mutations; wait before submitting more'), 429
-                outcome, error, status = None, None, 200
-                if (int(match.group(1))/1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1))/1000 > now + 300
-                        or operation['created_at'] < now - MUTATION_REPLAY_SECONDS):
-                    outcome, error, status = 'rejected', 'Clear request expired; review a new preview', 400
-                elif not isinstance(payload['expected_revision'], str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', payload['expected_revision']):
-                    outcome, error, status = 'rejected', 'Expected revision must be a decimal string', 400
-                elif payload['expected_revision'] != '0':
-                    outcome, error, status = 'conflicted', 'Clear scope changed; review a new preview', 409
-                if error:
-                    operation.update(mutation_id=mutation_id, fingerprint=fingerprint, phase='completed')
-                    conn.execute("UPDATE bulk_clear_scopes SET mutation_id=?,fingerprint=?,phase='completed',recorded_at=? WHERE id=?",
-                                 (mutation_id, fingerprint, now, operation['id']))
-                    result = _bulk_clear_result(conn, operation, outcome=outcome, error=error)
-                    conn.execute('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?,?)',
-                                 (actor['id'], mutation_id, 'bulk:' + kind, fingerprint, status, json.dumps(result), now))
-                    return result, status
-                operation.update(mutation_id=mutation_id, fingerprint=fingerprint, revision=1, phase='pending')
-                conn.execute("UPDATE bulk_clear_scopes SET mutation_id=?,fingerprint=?,revision=1,phase='pending',recorded_at=? WHERE id=?",
+            counts = conn.execute('SELECT COUNT(*), COALESCE(SUM(recorded_at > ?),0) FROM mutation_receipts WHERE actor_id=?',
+                                  (now - 60, actor['id'])).fetchone()
+            active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id=? AND (phase != 'done' OR NOT EXISTS "
+                                  '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=rename_operations.actor_id AND r.mutation_id=rename_operations.mutation_id))', (actor['id'],)).fetchone()[0]
+            required = 1 + (conn.execute('SELECT COUNT(*) FROM bulk_clear_targets WHERE scope_id=?', (operation['id'],)).fetchone()[0] if kind == 'library' else 0)
+            reserved = conn.execute("SELECT COUNT(*) FROM bulk_clear_targets t JOIN bulk_clear_scopes s ON s.id=t.scope_id "
+                                    "WHERE s.actor_id=? AND s.phase='pending' AND t.state='pending' AND NOT EXISTS "
+                                    '(SELECT 1 FROM mutation_receipts r WHERE r.actor_id=s.actor_id AND r.mutation_id=t.child_mutation_id)',
+                                    (actor['id'],)).fetchone()[0]
+            if counts[0] + active + reserved + required > MUTATION_ACTOR_RECEIPT_LIMIT or counts[1] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
+                limited = dict(operation, mutation_id=mutation_id)
+                return _bulk_clear_result(conn, limited, outcome='rejected', error='Too many mutations; wait before submitting more'), 429
+            outcome, error, status = None, None, 200
+            if (int(match.group(1))/1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1))/1000 > now + 300
+                    or operation['created_at'] < now - MUTATION_REPLAY_SECONDS):
+                outcome, error, status = 'rejected', 'Clear request expired; review a new preview', 400
+            elif not isinstance(payload['expected_revision'], str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', payload['expected_revision']):
+                outcome, error, status = 'rejected', 'Expected revision must be a decimal string', 400
+            elif payload['expected_revision'] != '0':
+                outcome, error, status = 'conflicted', 'Clear scope changed; review a new preview', 409
+            if error:
+                operation.update(mutation_id=mutation_id, fingerprint=fingerprint, phase='completed')
+                conn.execute("UPDATE bulk_clear_scopes SET mutation_id=?,fingerprint=?,phase='completed',recorded_at=? WHERE id=?",
                              (mutation_id, fingerprint, now, operation['id']))
-                if kind == 'history':
-                    targets = conn.execute('SELECT target_id FROM bulk_clear_targets WHERE scope_id=?', (operation['id'],)).fetchall()
-                    for target in targets:
-                        removed = conn.execute("DELETE FROM download_attempts WHERE id=? AND status NOT IN ('starting','downloading','paused')", (target['target_id'],)).rowcount
-                        conn.execute('UPDATE bulk_clear_targets SET state=? WHERE scope_id=? AND target_id=?',
-                                     ('removed' if removed else 'retained', operation['id'], target['target_id']))
-                    operation['phase'] = 'completed'
-                    conn.execute("UPDATE bulk_clear_scopes SET phase='completed' WHERE id=?", (operation['id'],))
-                result = _bulk_clear_result(conn, operation)
+                result = _bulk_clear_result(conn, operation, outcome=outcome, error=error)
+                conn.execute('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?,?)',
+                             (actor['id'], mutation_id, 'bulk:' + kind, fingerprint, status, json.dumps(result), now))
+                return result, status
+            operation.update(mutation_id=mutation_id, fingerprint=fingerprint, revision=1, phase='pending')
+            conn.execute("UPDATE bulk_clear_scopes SET mutation_id=?,fingerprint=?,revision=1,phase='pending',recorded_at=? WHERE id=?",
+                         (mutation_id, fingerprint, now, operation['id']))
+            if kind == 'history':
+                targets = conn.execute('SELECT target_id FROM bulk_clear_targets WHERE scope_id=?', (operation['id'],)).fetchall()
+                for target in targets:
+                    removed = conn.execute("DELETE FROM download_attempts WHERE id=? AND status NOT IN ('starting','downloading','paused')", (target['target_id'],)).rowcount
+                    conn.execute('UPDATE bulk_clear_targets SET state=? WHERE scope_id=? AND target_id=?',
+                                 ('removed' if removed else 'retained', operation['id'], target['target_id']))
+                operation['phase'] = 'completed'
+                conn.execute("UPDATE bulk_clear_scopes SET phase='completed' WHERE id=?", (operation['id'],))
+            result = _bulk_clear_result(conn, operation)
+            if kind == 'library':
+                if not _admit_operation(conn, actor, mutation_id, 'library.clear', 'bulk:library', fingerprint, result,
+                                        payload={'scope_id': operation['id']}):
+                    # Restore the preview in the same transaction so overload
+                    # never consumes a confirmation or its mutation ID.
+                    conn.execute("UPDATE bulk_clear_scopes SET mutation_id=NULL,fingerprint=NULL,revision=0,"
+                                 "phase='preview',recorded_at=? WHERE id=?", (now, operation['id']))
+                    return _operation_overload()
+                acceptance = result
+            else:
                 conn.execute('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?,?)',
                              (actor['id'], mutation_id, 'bulk:' + kind, fingerprint, 200, json.dumps(result), now))
-        _bulk_clear_checkpoint('accepted', operation)
-        if kind == 'history':
-            _publish_metadata_change('bulk-clear')
-        return _recover_bulk_clear_operation(operation)
+        queued = kind == 'library' and _read_operation(conn, actor, mutation_id) is not None
+        if queued and operation['phase'] == 'pending' and not _requeue_interrupted_operation(
+            conn, actor['id'], mutation_id,
+        ):
+            return _operation_overload()
+    if queued:
+        return _operation_reply(actor['id'], mutation_id, asynchronous=asynchronous, acceptance=acceptance)
+    if kind == 'history':
+        _publish_metadata_change('bulk-clear')
+    if operation['mutation_id'] and receipt is not None:
+        return json.loads(receipt['response']), receipt['status']
+    return result, 200
+
+
+def _run_library_clear_operation(command):
+    with db() as conn:
+        operation = conn.execute('SELECT * FROM bulk_clear_scopes WHERE id=? AND actor_id=? AND mutation_id=?',
+                                 (command['payload']['scope_id'], command['actor_id'], command['mutation_id'])).fetchone()
+    if operation is None:
+        return {'error': 'Clear scope unavailable'}, 404
+    operation = dict(operation)
+    _bulk_clear_checkpoint('accepted', operation)
+    return _recover_bulk_clear_operation(operation, request_actor=False)
 
 
 def _bulk_clear_route(kind):
@@ -3557,7 +3914,10 @@ def _bulk_clear_route(kind):
             return jsonify(preview), status
         payload = {'scope_id': preview['scope_id'], 'expected_revision': preview['revision'],
                    'client_mutation_id': str(int(time.time() * 1000)) + '-' + secrets.token_hex(16)}
-    result, status = _execute_bulk_clear(kind, payload)
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    with _operation_compatibility(asynchronous or kind == 'history') as available:
+        result, status = (_execute_bulk_clear(kind, payload, asynchronous=asynchronous)
+                          if available else _operation_overload())
     if legacy and status == 200:
         if result.get('pending') or result.get('failed'):
             result, status = {'error': 'Clear not confirmed; file recovery requires intervention'}, 500
@@ -3632,37 +3992,6 @@ def _db_remove_download_from_playlists(conn, download_id):
             (now, playlist_id),
         )
     return len(affected)
-
-
-def db_clear_library():
-    with _file_operation_lock:
-        placeholders = ','.join('?' for _ in HISTORY_STATUSES)
-        fallback_dir = db_get_preferences().get('download_dir', '.')
-        assets = _get_asset_queue()
-        with assets.publication_lock, _worker_condition:
-            with db() as conn:
-                entries = [dict(row) for row in conn.execute(
-                    f'SELECT * FROM downloads WHERE status IN ({placeholders})', HISTORY_STATUSES)]
-            for entry in entries:
-                _assert_no_pending_rename(entry)
-            with _db_lock, db() as conn:
-                assets.invalidate([entry['id'] for entry in entries], conn=conn)
-            # A failed cleanup retains the rows, as before. The accepted set is
-            # fixed so a newly finished download cannot be removed unexamined.
-            removing_ids = {entry['id'] for entry in entries}
-            for entry in entries:
-                entry['_removing_ids'] = removing_ids
-            files_deleted = sum(delete_download_artifacts(entry, fallback_dir) for entry in entries)
-            rows = 0
-            with _db_lock, db() as conn:
-                for entry in entries:
-                    current = conn.execute('SELECT status, filename FROM downloads WHERE id = ?', (entry['id'],)).fetchone()
-                    if current is not None and current['status'] in HISTORY_STATUSES and current['filename'] == entry['filename']:
-                        _db_remove_download_from_playlists(conn, entry['id'])
-                        rows += conn.execute('DELETE FROM downloads WHERE id = ?', (entry['id'],)).rowcount
-        if rows:
-            event_bus.publish('change', {'reason': 'clear', 'count': rows})
-        return rows, files_deleted
 
 
 def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_first=False,
@@ -4176,6 +4505,86 @@ def _matches_history_terms(entry, terms, duration_conditions, search_key):
     )
 
 
+_library_eligibility_lock = threading.Lock()
+_library_eligibility_worker = command_dispatch.WorkerPool(max_workers=1, thread_name_prefix='vdl-library-eligibility')
+_library_eligibility_db = None
+_library_eligibility = {}
+_library_eligibility_refresh = None
+_library_eligibility_next_check = 0
+
+
+def _uses_library_eligibility_snapshot():
+    return has_request_context() and request.headers.get('X-VDL-Async') == '1'
+
+
+def _library_eligibility_key(entry):
+    return entry['id'], entry['created_at'], entry['filename']
+
+
+def _refresh_library_eligibility(database):
+    global _library_eligibility, _library_eligibility_next_check
+    try:
+        allowed = _trusted_download_directories()
+        found = {}
+        cursor = 0
+        while database == DB_PATH:
+            with db() as conn:
+                batch = conn.execute(
+                    "SELECT rowid, id, created_at, filename FROM downloads "
+                    "WHERE status='finished' AND rowid>? ORDER BY rowid LIMIT 100",
+                    (cursor,),
+                ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                entry = dict(row)
+                try:
+                    path = entry['filename']
+                    info = os.stat(path) if path and _is_allowed_download_path(path, allowed) else None
+                    found[_library_eligibility_key(entry)] = (
+                        AssetQueue._stat_identity(info) if info and stat.S_ISREG(info.st_mode) else False
+                    )
+                except OSError:
+                    found[_library_eligibility_key(entry)] = False
+            cursor = batch[-1]['rowid']
+        with _library_eligibility_lock:
+            if database != _library_eligibility_db or database != DB_PATH:
+                return
+            # A newly recorded positive observation matches the published row.
+            # Only negative observations or their removal change the catalog.
+            changed = found != _library_eligibility and (
+                any(_library_eligibility.get(key) not in (None, observed) for key, observed in found.items())
+                or any(not observed for key, observed in found.items() if key not in _library_eligibility)
+                or any(not observed for key, observed in _library_eligibility.items() if key not in found)
+            )
+            _library_eligibility = found
+        if changed:
+            _publish_metadata_change('library-eligibility')
+    finally:
+        with _library_eligibility_lock:
+            if database == _library_eligibility_db:
+                _library_eligibility_next_check = time.monotonic() + 5
+
+
+def _observed_library_entries(entries):
+    global _library_eligibility_db, _library_eligibility, _library_eligibility_refresh, _library_eligibility_next_check
+    with _library_eligibility_lock:
+        if _library_eligibility_db != DB_PATH:
+            _library_eligibility_db = DB_PATH
+            _library_eligibility = {}
+            _library_eligibility_next_check = 0
+        if (time.monotonic() >= _library_eligibility_next_check
+                and (_library_eligibility_refresh is None or _library_eligibility_refresh.done())):
+            _library_eligibility_refresh = _library_eligibility_worker.submit(_refresh_library_eligibility, DB_PATH)
+        snapshot = _library_eligibility
+    # A new filename is a fresh publication hint. Media delivery checks the
+    # authorized row and file identity independently before opening the file.
+    return [
+        entry for entry in entries if entry['filename']
+        and snapshot.get(_library_eligibility_key(entry), True)
+    ]
+
+
 def _playable_library_entry(entry, allowed_bases=None):
     if entry.get('status') != 'finished':
         return False
@@ -4587,11 +4996,13 @@ def _restore_rotation_timer():
 
 
 def _new_rotation_members():
-    allowed_bases = _trusted_download_directories()
-    ids = list(dict.fromkeys(
-        str(entry['id']) for entry in db_list_downloads(statuses=('finished',))
-        if _playable_library_entry(entry, allowed_bases)
-    ))
+    entries = db_list_downloads(statuses=('finished',))
+    if _uses_library_eligibility_snapshot():
+        entries = _observed_library_entries(entries)
+    else:
+        allowed_bases = _trusted_download_directories()
+        entries = [entry for entry in entries if _playable_library_entry(entry, allowed_bases)]
+    ids = list(dict.fromkeys(str(entry['id']) for entry in entries))
     _rotation_shuffle(ids)
     return ids
 
@@ -4752,17 +5163,8 @@ def resolve_shuffle_pool(user_id, is_admin, minimum_height,
     """Resolve the live authorized pool and whether legacy metadata blocks it."""
     candidates = []
     metadata_pending = False
-    allowed_bases = _trusted_download_directories()
-    for entry in db_list_downloads(user_id, is_admin=is_admin, statuses=('finished',)):
-        if entry.get('status') != 'finished':
-            continue
-        filename = entry.get('filename')
-        if not filename or not os.path.isfile(filename):
-            continue
-        if Path(filename).suffix.lower() not in BROWSER_VIDEO_EXTENSIONS:
-            continue
-        real_path = os.path.realpath(filename)
-        if not _is_allowed_download_path(real_path, allowed_bases):
+    for entry in _visible_playable_library_entries(user_id, is_admin):
+        if Path(entry['filename']).suffix.lower() not in BROWSER_VIDEO_EXTENSIONS:
             continue
 
         height = _history_quality_height(entry.get('resolution'))
@@ -7302,45 +7704,6 @@ def progress_hook(d, download_id):
         _clear_eta_estimate(download_id)
 
 
-def summarize_formats(info_dict):
-    """Reduce yt-dlp's info_dict['formats'] to a compact, JSON-serialisable
-    list of descriptors. Only the fields useful for display or future
-    fallback-format selection are kept; per-format URLs and cookies are
-    intentionally dropped.
-
-    Returns None if no formats are listed (e.g. extractors that yield a
-    single direct URL without a format table).
-    """
-    if not info_dict:
-        return None
-    raw = info_dict.get('formats') or []
-    if not raw:
-        return None
-    out = []
-    for f in raw:
-        if not isinstance(f, dict):
-            continue
-        out.append({
-            'format_id':   f.get('format_id'),
-            'ext':         f.get('ext'),
-            'resolution':  f.get('resolution') or (
-                f"{f.get('width')}x{f.get('height')}"
-                if f.get('width') and f.get('height') else None
-            ),
-            'height':      f.get('height'),
-            'fps':         f.get('fps'),
-            'vcodec':      f.get('vcodec'),
-            'acodec':      f.get('acodec'),
-            'abr':         f.get('abr'),
-            'tbr':         f.get('tbr'),
-            'filesize':    f.get('filesize') or f.get('filesize_approx'),
-            'format_note': f.get('format_note'),
-            'protocol':    f.get('protocol'),
-            'format':      f.get('format'),  # human-readable summary line
-        })
-    return out
-
-
 def pick_best_format_id(formats_summary):
     """Choose the best concrete format_id from the summarised formats list
     captured by `summarize_formats()`. "Best" means: highest video height;
@@ -8283,8 +8646,7 @@ def _ingest_watched_file(source_path, expected_signature, *,
         if copy_identity[2] != received:
             raise IngestSourceChanged()
 
-        with _upload_lock:
-            final_path = _publish_mounted_file(temporary_path, output_dir, original_name)
+        final_path = _publish_mounted_file(temporary_path, output_dir, original_name)
 
         if _current_file_identity(final_path) != copy_identity:
             raise IngestSourceChanged()
@@ -8948,7 +9310,36 @@ def extension_status():
     })
 
 
+def _compatibility_download_work(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if request.method == 'OPTIONS':
+            return function(*args, **kwargs)
+        if request.endpoint != 'extension_downloads' and request.headers.get('X-VDL-Async') == '1' and request.is_json:
+            limit = 16384 if request.endpoint == 'add_download' else 4096
+            body, error = _read_json_body(limit)
+            if error is not None:
+                return error
+            if 'client_mutation_id' in body:
+                return function(*args, **kwargs)
+        if not _download_compatibility.acquire(blocking=False):
+            return jsonify({'error': 'Download compatibility capacity is full'}), 503
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _download_compatibility.release()
+    return wrapped
+
+
+def _handoff_companion_download(url, download_id, cookies):
+    with _cancel_lock:
+        _cancel_flags.pop(download_id, None)
+        _pause_flags.pop(download_id, None)
+    enqueue_download(url, download_id, cookies)
+
+
 @app.route('/api/extension/downloads', methods=['POST', 'OPTIONS'])
+@_compatibility_download_work
 def extension_downloads():
     if request.method == 'OPTIONS':
         return _companion_preflight('POST')
@@ -8995,10 +9386,7 @@ def extension_downloads():
     if event_reason:
         event_bus.publish('change', {'reason': event_reason, 'id': row['id']})
     if action in ('started', 'resumed'):
-        with _cancel_lock:
-            _cancel_flags.pop(row['id'], None)
-            _pause_flags.pop(row['id'], None)
-        enqueue_download(canonical_url, row['id'], cookies)
+        _download_handoff.submit(_handoff_companion_download, canonical_url, row['id'], cookies).result()
     response_action = 'already_active' if action in ('existing', 'already_active') else action
     return jsonify({
         'id': row['id'],
@@ -9097,6 +9485,7 @@ def _can_manage_download_visibility(entry):
 
 
 @app.route('/api/download', methods=['POST'])
+@_compatibility_download_work
 def add_download():
     data, error = _read_json_body(16384)
     if error is not None:
@@ -9134,7 +9523,7 @@ def add_download():
     if requested_filename:
         db_update_download(download_id, requested_filename=requested_filename)
 
-    enqueue_download(url, download_id)
+    _download_handoff.submit(enqueue_download, url, download_id).result()
 
     return jsonify({"message": "Download started", "id": download_id})
 
@@ -9330,20 +9719,19 @@ def _upload_cleanup(operation, *, preserve_final=False):
 
 
 def _finish_upload_failure(download_id, phase, message, *, interrupted=False):
-    with _upload_lock:
-        with db() as conn:
-            row = conn.execute('SELECT * FROM upload_operations WHERE id=?', (download_id,)).fetchone()
-        if row is None or row['phase'] == 'published':
-            return
-        operation = dict(row)
-        clean = _upload_cleanup(operation)
-        status = 'interrupted' if interrupted else 'cancelled' if phase == 'cancelled' else 'error'
-        with _db_lock, db() as conn:
-            conn.execute('UPDATE upload_operations SET phase=?,revision=revision+1,cleanup_pending=? WHERE id=?',
-                         (phase, not clean, download_id))
-            conn.execute('UPDATE downloads SET status=?,progress=?,finished_at=? WHERE id=?',
-                         (status, message if clean else 'Upload recovery requires intervention', time.time(), download_id))
-            download_history.record(conn, download_id)
+    with db() as conn:
+        row = conn.execute('SELECT * FROM upload_operations WHERE id=?', (download_id,)).fetchone()
+    if row is None or row['phase'] == 'published':
+        return
+    operation = dict(row)
+    clean = _upload_cleanup(operation)
+    status = 'interrupted' if interrupted else 'cancelled' if phase == 'cancelled' else 'error'
+    with _db_lock, db() as conn:
+        conn.execute('UPDATE upload_operations SET phase=?,revision=revision+1,cleanup_pending=? WHERE id=?',
+                     (phase, not clean, download_id))
+        conn.execute('UPDATE downloads SET status=?,progress=?,finished_at=? WHERE id=?',
+                     (status, message if clean else 'Upload recovery requires intervention', time.time(), download_id))
+        download_history.record(conn, download_id)
     _publish_metadata_change('upload')
 
 
@@ -9362,6 +9750,12 @@ def _recover_upload_operations():
             _finish_upload_failure(operation['id'], 'cancelled' if cancelled else 'failed',
                                    'Cancelled' if cancelled else 'Upload interrupted; choose the file again',
                                    interrupted=not cancelled)
+
+
+def _upload_registration_reply(result, status):
+    if status == 202 and request.headers.get('X-VDL-Async') == '1':
+        result = _upload_operation_status(result)
+    return jsonify(result), status
 
 
 @app.route('/api/upload', methods=['POST'])
@@ -9399,12 +9793,23 @@ def start_video_upload():
                 return jsonify({'error': 'Authentication required'}), 401
             replay = _upload_admission(conn, actor, mutation_id, fingerprint, download_id, existing_only=True)
             if replay:
-                return jsonify(replay[0]), replay[1]
+                return _upload_registration_reply(*replay)
             if mutation_id is None:
                 operation = _authorized_upload(conn, download_id, actor)
                 if operation and operation['fingerprint'] == fingerprint:
-                    return jsonify(_upload_result(conn, download_id, action='upload.register')), 202
-        output_dir = _prepare_upload_directory(db_get_preferences().get('download_dir', '.'))
+                    return _upload_registration_reply(_upload_result(conn, download_id, action='upload.register'), 202)
+        configured_directory = db_get_preferences().get('download_dir', '.')
+        if request.headers.get('X-VDL-Async') == '1':
+            output_dir = os.path.abspath(configured_directory)
+        else:
+            if not _upload_directory_capacity.acquire(blocking=False):
+                return jsonify({'error': 'Upload directory preparation capacity is full'}), 503
+            preparation = _upload_directory_workers.submit(_prepare_upload_directory, configured_directory)
+            preparation.add_done_callback(lambda _future: _upload_directory_capacity.release())
+            try:
+                output_dir = preparation.result(timeout=30)
+            except TimeoutError:
+                return jsonify({'error': 'Upload directory preparation is still busy'}), 503
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _tag_actor(conn)
@@ -9412,7 +9817,7 @@ def start_video_upload():
                 return jsonify({'error': 'Authentication required'}), 401
             admission = _upload_admission(conn, actor, mutation_id, fingerprint, download_id)
             if admission:
-                return jsonify(admission[0]), admission[1]
+                return _upload_registration_reply(*admission)
             existing = conn.execute('SELECT * FROM upload_operations WHERE id=?', (download_id,)).fetchone()
             if existing:
                 if existing['actor_id'] != actor['id'] or existing['fingerprint'] != fingerprint:
@@ -9424,6 +9829,11 @@ def start_video_upload():
                                       "AND phase IN ('registered','transferring','processing','publishing')", (actor['id'],)).fetchone()[0]
                 if active >= 100:
                     result, status = _upload_decline(download_id, mutation_id, 'Too many outstanding uploads', 429)
+                    return jsonify(result), status
+                outstanding = conn.execute("SELECT COUNT(*) FROM upload_operations WHERE "
+                                           "phase IN ('registered','transferring','processing','publishing')").fetchone()[0]
+                if outstanding >= 256:
+                    result, status = _upload_decline(download_id, mutation_id, 'Upload registration capacity is full', 503)
                     return jsonify(result), status
                 title = os.path.splitext(original_name)[0] or original_name
                 conn.execute("INSERT INTO downloads(id,url,status,progress,created_at,filesize,title,output_dir,"
@@ -9439,7 +9849,7 @@ def start_video_upload():
             _record_upload_receipt(conn, actor, mutation_id, fingerprint, result, 202)
         _upload_checkpoint('registered', {'id': download_id})
         _publish_metadata_change('upload')
-        return jsonify(result), 202
+        return _upload_registration_reply(result, 202)
     except ValueError as exc:
         result, status = _upload_decline(download_id, mutation_id, str(exc), 400)
         return jsonify(result), status
@@ -9450,31 +9860,45 @@ def start_video_upload():
         return jsonify({'error': 'Unable to start the video upload'}), 500
 
 
+def _upload_operation_status(result):
+    upload = result['upload']
+    phase = upload['phase']
+    outcome = {
+        'registered': 'accepted', 'transferring': 'running', 'processing': 'running',
+        'published': 'succeeded', 'cancelled': 'cancelled',
+        'failed': 'interrupted' if upload['download_status'] == 'interrupted' else 'failed',
+    }[phase]
+    return {**result, 'operation_id': upload['id'], 'operation_status': outcome,
+            'status_url': f"/api/upload/{upload['id']}/status"}
+
+
 @app.route('/api/upload/<download_id>/status', methods=['GET'])
 def upload_status(download_id):
-    with _db_lock, db() as conn:
-        conn.execute('BEGIN IMMEDIATE')
+    with db() as conn:
         actor = _tag_actor(conn)
         if actor is None:
             return jsonify({'error': 'Authentication required'}), 401
         if _authorized_upload(conn, download_id, actor) is None:
             return jsonify({'error': 'Upload unavailable'}), 404
-        response = jsonify(_upload_result(conn, download_id))
+        result = _upload_result(conn, download_id)
+        if request.headers.get('X-VDL-Async') == '1':
+            result = _upload_operation_status(result)
+        response = jsonify(result)
         response.headers['Cache-Control'] = 'no-store'
         return response
 
 
-def _cancel_upload(download_id, payload):
+def _cancel_upload(download_id, payload, *, actor_identity=None):
     mutation_id = payload.get('client_mutation_id')
     if 'client_mutation_id' in payload and mutation_id is None:
         return _upload_decline(download_id, mutation_id, 'Invalid mutation id', 400)
     if mutation_id is not None and set(payload) - {'client_mutation_id', 'expected_revision'}:
         return _upload_decline(download_id, mutation_id, 'Unsupported upload cancellation fields', 400)
     fingerprint = hashlib.sha256(json.dumps({'action':'upload.cancel','id':download_id,'payload':payload}, sort_keys=True).encode()).hexdigest()
-    with _file_operation_lock, _upload_lock:
+    with _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            actor = _tag_actor(conn)
+            actor = _tag_actor(conn) if actor_identity is None else _session_actor(conn, *actor_identity)
             if actor is None:
                 return {'error': 'Authentication required'}, 401
             operation = _authorized_upload(conn, download_id, actor)
@@ -9523,7 +9947,7 @@ def _upload_progress(download_id, received, expected_size):
 
 @app.route('/api/upload/<download_id>', methods=['PUT'])
 def receive_video_upload(download_id):
-    with _file_operation_lock, _worker_condition, _upload_lock:
+    with _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _tag_actor(conn)
@@ -9539,15 +9963,75 @@ def receive_video_upload(download_id):
                 return jsonify({'error': 'Upload belongs to an expired session'}), 403
             if operation['phase'] != 'registered' or operation['cancel_requested'] or entry['status'] != 'starting':
                 return jsonify({'error': 'Upload transfer already claimed or unavailable', **_upload_result(conn, download_id)}), 409
+            actor_id = actor['id']
+            if _upload_transfer_counts.get(actor_id, 0) >= _UPLOAD_ACTOR_TRANSFERS:
+                return jsonify({'error': 'Too many active upload transfers', 'code': 'upload_transfer_capacity'}), 429
+            if sum(_upload_transfer_counts.values()) >= _UPLOAD_TRANSFER_WORKERS:
+                return jsonify({'error': 'Upload transfer capacity is full', 'code': 'upload_transfer_capacity'}), 503
+            actor_identity = actor_id, actor['session_version']
             conn.execute("UPDATE upload_operations SET phase='transferring',revision=revision+1 WHERE id=?", (download_id,))
             conn.execute("UPDATE downloads SET status='downloading',progress='0%' WHERE id=?", (download_id,))
             download_history.record(conn, download_id)
             entry = dict(entry)
         _live_worker_ids.add(download_id)
+        _upload_transfer_counts[actor_id] = _upload_transfer_counts.get(actor_id, 0) + 1
+
+    chunks = queue.Queue(maxsize=2)
+    closed = threading.Event()
+    transport_failed = threading.Event()
+    staged = Future()
+    deadline = time.monotonic() + _UPLOAD_TRANSFER_SECONDS
+    worker = _upload_transfers.submit(_execute_upload_transfer, entry, actor_identity, chunks, closed, transport_failed, staged, deadline)
+    try:
+        remaining = int(entry['total_bytes']) + 1
+        while remaining and not worker.done() and not is_cancel_requested(download_id):
+            chunk = request.stream.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            while not worker.done() and not is_cancel_requested(download_id):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    chunks.put(chunk, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            if time.monotonic() >= deadline:
+                break
+    except Exception:
+        transport_failed.set()
+        raise
+    finally:
+        closed.set()
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    if asynchronous:
+        # Either staging commits or the worker finishes with a transfer error.
+        wait((staged, worker), timeout=30, return_when=FIRST_COMPLETED)
+        if staged.done():
+            return jsonify(staged.result()), 202
+        if not worker.done():
+            return jsonify({'id': download_id, 'error': 'Upload staging is still in progress',
+                            'status_url': f'/api/upload/{download_id}/status'}), 503
+    try:
+        result, status = worker.result(timeout=30)
+    except TimeoutError:
+        return jsonify({'id': download_id, 'error': 'Upload is still processing',
+                        'status_url': f'/api/upload/{download_id}/status'}), 503
+    return jsonify(result), status
+
+
+def _execute_upload_transfer(entry, actor_identity, chunks, closed, transport_failed, staged, deadline):
+    started = time.monotonic()
+    download_id = entry['id']
     received = 0
     expected_size = int(entry['total_bytes'])
     completed = False
     try:
+        with db() as conn:
+            actor = _session_actor(conn, *actor_identity)
+            if _authorized_upload(conn, download_id, actor) is None:
+                raise PermissionError('Upload authorization changed')
         output_dir = _prepare_upload_directory(entry['output_dir'])
         temporary_path = os.path.join(output_dir, f'.vdl_{download_id}.{secrets.token_hex(16)}.upload.part')
         _upload_phase(download_id, 'transferring', temporary_path=temporary_path, cleanup_pending=1)
@@ -9557,9 +10041,14 @@ def receive_video_upload(download_id):
             while True:
                 if is_cancel_requested(download_id):
                     raise DownloadCancelled()
-                chunk = request.stream.read(1024*1024)
-                if not chunk:
-                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError('Upload transfer deadline exceeded')
+                try:
+                    chunk = chunks.get(timeout=0.1)
+                except queue.Empty:
+                    if closed.is_set() and chunks.empty():
+                        break
+                    continue
                 received += len(chunk)
                 if received > expected_size:
                     raise ValueError('Uploaded video is larger than declared')
@@ -9568,58 +10057,66 @@ def receive_video_upload(download_id):
             temporary.flush()
             os.fsync(temporary.fileno())
         _rename_sync(output_dir)
-        if received != expected_size:
+        if transport_failed.is_set() or received != expected_size:
             raise ValueError('Uploaded video ended before all bytes arrived')
         if is_cancel_requested(download_id):
             raise DownloadCancelled()
         _upload_phase(download_id, 'processing')
+        with db() as conn:
+            staged.set_result(_upload_operation_status(_upload_result(conn, download_id)))
+        _publish_metadata_change('upload')
         try:
             resolution = inspect_uploaded_video(temporary_path)
             duration = _consume_media_probe(temporary_path, resolution)
         except ValueError as exc:
             _finish_upload_failure(download_id, 'failed', str(exc))
             with db() as conn:
-                return jsonify({'error': str(exc), **_upload_result(conn, download_id)}), 415
+                return {'error': str(exc), **_upload_result(conn, download_id)}, 415
         except RuntimeError as exc:
             _finish_upload_failure(download_id, 'failed', str(exc))
             with db() as conn:
-                return jsonify({'error': str(exc), **_upload_result(conn, download_id)}), 503
-        # Removal, cancellation and publication share this boundary. A Stop
-        # arriving after the finished commit observes publication, never erases it.
-        with _file_operation_lock, _upload_lock:
-            with _db_lock, db() as conn:
-                actor = _tag_actor(conn)
-                operation = _authorized_upload(conn, download_id, actor)
-                if operation is None or operation['actor_session_version'] != actor['session_version']:
-                    raise PermissionError('Upload authorization changed')
-                if operation['cancel_requested'] or is_cancel_requested(download_id):
-                    raise DownloadCancelled()
+                return {'error': str(exc), **_upload_result(conn, download_id)}, 503
+        # Exclusive linking reserves the destination. The final transaction
+        # checks for cancellation and verifies publication ownership.
+        with db() as conn:
+            actor = _session_actor(conn, *actor_identity)
+            operation = _authorized_upload(conn, download_id, actor)
+            if operation is None or operation['actor_session_version'] != actor['session_version']:
+                raise PermissionError('Upload authorization changed')
+            if operation['cancel_requested'] or is_cancel_requested(download_id):
+                raise DownloadCancelled()
+        with ExitStack() as publication:
             stem, extension = os.path.splitext(entry['requested_filename'])
             claimed = _claimed_download_paths({download_id})
             for suffix in range(10000):
                 final_path = os.path.join(output_dir, entry['requested_filename'] if suffix == 0 else f'{stem} ({suffix}){extension}')
                 if os.path.realpath(final_path) in claimed:
                     continue
-                operation = _upload_phase(download_id, 'publishing', final_path=final_path)
-                try:
-                    os.link(temporary_path, final_path)
+                with ExitStack() as destination:
+                    destination.enter_context(
+                        _command_dispatcher.hold_resources(_command_resources(download_id, final_path))
+                    )
+                    operation = _upload_phase(download_id, 'publishing', final_path=final_path)
+                    try:
+                        os.link(temporary_path, final_path)
+                    except FileExistsError:
+                        continue
+                    publication.enter_context(destination.pop_all())
                     break
-                except FileExistsError:
-                    continue
             else:
                 raise OSError('Unable to choose an unused upload filename')
             _rename_sync(output_dir)
             _upload_checkpoint('linked', operation)
+            final_info = os.stat(final_path, follow_symlinks=False)
             with _db_lock, db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
-                actor = _tag_actor(conn)
+                actor = _session_actor(conn, *actor_identity)
                 current = _authorized_upload(conn, download_id, actor)
                 if current is None or current['actor_session_version'] != actor['session_version']:
                     raise PermissionError('Upload authorization changed')
                 if current['cancel_requested']:
                     raise DownloadCancelled()
                 # A replacement cannot be published as the bytes we validated.
-                final_info = os.stat(final_path, follow_symlinks=False)
                 if str(final_info.st_dev) != operation['device'] or str(final_info.st_ino) != operation['inode']:
                     raise OSError('Upload destination identity changed')
                 conn.execute("UPDATE downloads SET status='finished',progress='100%',filename=?,display_filename=?,filesize=?,resolution=?,"
@@ -9637,94 +10134,224 @@ def receive_video_upload(download_id):
         _register_media_assets(download_id)
         _wake_duplicate_backfill()
         with db() as conn:
-            return jsonify({'message':'Video added to library','filename':entry['requested_filename'], **_upload_result(conn, download_id)})
+            return {'message':'Video added to library','filename':entry['requested_filename'], **_upload_result(conn, download_id)}, 200
     except DownloadCancelled:
         _finish_upload_failure(download_id, 'cancelled', 'Cancelled')
         with db() as conn:
-            return jsonify({'error':'Upload cancelled', **_upload_result(conn, download_id)}), 409
+            return {'error':'Upload cancelled', **_upload_result(conn, download_id)}, 409
     except ValueError as exc:
         _finish_upload_failure(download_id, 'failed', str(exc))
         with db() as conn:
-            return jsonify({'error':str(exc), **_upload_result(conn, download_id)}), 400
+            return {'error':str(exc), **_upload_result(conn, download_id)}, 400
     except PermissionError:
         _finish_upload_failure(download_id, 'failed', 'Upload authorization changed')
-        return jsonify({'error': 'Upload authorization changed'}), 401
+        return {'error': 'Upload authorization changed'}, 401
     except Exception:
         if not completed:
             cancelled = is_cancel_requested(download_id)
             _finish_upload_failure(download_id, 'cancelled' if cancelled else 'failed',
                                    'Cancelled' if cancelled else 'Upload failed; choose the file again')
         with db() as conn:
-            return jsonify({'error':'Upload result not confirmed; check upload status', **_upload_result(conn, download_id)}), 500
+            return {'error':'Upload result not confirmed; check upload status', **_upload_result(conn, download_id)}, 500
     finally:
+        app.logger.debug('work endpoint=upload operation=%s queue_seconds=%.3f execution_seconds=%.3f bytes=%d',
+                         download_id, max(0, started - (deadline - _UPLOAD_TRANSFER_SECONDS)),
+                         time.monotonic() - started, received)
         clear_cancel(download_id)
         with _worker_condition:
             _live_worker_ids.discard(download_id)
+            actor_id = actor_identity[0]
+            _upload_transfer_counts[actor_id] -= 1
+            if not _upload_transfer_counts[actor_id]:
+                del _upload_transfer_counts[actor_id]
             _worker_condition.notify_all()
+
+
+PROBE_WORKERS = 2
+PROBE_ACTIVE_PER_ACTOR = 3
+PROBE_ACTIVE_LIMIT = 12
+PROBE_COMPATIBILITY_LIMIT = 4
+PROBE_EXECUTION_SECONDS = 20
+PROBE_TOTAL_SECONDS = 40
+PROBE_RETENTION_SECONDS = 300
+PROBE_RETAINED_LIMIT = 128
+_probe_pool = command_dispatch.WorkerPool(max_workers=PROBE_WORKERS, thread_name_prefix='url-probe')
+_probe_compatibility = threading.BoundedSemaphore(PROBE_COMPATIBILITY_LIMIT)
+
+
+def _probe_notice(actor_id, operation_id, status):
+    event_bus.publish('probe', {'id': operation_id, 'status': status}, owner_user_id=actor_id)
+
+
+def _probe_reply(operation):
+    status = operation['status']
+    result = {
+        'operation': {
+            'id': operation['id'], 'status': status,
+            'status_url': url_for('probe_status', operation_id=operation['id']),
+        },
+    }
+    if status == 'succeeded':
+        result['result'] = json.loads(operation['result'])
+    elif status in ('failed', 'cancelled', 'interrupted'):
+        result['error'] = json.loads(operation['result'])['error'] if operation['result'] else (
+            'Probe interrupted; check the URL again')
+    response = jsonify(result)
+    response.headers['Cache-Control'] = 'no-store'
+    if status in ('accepted', 'running'):
+        response.headers['Location'] = result['operation']['status_url']
+    return response
+
+
+def _extract_url_probe(url, timeout):
+    return url_probe.extract_with_deadline(url, yt_dlp_options({
+        'quiet': True,
+        'noprogress': True,
+        'skip_download': True,
+        'socket_timeout': min(8, timeout),
+        'retries': 0,
+        'extractor_retries': 0,
+    }), timeout)
+
+
+def _commit_probe_transition(database, transition):
+    while DB_PATH == database:
+        try:
+            with _db_lock, db() as conn:
+                return transition(conn)
+        except sqlite3.Error as error:
+            if not _is_database_busy(error):
+                raise
+            # Keep the accepted work eligible after transient writer contention.
+            time.sleep(0.1)
+    return None
+
+
+def _run_url_probe(database, operation_id, url, requested_at):
+    def claim(conn):
+        claimed = conn.execute(
+            "UPDATE url_probes SET status='running', updated_at=? WHERE id=? AND status='accepted' "
+            "RETURNING actor_id, actor_session_version", (time.time(), operation_id),
+        ).fetchone()
+        if claimed is None:
+            return None
+        actor_id, session_version = claimed['actor_id'], claimed['actor_session_version']
+        return actor_id, session_version, _probe_actor_current(conn, actor_id, session_version)
+
+    interrupted = {'error': 'Probe interrupted; check the URL again'}, 503
+    claim_result = _commit_probe_transition(database, claim)
+    if claim_result is None:
+        return interrupted
+    actor_id, session_version, authorized = claim_result
+    started = time.time()
+    _probe_notice(actor_id, operation_id, 'running')
+    deadline = min(PROBE_EXECUTION_SECONDS, requested_at + PROBE_TOTAL_SECONDS - started)
+    status, code, result = 'cancelled', 401, {'error': 'Probe authorization changed'}
+    if authorized:
+        try:
+            if deadline <= 0:
+                raise TimeoutError
+            result = _extract_url_probe(url, deadline)
+            status, code = 'succeeded', 200
+        except (TimeoutError, subprocess.TimeoutExpired):
+            status, code, result = 'failed', 400, {'error': 'Video information check timed out'}
+        except Exception:
+            # Raw extractor errors may include source credentials or signed URLs.
+            status, code, result = 'failed', 400, {'error': 'Could not load video information'}
+
+    def finish(conn):
+        terminal, status_code, body = status, code, result
+        if not _probe_actor_current(conn, actor_id, session_version):
+            terminal, status_code, body = 'cancelled', 401, {'error': 'Probe authorization changed'}
+        saved = conn.execute(
+            "UPDATE url_probes SET status=?, result=?, updated_at=? WHERE id=? AND status='running'",
+            (terminal, json.dumps(body, separators=(',', ':')), time.time(), operation_id),
+        ).rowcount
+        return (terminal, status_code, body) if saved else None
+
+    outcome = _commit_probe_transition(database, finish)
+    if outcome is None:
+        return interrupted
+    status, code, result = outcome
+    _probe_notice(actor_id, operation_id, status)
+    app.logger.debug('work endpoint=probe operation=%s status=%s queue_seconds=%.3f execution_seconds=%.3f',
+                     operation_id, status, started - requested_at, time.time() - started)
+    return result, code
+
+
+def _probe_actor_current(conn, actor_id, session_version):
+    actor = _db_user(conn, 'id = ?', (actor_id,))
+    return (actor is not None and not actor['suspended'] and actor['password_hash'] is not None
+            and actor['session_version'] == session_version)
 
 
 @app.route('/api/probe', methods=['POST'])
 def probe_url():
-    """Probe a video URL to extract available formats and basic info (title)
-    without downloading. Returns available qualities/formats and video title."""
-    data = request.json or {}
+    data, invalid = _read_json_body(16384)
+    if invalid is not None:
+        return invalid
     url = data.get('url')
-    if not url:
-        return jsonify({"error": "URL is required"}), 400
+    if not isinstance(url, str) or not url.strip():
+        return jsonify(error='URL is required'), 400
 
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    if not asynchronous and not _probe_compatibility.acquire(blocking=False):
+        return jsonify(error='Too many waiting probe requests'), 429
     try:
-        with yt_dlp.YoutubeDL(yt_dlp_options({
-            'quiet': True,
-            'noprogress': True,
-            'skip_download': True,
-        })) as probe:
-            info = probe.extract_info(url, download=False)
+        now = time.time()
+        operation_id = uuid.uuid4().hex
+        with _db_lock, db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            actor = _tag_actor(conn)
+            if actor is None:
+                return jsonify(error='Authentication required'), 401
+            conn.execute(
+                "DELETE FROM url_probes WHERE status NOT IN ('accepted', 'running') AND updated_at < ?",
+                (now - PROBE_RETENTION_SECONDS,),
+            )
+            slots = conn.execute(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(actor_id=?), 0) AS actor "
+                "FROM url_probes WHERE status IN ('accepted', 'running')", (actor['id'],),
+            ).fetchone()
+            if slots['total'] >= PROBE_ACTIVE_LIMIT or slots['actor'] >= PROBE_ACTIVE_PER_ACTOR:
+                return jsonify(error='Too many pending URL probes'), 429
+            conn.execute(
+                "DELETE FROM url_probes WHERE id IN (SELECT id FROM url_probes "
+                "WHERE status NOT IN ('accepted', 'running') ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
+                (PROBE_RETAINED_LIMIT - 1,),
+            )
+            conn.execute(
+                "INSERT INTO url_probes VALUES (?, ?, ?, 'accepted', NULL, ?, ?)",
+                (operation_id, actor['id'], actor['session_version'], now, now),
+            )
+        _probe_notice(actor['id'], operation_id, 'accepted')
+        future = _probe_pool.submit(_run_url_probe, DB_PATH, operation_id, url, now)
+        if asynchronous:
+            return _probe_reply({'id': operation_id, 'status': 'accepted'}), 202
+        try:
+            result, code = future.result(timeout=PROBE_TOTAL_SECONDS + DB_BUSY_TIMEOUT_SECONDS)
+            return jsonify(result), code
+        except WorkerTimeout:
+            return _probe_reply({'id': operation_id, 'status': 'accepted'}), 202
+    finally:
+        if not asynchronous:
+            _probe_compatibility.release()
 
-        # Extract title
-        title = info.get('title') or info.get('fulltitle')
 
-        # Build list of formats with resolution info
-        formats_summary = summarize_formats(info)
-        
-        # Collect numeric video heights in order (highest first). Extractors
-        # also use `resolution` for labels such as "audio only"; those are
-        # display metadata, not values suitable for a height selector.
-        resolutions_list = []
-        seen_res = set()
-        container_exts = set()
-        if formats_summary:
-            for fmt in formats_summary:
-                try:
-                    height = int(fmt.get('height'))
-                except (TypeError, ValueError):
-                    height = 0
-                res_str = f"{height}p" if height > 0 else None
-
-                if res_str and res_str not in seen_res:
-                    seen_res.add(res_str)
-                    resolutions_list.append(res_str)
-                
-                # Collect unique container formats (extensions)
-                if fmt.get('ext'):
-                    container_exts.add(fmt['ext'])
-        
-        # Sort by height (descending)
-        resolutions_list.sort(
-            key=lambda resolution: int(resolution.removesuffix('p')),
-            reverse=True,
-        )
-        
-        # Sort containers: mp4 first (if available), then others alphabetically
-        containers_list = sorted(container_exts, key=lambda x: (x != 'mp4', x))
-
-        return jsonify({
-            "title": title,
-            "resolutions": resolutions_list,
-            "containers": containers_list,
-            "formats": formats_summary
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
+@app.route('/api/probe/<operation_id>', methods=['GET'])
+def probe_status(operation_id):
+    with db() as conn:
+        conn.execute('BEGIN')
+        actor = _tag_actor(conn)
+        if actor is None:
+            return jsonify(error='Authentication required'), 401
+        operation = conn.execute(
+            'SELECT * FROM url_probes WHERE id=? AND actor_id=? AND actor_session_version=?',
+            (operation_id, actor['id'], actor['session_version']),
+        ).fetchone()
+    if operation is None:
+        return jsonify(error='Probe unavailable'), 404
+    return _probe_reply(operation)
 
 
 def _download_command_snapshot(conn, download_id, row=None):
@@ -9761,6 +10388,8 @@ def _prune_mutation_receipts(conn, now):
                  'AND t.child_mutation_id=mutation_receipts.mutation_id))) AND NOT EXISTS '
                  "(SELECT 1 FROM removal_operations m WHERE m.actor_id = mutation_receipts.actor_id "
                  "AND m.mutation_id = mutation_receipts.mutation_id AND m.phase != 'cleaned') AND NOT EXISTS "
+                 "(SELECT 1 FROM command_operations o WHERE o.actor_id=mutation_receipts.actor_id "
+                 "AND o.mutation_id=mutation_receipts.mutation_id AND o.operation_status IN ('accepted','running')) AND NOT EXISTS "
                  '(SELECT 1 FROM download_commands c WHERE c.actor_id = mutation_receipts.actor_id '
                  'AND c.mutation_id = mutation_receipts.mutation_id) AND NOT EXISTS '
                  '(SELECT 1 FROM upload_operations u WHERE u.actor_id = mutation_receipts.actor_id '
@@ -9780,11 +10409,87 @@ def _command_receipt_state(conn, result):
     return result
 
 
+def _cleanup_download_retry(row, actor_identity):
+    target = row['id']
+    assets = _get_asset_queue()
+    with _command_dispatcher.hold_resources(_command_resources(target, row['filename'])):
+        with db() as conn:
+            actor = _session_actor(conn, *actor_identity)
+            current = _tag_visible_row(conn, target, actor) if actor is not None else None
+            if current is None:
+                raise PermissionError('Download authorization changed')
+            if current['filename'] != row['filename']:
+                raise OSError('Download changed before cleanup')
+        _assert_no_pending_rename(row)
+        with assets.publication_lock, _db_lock, db() as conn:
+            assets.invalidate([target], conn=conn)
+        delete_download_artifacts(row, db_get_preferences().get('download_dir', '.'))
+        with _db_lock, db() as conn:
+            conn.execute(
+                'UPDATE downloads SET filename = NULL, display_filename = NULL, filesize = NULL, '
+                'output_dir = NULL, download_work_dir = NULL WHERE id = ?', (target,)
+            )
+            conn.execute('DELETE FROM asset_invalidations WHERE download_id = ?', (target,))
+
+
+def _download_dispatch_overload(conn, actor_id):
+    counts = conn.execute(
+        "SELECT COUNT(*) AS total, SUM(actor_id=?) AS personal FROM download_commands "
+        "WHERE phase IN ('accepted','dispatching')", (actor_id,)
+    ).fetchone()
+    if (counts['personal'] or 0) >= _DOWNLOAD_DISPATCH_ACTOR_LIMIT:
+        return {'error': 'Too many awaiting download commands', 'code': 'operation_limit'}, 429
+    if counts['total'] >= _DOWNLOAD_DISPATCH_PROCESS_LIMIT:
+        return {'error': 'Download command capacity is full', 'code': 'operation_limit'}, 503
+    return None
+
+
+def _run_download_dispatch(command_id, action):
+    try:
+        _dispatch_download_command(command_id)
+    finally:
+        _publish_metadata_change('download-submission' if action == 'submit' else 'download-command')
+
+
+def _schedule_download_dispatch(command_id, action, *, wait_for_dispatch):
+    with _download_dispatch_lock:
+        future = _download_dispatch_futures.get(command_id)
+        if future is None:
+            executor = _download_cleanup_dispatch if action == 'retry' else _download_dispatch
+            future = executor.submit(_run_download_dispatch, command_id, action)
+            _download_dispatch_futures[command_id] = future
+
+    def forget(completed):
+        with _download_dispatch_lock:
+            if _download_dispatch_futures.get(command_id) is completed:
+                del _download_dispatch_futures[command_id]
+
+    future.add_done_callback(forget)
+    if wait_for_dispatch:
+        try:
+            future.result(timeout=30)
+        except TimeoutError:
+            pass
+
+
+def _download_operation_reply(result):
+    command = result.get('command') or result.get('job')
+    if command is None:
+        return result
+    phase = command['status']
+    outcome = {
+        'accepted': 'accepted', 'dispatching': 'running', 'dispatched': 'succeeded',
+        'finished': 'succeeded', 'error': 'failed', 'cancelled': 'cancelled',
+        'superseded': 'interrupted', 'interrupted': 'interrupted',
+    }.get(phase, phase)
+    return {**result, 'operation_id': command['id'], 'operation_status': outcome,
+            'status_url': '/api/mutations/' + result['mutation']['id']}
+
+
 def _dispatch_download_command(command_id):
-    # Caller holds the same filesystem/scheduler boundary as legacy commands.
     # Claim before external effects: neither replay nor restart repeats cleanup
     # after an ambiguous crash. Startup reports interruption instead.
-    with _db_lock, db() as conn:
+    with _worker_condition, _db_lock, db() as conn:
         conn.execute('BEGIN IMMEDIATE')
         record = conn.execute('SELECT * FROM download_commands WHERE id = ?', (command_id,)).fetchone()
         if record is None or record['phase'] != 'accepted':
@@ -9798,7 +10503,7 @@ def _dispatch_download_command(command_id):
                         (row['id'],)).fetchone():
             conn.execute("UPDATE download_commands SET phase = 'superseded' WHERE id = ?", (command_id,))
             return
-        actor = _tag_actor(conn)
+        actor = _session_actor(conn, record['actor_id'], record['actor_session_version'])
         if (actor is None or actor['id'] != record['actor_id']
                 or actor['session_version'] != record['actor_session_version']
                 or _tag_visible_row(conn, row['id'], actor) is None):
@@ -9821,53 +10526,53 @@ def _dispatch_download_command(command_id):
         conn.execute("UPDATE download_commands SET phase = 'dispatching' WHERE id = ?", (command_id,))
         row = dict(row)
     target, action = record['target_id'], record['action']
+    _publish_metadata_change('download-submission' if action == 'submit' else 'download-command')
+    started = time.monotonic()
+    queue_seconds = max(0, time.time() - record['recorded_at'])
     try:
+        if queue_seconds > 24 * 60 * 60:
+            raise TimeoutError('Download command exceeded its dispatch deadline')
         if action == 'retry':
-            assets = _get_asset_queue()
-            with assets.publication_lock:
-                with _db_lock, db() as conn:
-                    assets.invalidate([target], conn=conn)
-                delete_download_artifacts(row, db_get_preferences().get('download_dir', '.'))
-                with _db_lock, db() as conn:
-                    conn.execute(
-                        'UPDATE downloads SET filename = NULL, display_filename = NULL, filesize = NULL, '
-                        'output_dir = NULL, download_work_dir = NULL WHERE id = ?', (target,)
-                    )
-                    conn.execute('DELETE FROM asset_invalidations WHERE download_id = ?', (target,))
-        if action in ('submit', 'retry', 'resume'):
-            clear_cancel(target)
-            clear_pause(target)
-            enqueue_download(row['url'], target)
-        elif action == 'start':
-            _start_queued_worker(row, record['actor_id'], start_plan)
-        elif action == 'suspend' and _can_suspend_worker(row):
-            _request_slot_pause(target)
-        elif action == 'pause':
-            # A Stop accepted earlier for this generation always wins.
-            if not is_cancel_requested(target):
-                request_pause(target)
-        elif action == 'unpause':
-            clear_pause(target)
-        elif action == 'stop' and row['source_type'] == 'upload':
-            _result, status = _cancel_upload(target, {})
-            if status >= 400:
-                raise RuntimeError('Upload stop unavailable')
-        elif action == 'stop':
-            request_cancel(target)
-            if (target not in _live_worker_ids and target not in _worker_hosts
-                    and not any(job['id'] == target for job in _worker_queue)):
-                current = db_get_download(target)
-                if current and current['status'] in download_history.ACTIVE:
-                    db_update_download(target, status='cancelled', finished_at=time.time())
-        if action in ('pause', 'unpause', 'stop'):
-            current = db_get_download(target)
-            if current and current['status'] in TERMINAL_STATUSES:
-                # Close the small race between the dispatch check and applying
-                # the flag, after the worker's own final cleanup has run.
+            _cleanup_download_retry(row, (record['actor_id'], record['actor_session_version']))
+            with db() as conn:
+                actor = _session_actor(conn, record['actor_id'], record['actor_session_version'])
+                if actor is None or _tag_visible_row(conn, target, actor) is None:
+                    raise PermissionError('Download authorization changed')
+        with _worker_condition:
+            if action in ('submit', 'retry', 'resume'):
                 clear_cancel(target)
                 clear_pause(target)
-        with _db_lock, db() as conn:
-            conn.execute("UPDATE download_commands SET phase = 'dispatched' WHERE id = ?", (command_id,))
+                enqueue_download(row['url'], target)
+            elif action == 'start':
+                _start_queued_worker(row, record['actor_id'], start_plan)
+            elif action == 'suspend' and _can_suspend_worker(row):
+                _request_slot_pause(target)
+            elif action == 'pause':
+                # A Stop accepted earlier for this generation always wins.
+                if not is_cancel_requested(target):
+                    request_pause(target)
+            elif action == 'unpause':
+                clear_pause(target)
+            elif action == 'stop' and row['source_type'] == 'upload':
+                _result, status = _cancel_upload(target, {}, actor_identity=(record['actor_id'], record['actor_session_version']))
+                if status >= 400:
+                    raise RuntimeError('Upload stop unavailable')
+            elif action == 'stop':
+                request_cancel(target)
+                if (target not in _live_worker_ids and target not in _worker_hosts
+                        and not any(job['id'] == target for job in _worker_queue)):
+                    current = db_get_download(target)
+                    if current and current['status'] in download_history.ACTIVE:
+                        db_update_download(target, status='cancelled', finished_at=time.time())
+            if action in ('pause', 'unpause', 'stop'):
+                current = db_get_download(target)
+                if current and current['status'] in TERMINAL_STATUSES:
+                    # Close the small race between the dispatch check and applying
+                    # the flag, after the worker's own final cleanup has run.
+                    clear_cancel(target)
+                    clear_pause(target)
+            with _db_lock, db() as conn:
+                conn.execute("UPDATE download_commands SET phase = 'dispatched' WHERE id = ?", (command_id,))
     except Exception:
         # Acceptance is durable even when dispatch fails. Do not expose paths
         # or turn an accepted job into an allegedly rejected HTTP request.
@@ -9876,7 +10581,8 @@ def _dispatch_download_command(command_id):
         if action in ('submit', 'retry', 'resume'):
             db_update_download(target, status='error', progress='Accepted command could not start; review the current download', finished_at=time.time())
         app.logger.warning('mutation action=download.%s dispatch=failed', action)
-    _publish_metadata_change('download-submission' if action == 'submit' else 'download-command')
+    app.logger.debug('work endpoint=download.%s operation=%s queue_seconds=%.3f execution_seconds=%.3f',
+                     action, command_id, queue_seconds, time.monotonic() - started)
 
 
 def _execute_download_submission(payload):
@@ -9891,7 +10597,7 @@ def _execute_download_submission(payload):
         ensure_ascii=True, separators=(',', ':'),
     ).encode()).hexdigest()
     dispatch_id = None
-    with _file_operation_lock, _worker_condition:
+    with _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _tag_actor(conn)
@@ -9912,6 +10618,9 @@ def _execute_download_submission(payload):
                 if conn.execute("SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ? AND phase != 'done'",
                                 (actor['id'], mutation_id)).fetchone():
                     return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+                overload = _download_dispatch_overload(conn, actor['id'])
+                if overload is not None:
+                    return overload
                 now = time.time()
                 _prune_mutation_receipts(conn, now)
                 counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
@@ -9969,8 +10678,11 @@ def _execute_download_submission(payload):
                 conn.execute('INSERT INTO mutation_receipts(actor_id,mutation_id,target_id,fingerprint,status,response,recorded_at) VALUES (?,?,?,?,?,?,?)',
                              (actor['id'], mutation_id, download_id or 'submission', fingerprint, status,
                               json.dumps(result, separators=(',', ':')), now))
-        if dispatch_id:
-            _dispatch_download_command(dispatch_id)
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    if dispatch_id and (result.get('command') or result.get('job'))['status'] == 'accepted':
+        _schedule_download_dispatch(dispatch_id, 'submit', wait_for_dispatch=not asynchronous)
+    if asynchronous:
+        result = _download_operation_reply(result)
     return result, status
 
 
@@ -9986,7 +10698,7 @@ def _execute_download_command(download_id, payload, action):
         ensure_ascii=True, separators=(',', ':'),
     ).encode()).hexdigest()
     dispatch_id = None
-    with _file_operation_lock, _worker_condition:
+    with _worker_condition:
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             actor = _tag_actor(conn)
@@ -10009,6 +10721,9 @@ def _execute_download_command(download_id, payload, action):
                 if conn.execute("SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ? AND phase != 'done'",
                                 (actor['id'], mutation_id)).fetchone():
                     return {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 409
+                overload = _download_dispatch_overload(conn, actor['id'])
+                if overload is not None:
+                    return overload
                 now = time.time()
                 _prune_mutation_receipts(conn, now)
                 counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent '
@@ -10050,11 +10765,10 @@ def _execute_download_command(download_id, payload, action):
                     _, error = _plan_download_start(conn, row, actor['id'])
                     if error is not None:
                         status, outcome = 409, 'rejected'
-                if error is None and action == 'retry':
-                    try:
-                        _assert_no_pending_rename(dict(row))
-                    except OSError:
-                        status, outcome, error = 409, 'rejected', 'Resolve the pending file operation before retrying'
+                if error is None and action == 'retry' and conn.execute(
+                    "SELECT 1 FROM rename_operations WHERE target_id=? AND phase!='done'", (download_id,)
+                ).fetchone():
+                    status, outcome, error = 409, 'rejected', 'Resolve the pending file operation before retrying'
                 command = None
                 if error is None:
                     if action in ('retry', 'resume'):
@@ -10079,14 +10793,18 @@ def _execute_download_command(download_id, payload, action):
                     result['error'] = error
                 conn.execute('INSERT INTO mutation_receipts(actor_id,mutation_id,target_id,fingerprint,status,response,recorded_at) VALUES (?,?,?,?,?,?,?)',
                              (actor['id'], mutation_id, download_id, fingerprint, status, json.dumps(result, separators=(',', ':')), now))
-        if dispatch_id:
-            _dispatch_download_command(dispatch_id)
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    if dispatch_id and (result.get('command') or result.get('job'))['status'] == 'accepted':
+        _schedule_download_dispatch(dispatch_id, action, wait_for_dispatch=not asynchronous)
+    if asynchronous:
+        result = _download_operation_reply(result)
     return result, status
 
 
 def _download_command_route(action):
     def decorate(function):
         @wraps(function)
+        @_compatibility_download_work
         def wrapped(download_id):
             payload = {}
             if request.is_json:
@@ -10099,9 +10817,19 @@ def _download_command_route(action):
                     response.status_code = status
                     response.headers['Cache-Control'] = 'no-store'
                     return response
+            if action == 'retry':
+                with db() as conn:
+                    actor = _tag_actor(conn)
+                    if actor is None:
+                        return jsonify({'error': 'Authentication required'}), 401
+                    actor_identity = actor['id'], actor['session_version']
+                result, status = _download_cleanup_dispatch.submit(
+                    function, download_id, actor_identity, payload
+                ).result()
+                return jsonify(result), status
             # Legacy controls share command serialization and cannot race a
             # durable generation hand-off or re-arm pause after cancellation.
-            with _file_operation_lock, _worker_condition:
+            with _worker_condition:
                 with _db_lock, db() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     actor = _tag_actor(conn)
@@ -10123,7 +10851,9 @@ def _download_command_route(action):
                 if response.status_code < 300:
                     with _db_lock, db() as conn:
                         conn.execute('UPDATE downloads SET command_revision = command_revision + 1 WHERE id = ?', (download_id,))
-                return response
+            if action == 'resume' and response.status_code < 300:
+                _download_handoff.submit(_handoff_legacy_resume, download_id).result()
+            return response
         return wrapped
     return decorate
 
@@ -10161,8 +10891,14 @@ def resume_download(download_id):
         return jsonify({
             "error": f"Cannot resume from status '{current['status']}'"
         }), 409
-    enqueue_download(entry['url'], download_id)
     return jsonify({"message": "Resumed", "id": download_id})
+
+
+def _handoff_legacy_resume(download_id):
+    with _worker_condition:
+        entry = db_get_download(download_id)
+        if entry is not None and entry['status'] in download_history.ACTIVE:
+            enqueue_download(entry['url'], download_id)
 
 
 @app.route('/api/stop/<download_id>', methods=['POST'])
@@ -10257,7 +10993,10 @@ def rename_download(download_id):
     payload, error = _read_json_body(4096)
     if error is not None:
         return error
-    result, status = _execute_rename_mutation(download_id, payload)
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    with _operation_compatibility(asynchronous) as available:
+        result, status = (_execute_rename_mutation(download_id, payload, asynchronous=asynchronous)
+                          if available else _operation_overload())
     response = jsonify(_public_rename_result(result))
     response.status_code = status
     response.headers['Cache-Control'] = 'no-store'
@@ -10273,7 +11012,10 @@ def remove_download(download_id):
             return error
     elif request.content_length:
         return jsonify({'error': 'Removal requires a JSON object'}), 400
-    result, status = _execute_removal_mutation(download_id, payload)
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
+    with _operation_compatibility(asynchronous) as available:
+        result, status = (_execute_removal_mutation(download_id, payload, asynchronous=asynchronous)
+                          if available else _operation_overload())
     response = jsonify(result)
     response.status_code = status
     response.headers['Cache-Control'] = 'no-store'
@@ -10293,14 +11035,21 @@ def clear_library():
 
 
 def _visible_playable_library_entries(user_id, is_admin):
+    entries = db_list_downloads(user_id, is_admin=is_admin, statuses=('finished',))
+    if _uses_library_eligibility_snapshot():
+        return _observed_library_entries(entries)
     allowed_bases = _trusted_download_directories()
-    return [entry for entry in db_list_downloads(
-        user_id, is_admin=is_admin, statuses=('finished',),
-    ) if _playable_library_entry(entry, allowed_bases)]
+    return [entry for entry in entries if _playable_library_entry(entry, allowed_bases)]
 
 
 def _library_response_items(entries):
-    readiness = _asset_readiness_many(entries)
+    if _uses_library_eligibility_snapshot():
+        with _library_eligibility_lock:
+            snapshot = _library_eligibility if _library_eligibility_db == DB_PATH else {}
+        sources = {entry['id']: snapshot.get(_library_eligibility_key(entry)) for entry in entries}
+        readiness = _asset_readiness_many(entries, observed_sources=sources)
+    else:
+        readiness = _asset_readiness_many(entries)
     return [
         {**_public_download_entry(entry), 'assets': readiness.get(entry['id'], {})}
         for entry in entries
@@ -10449,45 +11198,59 @@ def clear_history():
 
 @app.route('/api/retry/<download_id>', methods=['POST'])
 @_download_command_route('retry')
-def retry_download(download_id):
-    entry = _visible_download(download_id)
-    if entry is None:
-        return jsonify({'error': 'Unknown download id'}), 404
-    if entry.get('browser_authenticated') or entry['source_type'] != 'download':
-        return jsonify({'error': 'Send this source again to start a new attempt'}), 409
-    assets = _get_asset_queue()
+def retry_download(download_id, actor_identity, payload):
+    with _worker_condition, db() as conn:
+        actor = _session_actor(conn, *actor_identity)
+        if actor is None:
+            return {'error': 'Authentication required'}, 401
+        row = _tag_visible_row(conn, download_id, actor)
+        if row is None:
+            return {'error': 'Unknown download id'}, 404
+        if row['browser_authenticated'] or row['source_type'] != 'download':
+            return {'error': 'Send this source again to start a new attempt'}, 409
+        if conn.execute("SELECT 1 FROM removal_operations WHERE target_id=? AND phase NOT IN ('done','cleaned')",
+                        (download_id,)).fetchone():
+            return {'error': 'Resolve the pending removal before controlling this download'}, 409
+        if row['status'] not in TERMINAL_STATUSES or _removal_worker_pending(download_id):
+            return {'error': 'Wait until the current worker has stopped'}, 409
+        if 'expected_attempt_id' in payload and payload['expected_attempt_id'] != _download_command_snapshot(conn, download_id, row)['current_attempt_id']:
+            return {'error': 'Download attempt changed; review the current work'}, 409
+        if conn.execute("SELECT 1 FROM download_commands WHERE target_id=? AND phase IN ('accepted','dispatching')", (download_id,)).fetchone():
+            return {'error': 'An accepted command is still awaiting dispatch'}, 409
+        row = dict(row)
+        _live_worker_ids.add(download_id)
     try:
-        with _file_operation_lock, assets.publication_lock, _worker_condition:
+        assets = _get_asset_queue()
+        with _command_dispatcher.hold_resources(_command_resources(download_id, row['filename'])):
             with db() as conn:
-                current = conn.execute('SELECT * FROM downloads WHERE id = ?', (download_id,)).fetchone()
-            if (current is None or current['status'] not in TERMINAL_STATUSES
-                    or download_id in _live_worker_ids):
-                return jsonify({'error': 'Wait until the current worker has stopped'}), 409
-            current = dict(current)
-            _assert_no_pending_rename(current)
-            with _db_lock, db() as conn:
+                actor = _session_actor(conn, *actor_identity)
+                if actor is None or _tag_visible_row(conn, download_id, actor) is None:
+                    return {'error': 'Download authorization changed'}, 401
+            _assert_no_pending_rename(row)
+            with assets.publication_lock, _db_lock, db() as conn:
                 assets.invalidate([download_id], conn=conn)
-            delete_download_artifacts(current, db_get_preferences().get('download_dir', '.'))
+            delete_download_artifacts(row, db_get_preferences().get('download_dir', '.'))
             with _db_lock, db() as conn:
-                latest = conn.execute('SELECT * FROM downloads WHERE id = ?', (download_id,)).fetchone()
-                if (latest is None or latest['status'] not in TERMINAL_STATUSES
-                        or latest['filename'] != current['filename']):
-                    return jsonify({'error': 'Download changed; review its current state'}), 409
+                actor = _session_actor(conn, *actor_identity)
+                latest = _tag_visible_row(conn, download_id, actor) if actor is not None else None
+                if latest is None or latest['status'] not in TERMINAL_STATUSES or latest['filename'] != row['filename']:
+                    return {'error': 'Download changed; review its current state'}, 409
                 conn.execute(
-                    "UPDATE downloads SET status = 'starting', progress = '0%', "
-                    "filename = NULL, display_filename = NULL, finished_at = NULL, downloaded_bytes = 0, "
-                    "output_dir = NULL, download_work_dir = NULL, "
-                    "total_bytes = NULL, filesize = NULL, speed = 0, eta = NULL "
-                    "WHERE id = ?", (download_id,),
+                    "UPDATE downloads SET status='starting', progress='0%', filename=NULL, display_filename=NULL, "
+                    "finished_at=NULL, downloaded_bytes=0, output_dir=NULL, download_work_dir=NULL, total_bytes=NULL, "
+                    "filesize=NULL, speed=0, eta=NULL, command_revision=command_revision+1 WHERE id=?", (download_id,)
                 )
-                # The replacement gets a new source identity on publication.
                 conn.execute('DELETE FROM asset_invalidations WHERE download_id=?', (download_id,))
                 download_history.record(conn, download_id, new=True)
     except OSError as exc:
-        return jsonify({'error': f'Cleanup failed: {exc}'}), 500
+        return {'error': f'Cleanup failed: {exc}'}, 500
+    finally:
+        with _worker_condition:
+            _live_worker_ids.discard(download_id)
+            _worker_condition.notify_all()
     event_bus.publish('change', {'reason': 'retry', 'id': download_id})
-    enqueue_download(entry['url'], download_id)
-    return jsonify({'id': download_id})
+    enqueue_download(row['url'], download_id)
+    return {'id': download_id}, 200
 
 
 @app.route('/api/duplicates', methods=['GET'])
@@ -11290,7 +12053,7 @@ def record_download_view(download_id):
 def client_capabilities():
     response = jsonify({
         'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.start', 'download.suspend', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
-        'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
+        'async_operations': 1, 'async_probe': 1, 'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
         'extension_connection_revocation': 1, 'user_administration': 1,
         'tag_identity_version': TAG_IDENTITY_VERSION,
         'server_time': int(time.time() * 1000),
@@ -11321,118 +12084,119 @@ def editable_download_state(download_id):
 
 
 @app.route('/api/mutations/<mutation_id>', methods=['GET'])
-def mutation_receipt(mutation_id):
-    release_user = None
-    with _file_operation_lock:
-        with db() as lookup:
-            bulk = lookup.execute('SELECT * FROM bulk_clear_scopes WHERE actor_id = ? AND mutation_id = ?',
-                                  (session.get('user_id'), mutation_id)).fetchone()
-        if bulk is not None:
-            result, status = _recover_bulk_clear_operation(dict(bulk), request_actor=True)
+def mutation_receipt(mutation_id, *, confirm_absence=True):
+    with db() as conn:
+        conn.execute('BEGIN')
+        actor = _tag_actor(conn)
+        if actor is None:
+            return jsonify({'error': 'Authentication required'}), 401
+        queued = _read_operation(conn, actor, mutation_id,
+                                 include_operation=request.headers.get('X-VDL-Async') == '1')
+        if queued is not None:
+            result, status = queued
             response = jsonify(result)
             response.status_code = status
             response.headers['Cache-Control'] = 'no-store'
             return response
-        with db() as lookup:
-            removal = lookup.execute('SELECT * FROM removal_operations WHERE actor_id = ? AND mutation_id = ?',
-                                     (session.get('user_id'), mutation_id)).fetchone()
+        removal = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
+                               (actor['id'], mutation_id)).fetchone()
         if removal is not None:
-            result, status = _recover_removal_operation(dict(removal), request_actor=True)
+            _, _, status = _removal_authorized(conn, dict(removal), True)
+            if status != 200:
+                return jsonify({'error': 'Mutation unavailable'}), 404
+            if removal['phase'] == 'cleaned':
+                receipt = conn.execute('SELECT response,status FROM mutation_receipts WHERE actor_id=? AND mutation_id=?',
+                                       (actor['id'], mutation_id)).fetchone()
+                result, status = json.loads(receipt['response']), receipt['status']
+            else:
+                result, status = _removal_unresolved()
             response = jsonify(result)
             response.status_code = status
             response.headers['Cache-Control'] = 'no-store'
             return response
-        with db() as lookup:
-            pending = lookup.execute("SELECT * FROM rename_operations WHERE actor_id = ? AND mutation_id = ?",
-                                     (session.get('user_id'), mutation_id)).fetchone()
-        if pending is not None:
-            result, status = _recover_rename_operation(dict(pending), request_actor=True)
-            if status == 200:
-                _migrate_display_filenames()
-            response = jsonify(_public_rename_result(result))
+        rename = conn.execute('SELECT * FROM rename_operations WHERE actor_id=? AND mutation_id=?',
+                              (actor['id'], mutation_id)).fetchone()
+        if rename is not None:
+            _, _, status = _rename_authorized(conn, dict(rename), True)
+            if status != 200:
+                return jsonify({'error': 'Mutation unavailable'}), 404
+            result, status = _rename_unresolved()
+            response = jsonify(result)
             response.status_code = status
             response.headers['Cache-Control'] = 'no-store'
             return response
-        # Serializing recovery behind admitted writes makes expired absence final.
-        with _db_lock, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            actor = _tag_actor(conn)
-            if actor is None:
-                return jsonify({'error': 'Authentication required'}), 401
-            receipt = conn.execute(
-                'SELECT target_id, status, response FROM mutation_receipts '
-                'WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id),
-            ).fetchone()
-            if receipt is not None:
-                result = json.loads(receipt['response'])
-                if result.get('mutation', {}).get('domain') == 'upload':
-                    operation = _authorized_upload(conn, receipt['target_id'], actor)
-                    if operation is None:
-                        return jsonify({'error': 'Mutation unavailable'}), 404
-                    result.update(_upload_result(conn, receipt['target_id']))
-                    result['mutation']['revision'] = result['upload']['revision']
-                pairing_receipt = result.get('mutation', {}).get('domain') == 'extension-pairing'
-                if pairing_receipt:
-                    result = _authorized_pairing_receipt(conn, receipt, actor)
-                    if result is None:
-                        return jsonify({'error': 'Mutation unavailable'}), 404
-                connection_receipt = result.get('mutation', {}).get('domain') == 'extension-connection'
-                if connection_receipt:
-                    result = _authorized_connection_receipt(receipt, actor)
-                    if result is None:
-                        return jsonify({'error': 'Mutation unavailable'}), 404
-                user_receipt = result.get('mutation', {}).get('domain') == 'user-administration'
-                if user_receipt:
-                    result = _authorized_user_receipt(conn, receipt, actor)
-                    if result is None:
-                        return jsonify({'error': 'Mutation unavailable'}), 404
-                    release_user = _user_receipt_release_target(conn, result)
-                preference_receipt = result.get('mutation', {}).get('domain') == 'preferences' and receipt['target_id'] == 'installation'
-                playlist_receipt = result.get('mutation', {}).get('domain') == 'playlist'
-                submission_rejection = (result.get('mutation', {}).get('domain') == 'download-submission'
-                                        and result.get('id') is None and result.get('job') is None
-                                        and result['mutation'].get('outcome') == 'rejected')
-                if playlist_receipt:
-                    try:
-                        result = _authorized_playlist_receipt(conn, result, actor)
-                    except PlaylistNotFound:
-                        match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
-                        final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
-                        response = jsonify({'error': 'Mutation unavailable', 'final': final})
-                        response.status_code = 404
-                        response.headers['Cache-Control'] = 'no-store'
-                        return response
-                if not user_receipt and not pairing_receipt and not connection_receipt and not preference_receipt and not playlist_receipt and not submission_rejection and _tag_visible_row(conn, receipt['target_id'], actor) is None:
+        receipt = conn.execute(
+            'SELECT target_id, status, response FROM mutation_receipts '
+            'WHERE actor_id = ? AND mutation_id = ?', (actor['id'], mutation_id),
+        ).fetchone()
+        if receipt is not None:
+            result = json.loads(receipt['response'])
+            if result.get('mutation', {}).get('domain') == 'upload':
+                operation = _authorized_upload(conn, receipt['target_id'], actor)
+                if operation is None:
+                    return jsonify({'error': 'Mutation unavailable'}), 404
+                result.update(_upload_result(conn, receipt['target_id']))
+                result['mutation']['revision'] = result['upload']['revision']
+            pairing_receipt = result.get('mutation', {}).get('domain') == 'extension-pairing'
+            if pairing_receipt:
+                result = _authorized_pairing_receipt(conn, receipt, actor)
+                if result is None:
+                    return jsonify({'error': 'Mutation unavailable'}), 404
+            connection_receipt = result.get('mutation', {}).get('domain') == 'extension-connection'
+            if connection_receipt:
+                result = _authorized_connection_receipt(receipt, actor)
+                if result is None:
+                    return jsonify({'error': 'Mutation unavailable'}), 404
+            user_receipt = result.get('mutation', {}).get('domain') == 'user-administration'
+            if user_receipt:
+                result = _authorized_user_receipt(conn, receipt, actor)
+                if result is None:
+                    return jsonify({'error': 'Mutation unavailable'}), 404
+            preference_receipt = result.get('mutation', {}).get('domain') == 'preferences' and receipt['target_id'] == 'installation'
+            bulk_receipt = result.get('mutation', {}).get('domain') == 'bulk-clear' and 'admin' in actor['roles']
+            playlist_receipt = result.get('mutation', {}).get('domain') == 'playlist'
+            submission_rejection = (result.get('mutation', {}).get('domain') == 'download-submission'
+                                    and result.get('id') is None and result.get('job') is None
+                                    and result['mutation'].get('outcome') == 'rejected')
+            if playlist_receipt:
+                try:
+                    result = _authorized_playlist_receipt(conn, result, actor)
+                except PlaylistNotFound:
+                    match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
+                    final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
+                    response = jsonify({'error': 'Mutation unavailable', 'final': final})
+                    response.status_code = 404
+                    response.headers['Cache-Control'] = 'no-store'
+                    return response
+            if not user_receipt and not pairing_receipt and not connection_receipt and not preference_receipt and not bulk_receipt and not playlist_receipt and not submission_rejection and _tag_visible_row(conn, receipt['target_id'], actor) is None:
+                match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
+                final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
+                return jsonify({'error': 'Mutation unavailable', 'final': final}), 404
+            if result.get('mutation', {}).get('domain') == 'visibility':
+                result = _authorized_visibility_receipt(conn, result, actor)
+                if result is None:
                     match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
                     final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
                     return jsonify({'error': 'Mutation unavailable', 'final': final}), 404
-                if result.get('mutation', {}).get('domain') == 'visibility':
-                    result = _authorized_visibility_receipt(conn, result, actor)
-                    if result is None:
-                        match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
-                        final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
-                        return jsonify({'error': 'Mutation unavailable', 'final': final}), 404
-                if result.get('mutation', {}).get('domain') in ('download-command', 'download-submission'):
-                    result = _command_receipt_state(conn, result)
-                if result.get('mutation', {}).get('domain') == 'tags':
-                    result['available_tags'] = _tag_vocabulary(conn, actor)
-                if result.get('mutation', {}).get('domain') == 'rename':
-                    result = _public_rename_result(result)
-                response = jsonify(result)
-                response.status_code = receipt['status']
-            else:
-                match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
-                final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
-                response = jsonify({'error': 'Mutation unavailable', 'final': final})
-                response.status_code = 404
-        response.headers['Cache-Control'] = 'no-store'
-    if release_user is not None:
-        _release_playback_sessions_for_user(release_user)
-    if receipt is not None and preference_receipt:
-        try:
-            _reconcile_preference_runtime()
-        except Exception:
-            app.logger.warning('mutation action=preference.set runtime=pending')
+            if result.get('mutation', {}).get('domain') in ('download-command', 'download-submission'):
+                result = _command_receipt_state(conn, result)
+                if request.headers.get('X-VDL-Async') == '1':
+                    result = _download_operation_reply(result)
+            if result.get('mutation', {}).get('domain') == 'tags':
+                result['available_tags'] = _tag_vocabulary(conn, actor)
+            if result.get('mutation', {}).get('domain') == 'rename':
+                result = _public_rename_result(result)
+            response = jsonify(result)
+            response.status_code = receipt['status']
+        else:
+            match = MUTATION_ID_PATTERN.fullmatch(mutation_id)
+            final = bool(match and int(match.group(1)) / 1000 < time.time() - MUTATION_REPLAY_SECONDS)
+            response = jsonify({'error': 'Mutation unavailable', 'final': final})
+            response.status_code = 404
+    if receipt is None and final and confirm_absence:
+        with _db_lock:
+            return mutation_receipt(mutation_id, confirm_absence=False)
+    response.headers['Cache-Control'] = 'no-store'
     return response
 
 @app.route('/api/tags/<download_id>', methods=['POST', 'DELETE'])
@@ -11567,79 +12331,149 @@ def _is_allowed_download_path(path, allowed_bases=None):
         return False
 
 
-def _rename_playback_path(entry):
-    path = os.path.abspath(entry['filename']) if entry.get('filename') else None
-    with db() as conn:
-        removals = conn.execute("SELECT * FROM removal_operations WHERE phase NOT IN ('done','cleaned')").fetchall()
-        for operation in removals:
-            for item in json.loads(operation['artifacts']):
-                if path != item['source']:
-                    continue
-                if _removal_matches(item['anchor'], item['identity']):
-                    return item['anchor']
-                if operation['phase'] == 'prepared' and _removal_matches(path, item['identity'], pristine=True):
-                    return path
-                return None
-        operations = conn.execute('SELECT * FROM rename_operations WHERE target_id = ? OR source = ? OR destination = ? ORDER BY recorded_at',
-                                  (entry['id'], path, path)).fetchall()
+def _media_journal_identity(info, identity, *, pristine=False):
+    found = _removal_stat_identity(info)
+    keys = ('device', 'inode', 'size', 'mtime')
+    if pristine:
+        keys += ('ctime',)
+    return stat.S_ISREG(info.st_mode) and all(found[key] == identity[key] for key in keys)
+
+
+def _journal_readable_path(source, anchor, identity, phase):
+    for path, pristine in ((anchor, False), (source, True)):
+        if pristine and phase != 'prepared':
+            break
+        try:
+            if _media_journal_identity(os.lstat(path), identity, pristine=pristine):
+                return path, identity, pristine
+        except OSError:
+            continue
+    return None, None, False
+
+
+def _rename_playback_path(conn, entry):
+    path = os.path.abspath(entry['filename']) if entry['filename'] else None
+    removals = conn.execute("SELECT * FROM removal_operations WHERE phase NOT IN ('done','cleaned')")
+    for operation in removals:
+        for item in json.loads(operation['artifacts']):
+            if path == item['source']:
+                return _journal_readable_path(path, item['anchor'], item['identity'], operation['phase'])
+    operations = conn.execute(
+        'SELECT * FROM rename_operations WHERE target_id = ? OR source = ? OR destination = ? ORDER BY recorded_at',
+        (entry['id'], path, path),
+    )
     for operation in operations:
         if operation['phase'] == 'done' and _rename_done_superseded(operation, entry):
             continue
-        identity = json.loads(operation['identity'])
-        if _rename_matches(operation['anchor'], identity):
-            return operation['anchor']
-        if operation['phase'] == 'prepared' and _rename_matches(operation['source'], identity, pristine=True):
-            return operation['source']
-        return None
-    return entry.get('filename')
+        return _journal_readable_path(operation['source'], operation['anchor'],
+                                      json.loads(operation['identity']), operation['phase'])
+    return entry['filename'], None, False
+
+
+def _authorized_media_row(conn, download_id):
+    actor = _tag_actor(conn)
+    if actor is None:
+        abort(401)
+    row = _tag_visible_row(conn, download_id, actor)
+    if row is None or row['status'] != 'finished':
+        abort(404)
+    return row
+
+
+_media_first_reads = deque(maxlen=256)
+
+
+class _MediaFile(io.BufferedReader):
+    def __init__(self, path, opener, endpoint, started):
+        super().__init__(io.FileIO(path, 'rb', opener=opener))
+        self.endpoint = endpoint
+        self.started = started
+
+    def read(self, size=-1):
+        body = super().read(size)
+        if body and self.started is not None:
+            # The WSGI file wrapper still owns the file and range seeks.
+            _media_first_reads.append((self.endpoint, time.perf_counter() - self.started))
+            self.started = None
+        return body
+
+
+def _open_media(path, cleanup, started):
+    def open_readonly(name, flags):
+        return os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    real = os.path.realpath(path)
+    if not _is_allowed_download_path(real):
+        abort(403)
+    try:
+        media = cleanup.enter_context(_MediaFile(real, open_readonly, request.endpoint, started))
+        info = os.fstat(media.fileno())
+        if (stat.S_ISREG(info.st_mode) and os.path.realpath(path) == real
+                and os.path.samestat(os.stat(real), info)):
+            return media, info
+    except OSError:
+        pass
+    return None, None
+
+
+def _send_pinned_media(media, info, path, *, mimetype, name=None, attachment=False, etag=None, max_age=None):
+    if etag is None:
+        etag = f'{info.st_mtime}-{info.st_size}-{adler32(path.encode()) & 0xFFFFFFFF}'
+    response = send_file(media, mimetype=mimetype, download_name=name or os.path.basename(path),
+                         as_attachment=attachment, conditional=False, last_modified=info.st_mtime,
+                         etag=etag, max_age=max_age)
+    response.content_length = info.st_size
+    return response.make_conditional(request.environ, accept_ranges=True, complete_length=info.st_size)
 
 
 @app.route('/api/file/<download_id>', methods=['GET'])
 def stream_file(download_id):
     """Serve a finished download for playback or browser download."""
-    with _file_operation_lock:
-        entry = _visible_download(download_id)
-        if entry is None or entry.get('status') != 'finished':
+    started = time.perf_counter()
+    with db() as conn:
+        conn.execute('BEGIN')
+        entry = _authorized_media_row(conn, download_id)
+        path, identity, pristine = _rename_playback_path(conn, entry)
+    if not path:
+        abort(404)
+    with ExitStack() as cleanup:
+        media, info = _open_media(path, cleanup, started)
+        if media is None or (identity is not None and not _media_journal_identity(info, identity, pristine=pristine)):
             abort(404)
-        path = _rename_playback_path(entry)
-        if not path or not os.path.isfile(path):
-            abort(404)
-        real = os.path.realpath(path)
-        if not _is_allowed_download_path(real):
-            abort(403)
-        # Resolve MIME type for the browser's <video> element. mimetypes.guess_type
-        # relies on the OS MIME database, which may lack entries for .webm or .mkv
-        # on minimal systems (e.g. Docker, some Linux distros). The hardcoded map
-        # below covers every container yt-dlp can produce; the OS lookup is the
-        # fallback for anything exotic.
-        _MIME_MAP = {
-            '.mp4':  'video/mp4',
-            '.m4v':  'video/mp4',
+        with db() as conn:
+            conn.execute('BEGIN')
+            current = _authorized_media_row(conn, download_id)
+            if any(current[key] != entry[key] for key in ('filename', 'rename_revision', 'removal_revision')):
+                abort(404)
+            current_path, expected, pristine = _rename_playback_path(conn, current)
+            if current_path != path or (expected is not None and
+                                        not _media_journal_identity(info, expected, pristine=pristine)):
+                abort(404)
+        # Standard video types include containers missing from some OS MIME databases.
+        mime_types = {
+            '.mp4': 'video/mp4',
+            '.m4v': 'video/mp4',
             '.webm': 'video/webm',
-            '.mkv':  'video/x-matroska',
-            '.ogg':  'video/ogg',
-            '.ogv':  'video/ogg',
-            '.mov':  'video/quicktime',
-            '.avi':  'video/x-msvideo',
-            '.m4a':  'audio/mp4',
-            '.mp3':  'audio/mpeg',
+            '.mkv': 'video/x-matroska',
+            '.ogg': 'video/ogg',
+            '.ogv': 'video/ogg',
+            '.mov': 'video/quicktime',
+            '.avi': 'video/x-msvideo',
+            '.m4a': 'audio/mp4',
+            '.mp3': 'audio/mpeg',
             '.opus': 'audio/ogg; codecs=opus',
             '.flac': 'audio/flac',
-            '.wav':  'audio/wav',
+            '.wav': 'audio/wav',
         }
-        ext = os.path.splitext(entry.get('filename') or real)[1].lower()
-        mimetype = _MIME_MAP.get(ext) or mimetypes.guess_type(real)[0] or 'application/octet-stream'
-        as_attachment = request.args.get('download') == '1'
-        name = _display_filename(entry) or os.path.basename(real)
-        # Legacy renames could put line breaks in names that now reach a header.
-        header_name = name.replace('\r', ' ').replace('\n', ' ')
-        return send_file(
-            real,
-            mimetype=mimetype,
-            conditional=True,
-            as_attachment=as_attachment,
-            download_name=header_name,
-        )
+        ext = os.path.splitext(entry['filename'] or path)[1].lower()
+        mimetype = mime_types.get(ext) or mimetypes.guess_type(path)[0] or 'application/octet-stream'
+        # Legacy names can contain line breaks, which cannot reach headers.
+        name = (_display_filename(dict(entry)) or os.path.basename(path)).replace('\r', ' ').replace('\n', ' ')
+        response = _send_pinned_media(media, info, path, mimetype=mimetype, name=name,
+                                      attachment=request.args.get('download') == '1')
+        cleanup.pop_all()
+    return response
+
 
 def _asset_eligible(entry):
     filename = entry.get('filename')
@@ -11673,11 +12507,6 @@ def _notify_maintenance():
     event_bus.publish('maintenance', {})
 
 
-def _asset_delivery_metadata(assets, entry):
-    selected = assets.delivery(entry)
-    return _public_asset_delivery(entry, selected)
-
-
 def _public_asset_delivery(entry, selected):
     result = {key: selected.get(key) for key in ('available', 'current', 'identity')}
     result['url'] = (url_for('stream_preview', download_id=entry['id'],
@@ -11686,10 +12515,13 @@ def _public_asset_delivery(entry, selected):
     return result
 
 
-def _asset_readiness_many(entries):
+def _asset_readiness_many(entries, *, observed_sources=None):
     entries = list(entries)
     assets = _get_asset_queue()
-    result = assets.readiness_many(entries, include_delivery=True)
+    if observed_sources is None:
+        result = assets.readiness_many(entries, include_delivery=True)
+    else:
+        result = assets.readiness_many(entries, include_delivery=True, observed_sources=observed_sources)
     for entry in entries:
         if entry['id'] in result:
             state = result[entry['id']]
@@ -11778,12 +12610,11 @@ def asset_demand():
         _asset_demand_owner(), tab, revision, accepted_ids,
         hovered if hovered in accepted_ids else None, renew=interaction,
     )
-    readiness = _asset_readiness_many(ineligible) if ineligible else {}
-    for entry in entries:
-        state = assets.register(entry)
-        if state:
-            state['montage_delivery'] = _asset_delivery_metadata(assets, entry)
-        readiness[entry['id']] = state
+    if accepted:
+        assets.request_thumbnail_registration(accepted_ids)
+    readiness = _asset_readiness_many(entries + ineligible)
+    for download_id in accepted_ids:
+        readiness.setdefault(download_id, {})
     return jsonify(assets=readiness, accepted=accepted)
 
 
@@ -11807,6 +12638,7 @@ def demand_preview(download_id):
         abort(404)
     assets = _get_asset_queue()
     montage = _request_preview(assets, entry, direct=True)
+    assets.request_thumbnail_registration([download_id])
     readiness = _asset_readiness_many([entry]).get(download_id, {})
     readiness.setdefault('montage', montage)
     response = jsonify(assets={download_id: readiness})
@@ -11814,91 +12646,26 @@ def demand_preview(download_id):
     return response
 
 
-def _try_stream_cached_thumbnail(download_id, assets):
-    entry = _visible_download(download_id)
-    if entry is None or not _asset_eligible(entry):
-        return None
-    path = _thumbnail_path(entry)
-    real_path = os.path.realpath(path)
-    if not _is_allowed_download_path(real_path):
-        return None
-
-    def open_readonly(name, flags):
-        return os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-
-    # Pin the bytes before the final authorization and provenance checks so
-    # deletion or replacement cannot change the file behind the response.
-    with ExitStack() as cleanup:
-        try:
-            thumbnail = cleanup.enter_context(open(real_path, 'rb', opener=open_readonly))
-            info = os.fstat(thumbnail.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
-                return None
-        except OSError:
-            return None
-
-        with db() as conn:
-            conn.execute('BEGIN')
-            actor = _tag_actor(conn)
-            if actor is None:
-                abort(401)
-            current = _tag_visible_row(conn, download_id, actor)
-            if current is None:
-                abort(404)
-            if str(current['removal_revision']) != entry['removal_revision']:
-                return None
-            if conn.execute("SELECT 1 FROM removal_operations WHERE target_id=? "
-                            "AND phase NOT IN ('done','cleaned')", (download_id,)).fetchone():
-                return None
-            if not assets.cached_thumbnail_ready(conn, current):
-                return None
-            try:
-                if os.path.realpath(path) != real_path or not os.path.samestat(os.stat(path), info):
-                    return None
-            except OSError:
-                return None
-
-        if request.method == 'GET':
-            _request_preview(assets, entry)
-
-        # Use the same validators as the path-based send_file response.
-        etag = f'{info.st_mtime}-{info.st_size}-{adler32(path.encode()) & 0xFFFFFFFF}'
-        response = send_file(thumbnail, mimetype='image/jpeg', download_name=os.path.basename(path),
-                             conditional=False, max_age=0, last_modified=info.st_mtime, etag=etag)
-        response.content_length = info.st_size
-        response.make_conditional(request.environ, accept_ranges=True, complete_length=info.st_size)
-        response.headers['Cache-Control'] = 'private, no-cache'
-        cleanup.pop_all()
-    return response
+def _asset_media_row(conn, entry):
+    current = _authorized_media_row(conn, entry['id'])
+    if (current['filename'] != entry['filename']
+            or str(current['removal_revision']) != str(entry['removal_revision'])
+            or conn.execute('SELECT 1 FROM asset_invalidations WHERE download_id=?',
+                            (entry['id'],)).fetchone()):
+        abort(404)
+    return current
 
 
 def _stream_cached_asset(download_id, kind):
-    assets = _get_asset_queue()
-    if kind == 'thumbnail':
-        if assets.publication_lock.acquire(blocking=False):
-            try:
-                return _stream_cached_asset_locked(download_id, kind)
-            finally:
-                assets.publication_lock.release()
-        response = _try_stream_cached_thumbnail(download_id, assets)
-        if response is not None:
-            return response
-    # Registration and preview leases must still serialize with writes.
-    with assets.publication_lock:
-        return _stream_cached_asset_locked(download_id, kind)
-
-
-def _stream_cached_asset_locked(download_id, kind):
+    started = time.perf_counter()
     entry = _visible_download(download_id)
     if entry is None or entry.get('status') != 'finished':
         abort(404)
-    media_path = entry.get('filename')
-    if not media_path or not os.path.isfile(media_path):
+    source = entry.get('filename')
+    if not source or not os.path.isfile(source):
         abort(404)
-    if not _is_allowed_download_path(media_path):
-        abort(403)
     path = _asset_path(entry, kind)
-    if not path or not _is_allowed_download_path(path):
+    if not _is_allowed_download_path(source) or not path or not _is_allowed_download_path(path):
         abort(403)
     if not _asset_eligible(entry):
         abort(404)
@@ -11906,40 +12673,50 @@ def _stream_cached_asset_locked(download_id, kind):
     identity = request.args.get('asset') if kind == 'montage' else None
     if identity is not None and not re.fullmatch(r'[a-f0-9]{32}', identity):
         abort(404)
-    if request.method == 'GET':
-        if kind == 'thumbnail':
-            _request_preview(assets, entry)
-        elif identity is None and 'Range' not in request.headers:
-            _request_preview(assets, entry, direct=True)
-    readiness = assets.register(entry)
-    if kind not in readiness:
-        abort(404)
+    selected = None
     if kind == 'montage':
-        selected = assets.delivery(entry, identity=identity, lease=True)
+        selected = assets.delivery(entry, identity=identity, lease=True,
+                                   authorize=lambda conn: _asset_media_row(conn, entry))
         if selected.get('available'):
             path = selected['path']
-            identity = selected['identity']
         elif identity is not None:
             abort(404)
         else:
-            return Response(status=404 if readiness[kind] in ('failed', 'unavailable') else 202,
+            path = None
+    with ExitStack() as cleanup:
+        media, info = _open_media(path, cleanup, started) if path else (None, None)
+        with db() as conn:
+            conn.execute('BEGIN')
+            current = _asset_media_row(conn, entry)
+            if media is not None:
+                if kind == 'thumbnail':
+                    if info.st_size <= 0 or not assets.cached_thumbnail_ready(conn, current):
+                        media = None
+                else:
+                    try:
+                        if (assets._stat_identity(info) != selected['file_identity']
+                                or assets._identity(source) != selected['source']):
+                            media = None
+                    except OSError:
+                        media = None
+        if request.method == 'GET':
+            if kind == 'thumbnail':
+                _request_preview(assets, entry)
+            elif (identity is None and 'Range' not in request.headers
+                  and (selected is None or not selected['current'])):
+                _request_preview(assets, entry, direct=True)
+        if media is None:
+            if identity is not None:
+                abort(404)
+            assets.request_thumbnail_registration([download_id])
+            readiness = assets.readiness_many([entry]).get(download_id, {})
+            return Response(status=404 if readiness.get(kind) in ('failed', 'unavailable') else 202,
                             headers={'Cache-Control': 'no-store'})
-    elif readiness[kind] != 'ready':
-        return Response(status=404 if readiness[kind] == 'failed' else 202,
-                        headers={'Cache-Control': 'no-store'})
-    # Authorization may have changed while this request waited to acquire the
-    # publication lock. Serialize the final check and file open with revocation.
-    with _db_lock, db() as conn:
-        actor = _tag_actor(conn)
-        if actor is None:
-            abort(401)
-        current = _tag_visible_row(conn, download_id, actor)
-        if current is None or current['status'] != 'finished' or current['filename'] != media_path:
-            abort(404)
-        response = send_file(path, mimetype='image/jpeg' if kind == 'thumbnail' else 'video/mp4',
-                             conditional=True, max_age=0,
-                             etag=identity if identity else True)
-    response.headers['Cache-Control'] = 'private, no-cache'
+        response = _send_pinned_media(media, info, path,
+                                      mimetype='image/jpeg' if kind == 'thumbnail' else 'video/mp4',
+                                      etag=selected['identity'] if selected else None, max_age=0)
+        response.headers['Cache-Control'] = 'private, no-cache'
+        cleanup.pop_all()
     return response
 
 
@@ -11961,21 +12738,13 @@ def renew_preview_lease(download_id):
     identity = data.get('asset') if isinstance(data, dict) else None
     if not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{32}', identity):
         return jsonify(error='Invalid preview identity'), 400
-    assets = _get_asset_queue()
-    with assets.publication_lock:
-        with db() as conn:
-            actor = _tag_actor(conn)
-            if actor is None:
-                abort(401)
-            row = _tag_visible_row(conn, download_id, actor)
-        if row is None:
-            abort(404)
-        entry = dict(row)
-        if not _asset_eligible(entry):
-            abort(404)
-        selected = assets.delivery(entry, identity=identity, lease=True)
-        if not selected.get('available'):
-            abort(404)
+    entry = _visible_download(download_id)
+    if entry is None:
+        abort(404)
+    selected = _get_asset_queue().delivery(entry, identity=identity, lease=True,
+                                           authorize=lambda conn: _asset_media_row(conn, entry))
+    if not selected.get('available'):
+        abort(404)
     return Response(status=204, headers={'Cache-Control': 'no-store'})
 
 
@@ -12087,6 +12856,10 @@ def _validated_preferences(data):
     for key in ('download_dir', 'format', 'player_mode', 'theme'):
         if key in updates and not isinstance(updates[key], str):
             raise PreferenceValidationError(key, 'Setting must be text')
+    if 'download_dir' in updates:
+        updates['download_dir'] = updates['download_dir'].strip()
+        if not updates['download_dir'] or '\x00' in updates['download_dir']:
+            raise PreferenceValidationError('download_dir', 'Download directory is not usable or writable')
     if not updates:
         raise PreferenceValidationError('settings', 'No valid preference fields provided')
     return updates
@@ -12101,7 +12874,7 @@ def _prepare_preference_directory(updates):
             raise PreferenceValidationError('download_dir', 'Download directory is not usable or writable') from error
 
 
-def _admit_preference_mutation(conn, payload, fingerprint, match):
+def _admit_preference_mutation(conn, payload, fingerprint, match, *, legacy=False):
     actor = _tag_actor(conn)
     if actor is None:
         return {'reply': {'error': 'Authentication required'}, 'status': 401}
@@ -12112,19 +12885,26 @@ def _admit_preference_mutation(conn, payload, fingerprint, match):
     if receipt is not None:
         if receipt['fingerprint'] != fingerprint:
             return {'reply': {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 'status': 409}
-        return {'reply': json.loads(receipt['response']), 'status': receipt['status']}
+        queued = conn.execute('SELECT 1 FROM command_operations WHERE actor_id=? AND mutation_id=?',
+                              (actor['id'], mutation_id)).fetchone()
+        if queued and receipt['status'] == 202:
+            return {'queued_actor_id': actor['id']}
+        return {'reply': json.loads(receipt['response']), 'status': receipt['status'],
+                'queued_terminal': bool(queued), 'actor': actor}
     if conn.execute("SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ? AND phase != 'done'",
                     (actor['id'], mutation_id)).fetchone():
         return {'reply': {'error': 'Mutation identifier already used', 'code': 'mutation_id_conflict'}, 'status': 409}
     now = time.time()
+    gate = {'actor': actor, 'state': state, 'now': now, 'status': 200,
+            'outcome': 'committed', 'error': None, 'field_errors': {}}
+    if legacy:
+        return gate
     _prune_mutation_receipts(conn, now)
     counts = conn.execute('SELECT COUNT(*) AS total, COALESCE(SUM(recorded_at > ?), 0) AS recent FROM mutation_receipts WHERE actor_id = ?',
                           (now - 60, actor['id'])).fetchone()
     active = conn.execute("SELECT COUNT(*) FROM rename_operations WHERE actor_id = ? AND (phase != 'done' OR NOT EXISTS (SELECT 1 FROM mutation_receipts r WHERE r.actor_id = rename_operations.actor_id AND r.mutation_id = rename_operations.mutation_id))", (actor['id'],)).fetchone()[0]
     if counts['total'] + active >= MUTATION_ACTOR_RECEIPT_LIMIT or counts['recent'] + active >= MUTATION_ACTOR_MINUTE_LIMIT:
         return {'reply': {'error': 'Too many mutations; wait before submitting more', 'code': 'mutation_limit'}, 'status': 429}
-    gate = {'actor': actor, 'state': state, 'now': now, 'status': 200,
-            'outcome': 'committed', 'error': None, 'field_errors': {}}
     expected = payload.get('expected_revision')
     created = int(match.group(1)) / 1000
     if created < now - MUTATION_REPLAY_SECONDS or created > now + 300:
@@ -12141,20 +12921,68 @@ def _reject_preference_validation(gate, invalid):
                 status=400, outcome='rejected')
 
 
-def _record_preference_result(conn, gate, payload, fingerprint):
+PREFERENCE_EXECUTION_SECONDS = 30
+
+
+def _preference_result(gate, mutation_id):
     state = gate['state']
-    result = dict(state, mutation={'id': payload['client_mutation_id'], 'domain': 'preferences',
+    result = dict(state, mutation={'id': mutation_id, 'domain': 'preferences',
                                    'outcome': gate['outcome'], 'revision': state['preferences_revision']},
                   server_time=int(gate['now'] * 1000))
     if gate['error']:
         result.update(error=gate['error'], field_errors=gate['field_errors'])
+    return result
+
+
+def _record_preference_result(conn, gate, mutation_id, fingerprint):
+    result = _preference_result(gate, mutation_id)
     conn.execute('INSERT INTO mutation_receipts(actor_id, mutation_id, target_id, fingerprint, status, response, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                 (gate['actor']['id'], payload['client_mutation_id'], 'installation', fingerprint,
+                 (gate['actor']['id'], mutation_id, 'installation', fingerprint,
                   gate['status'], json.dumps(result, separators=(',', ':')), gate['now']))
     return result, gate['status']
 
 
-def _execute_preference_mutation(payload):
+_preference_runtime_retry_lock = threading.Lock()
+_preference_runtime_retry = None
+
+
+def _retry_preference_runtime(database):
+    global _preference_runtime_retry
+    with _preference_runtime_retry_lock:
+        if _preference_runtime_retry is threading.current_thread():
+            _preference_runtime_retry = None
+    if DB_PATH == database:
+        _reconcile_preference_runtime_safely()
+
+
+def _reconcile_preference_runtime_safely():
+    global _preference_runtime_retry
+    try:
+        _reconcile_preference_runtime()
+    except Exception:
+        # The durable runtime_pending flag survives restart. While serving,
+        # schedule one retry so receipt reads can remain side-effect free.
+        app.logger.warning('mutation action=preference.set runtime=pending')
+        with _preference_runtime_retry_lock:
+            if _preference_runtime_retry is None:
+                _preference_runtime_retry = threading.Timer(1, _retry_preference_runtime, args=(DB_PATH,))
+                _preference_runtime_retry.daemon = True
+                _preference_runtime_retry.start()
+
+
+def _preference_changes_rotation(updates, previous):
+    enabled = previous.get('library_rotation_enabled')
+    desired = updates.get('library_rotation_enabled', enabled)
+    return ('true' in (enabled, desired)
+            and any(key in updates and updates[key] != previous.get(key)
+                    for key in ('library_rotation_enabled', 'library_rotation_hours')))
+
+
+def _preference_needs_directory(updates, previous):
+    return 'download_dir' in updates and updates['download_dir'] != previous.get('download_dir')
+
+
+def _execute_preference_mutation(payload, *, asynchronous=False, legacy=False):
     mutation_id = payload.get('client_mutation_id')
     match = MUTATION_ID_PATTERN.fullmatch(mutation_id) if isinstance(mutation_id, str) else None
     if match is None:
@@ -12163,63 +12991,127 @@ def _execute_preference_mutation(payload):
         ['POST', 'preference.set', 'installation', payload.get('values'), payload.get('expected_revision')],
         sort_keys=True, ensure_ascii=True, separators=(',', ':'),
     ).encode()).hexdigest()
-    with _worker_condition, _rotation_lock:
-        # Check admission before idempotent filesystem preparation. The second
-        # transaction repeats every check after that work: raw writers, account
-        # changes, clock expiry and shared-domain receipts can race preparation.
+    with ExitStack() as compatibility:
+        queued_actor_id = None
+        accepted = None
+        changed = False
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            gate = _admit_preference_mutation(conn, payload, fingerprint, match)
+            gate = _admit_preference_mutation(conn, payload, fingerprint, match, legacy=legacy)
             if 'reply' in gate:
                 result, status = gate['reply'], gate['status']
-                prepare = False
+                # Replays of still-retained terminal queued operations expose
+                # their current execution state through the same receipt URL.
+                if gate.get('queued_terminal'):
+                    result, status = _read_operation(
+                        conn, gate['actor'], mutation_id, include_operation=asynchronous,
+                    )
+            elif 'queued_actor_id' in gate:
+                if not compatibility.enter_context(_operation_compatibility(asynchronous)):
+                    return _operation_overload()
+                queued_actor_id = gate['queued_actor_id']
             else:
                 if not gate['error']:
                     try:
                         updates = _validated_preferences(payload.get('values'))
                     except PreferenceValidationError as invalid:
                         _reject_preference_validation(gate, invalid)
-                prepare = not gate['error']
-                if not prepare:
-                    result, status = _record_preference_result(conn, gate, payload, fingerprint)
-        if prepare:
-            preflight_error = None
-            ids = None
-            try:
-                # mkdir(exist_ok=True) is an idempotent prerequisite: a crash
-                # may leave an empty directory, never a playable file or job.
-                # Already committed replay returns before this preparation.
-                _prepare_preference_directory(updates)
                 previous = gate['state']['values']
-                rotation_changed = any(key in updates and str(updates[key]) != previous.get(key)
-                                       for key in ('library_rotation_enabled', 'library_rotation_hours'))
-                enabled = updates.get('library_rotation_enabled', previous.get('library_rotation_enabled')) == 'true'
-                ids = _new_rotation_members() if rotation_changed and enabled else None
-            except PreferenceValidationError as invalid:
-                preflight_error = invalid
-            with _db_lock, db() as conn:
-                conn.execute('BEGIN IMMEDIATE')
-                gate = _admit_preference_mutation(conn, payload, fingerprint, match)
-                if 'reply' in gate:
-                    result, status = gate['reply'], gate['status']
+                validate_directory = not gate['error'] and (
+                    (legacy and 'download_dir' in updates) or _preference_needs_directory(updates, previous)
+                )
+                rotation_changes = not gate['error'] and _preference_changes_rotation(updates, previous)
+                prepare = validate_directory or rotation_changes
+                if gate['error']:
+                    result, status = _record_preference_result(conn, gate, mutation_id, fingerprint)
+                elif prepare:
+                    if not compatibility.enter_context(_operation_compatibility(asynchronous)):
+                        return _operation_overload()
+                    pending = _preference_result(dict(gate, outcome='accepted'), mutation_id)
+                    if not _admit_operation(
+                            conn, gate['actor'], mutation_id, 'preferences.prepare', 'installation',
+                            fingerprint, pending,
+                            payload={'updates': updates, 'expected_revision': gate['state']['preferences_revision'],
+                                     'validate_directory': validate_directory, 'rotation_changes': rotation_changes},
+                            resources=('installation:preferences',)):
+                        return _operation_overload()
+                    queued_actor_id = gate['actor']['id']
+                    accepted = pending
                 else:
-                    if not gate['error']:
-                        if preflight_error is not None:
-                            _reject_preference_validation(gate, preflight_error)
-                        else:
-                            _write_preferences(conn, updates, gate['state']['values'], ids)
-                            gate['state'] = _preference_snapshot(conn)
-                    result, status = _record_preference_result(conn, gate, payload, fingerprint)
-        # Committed settings and receipts survive controller failure. Resume
-        # from current durable values, never an older receipt's captured form.
-        if status != 401:
-            try:
-                _reconcile_preference_runtime()
-            except Exception:
-                app.logger.warning('mutation action=preference.set runtime=pending')
-        if status == 200:
-            _publish_metadata_change('preferences')
-        return result, status
+                    _write_preferences(conn, updates, previous, None)
+                    gate['state'] = _preference_snapshot(conn)
+                    if legacy:
+                        result, status = gate['state']['values'], 200
+                    else:
+                        result, status = _record_preference_result(conn, gate, mutation_id, fingerprint)
+                    changed = True
+        if queued_actor_id is not None:
+            return _operation_reply(queued_actor_id, mutation_id, asynchronous=asynchronous, acceptance=accepted)
+    if status != 401:
+        _reconcile_preference_runtime_safely()
+    if changed:
+        _publish_metadata_change('preferences')
+    return result, status
+
+
+def _check_preference_operation(conn, operation):
+    actor = _queued_command_actor(conn, operation)
+    gate = {'state': _preference_snapshot(conn), 'now': time.time(), 'actor': actor,
+            'status': 200, 'outcome': 'committed', 'error': None, 'field_errors': {}}
+    if actor is None:
+        gate.update(status=401, outcome='rejected', error='Settings authorization changed')
+    elif gate['state']['preferences_revision'] != operation['payload']['expected_revision']:
+        gate.update(status=409, outcome='conflicted',
+                    error='Settings changed elsewhere; review current values before saving again')
+    return gate
+
+
+def _run_preferences_operation(operation):
+    deadline = time.monotonic() + PREFERENCE_EXECUTION_SECONDS
+    with db() as conn:
+        conn.execute('BEGIN')
+        gate = _check_preference_operation(conn, operation)
+    updates = operation['payload']['updates'].copy()
+    rotation_changes = operation['payload']['rotation_changes']
+    failure = None
+    ids = None
+    if not gate['error']:
+        previous = gate['state']['values']
+        try:
+            if operation['payload']['validate_directory']:
+                _prepare_preference_directory(updates)
+            if rotation_changes and updates.get('library_rotation_enabled', previous['library_rotation_enabled']) == 'true':
+                ids = _new_rotation_members()
+        except PreferenceValidationError as invalid:
+            failure = invalid
+
+    # Rotation publication must serialize with playback generation selection.
+    # Directory preparation and member collection never hold this lock.
+    rotation_publication = _rotation_lock if rotation_changes else nullcontext()
+    with rotation_publication, _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        gate = _check_preference_operation(conn, operation)
+        if not gate['error']:
+            if time.monotonic() >= deadline:
+                gate.update(status=503, outcome='rejected', error='Settings preparation timed out')
+            elif failure is not None:
+                _reject_preference_validation(gate, failure)
+            else:
+                _write_preferences(conn, updates, gate['state']['values'], ids)
+                gate['state'] = _preference_snapshot(conn)
+        result = _preference_result(gate, operation['mutation_id'])
+        status = gate['status']
+        outcome = {200: 'succeeded', 401: 'cancelled', 503: 'interrupted'}.get(status, 'failed')
+        conn.execute('UPDATE mutation_receipts SET response=?, status=?, recorded_at=? '
+                     'WHERE actor_id=? AND mutation_id=?',
+                     (json.dumps(result, separators=(',', ':')), status, gate['now'],
+                      operation['actor_id'], operation['mutation_id']))
+        conn.execute('UPDATE command_operations SET operation_status=? WHERE actor_id=? AND mutation_id=?',
+                     (outcome, operation['actor_id'], operation['mutation_id']))
+    if status == 200:
+        _reconcile_preference_runtime_safely()
+        _publish_metadata_change('library_rotation' if rotation_changes else 'preferences')
+    return result, status
 
 
 @app.route('/api/preferences', methods=['GET', 'POST'])
@@ -12235,17 +13127,21 @@ def preferences():
     data, invalid = _read_json_body(32768)
     if invalid is not None:
         return invalid
+    asynchronous = request.headers.get('X-VDL-Async') == '1'
     if 'client_mutation_id' in data or 'expected_revision' in data:
-        result, status = _execute_preference_mutation(data)
+        result, status = _execute_preference_mutation(data, asynchronous=asynchronous)
         return jsonify(result), status
     try:
-        updates = _validated_preferences(data)
-        _prepare_preference_directory(updates)
+        _validated_preferences(data)
     except PreferenceValidationError as invalid:
         return jsonify({'error': str(invalid), 'field_errors': {invalid.field: str(invalid)}}), 400
-    if db_set_preferences(updates, request_actor=True) is False:
-        return jsonify({'error': 'Authentication required'}), 401
-    return jsonify(db_get_preferences())
+    payload = {'values': data, 'client_mutation_id': f'{int(time.time() * 1000)}-{secrets.token_hex(16)}'}
+    result, status = _execute_preference_mutation(payload, asynchronous=asynchronous, legacy=True)
+    if status == 200:
+        return jsonify(db_get_preferences())
+    if status == 400 and 'field_errors' in result:
+        result = {'error': result['error'], 'field_errors': result['field_errors']}
+    return jsonify(result), status
 
 
 # ---------------------------------------------------------------------------

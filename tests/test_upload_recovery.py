@@ -153,6 +153,69 @@ class UploadRecoveryTest(AppCase):
         self.assertEqual(self.counts(), (1,1,1,2))
         self.assertEqual(os.listdir(self.download_dir), [])
 
+    def test_async_transfer_acknowledges_staging_before_validation_finishes(self):
+        payload, registered = self.register()
+        upload_id = payload['id']
+        entered, release = threading.Event(), threading.Event()
+        request_thread = threading.get_ident()
+        worker_threads = []
+
+        def inspect(_path):
+            worker_threads.append(threading.get_ident())
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return '720p'
+
+        with mock.patch.object(vdl, 'inspect_uploaded_video', side_effect=inspect):
+            try:
+                reply = self.client.put(f'/api/upload/{upload_id}', data=b'video',
+                                        headers={'X-VDL-Async': '1'})
+                self.assertEqual(reply.status_code, 202)
+                self.assertEqual(reply.json['operation_id'], upload_id)
+                self.assertEqual(reply.json['upload']['attempt_id'], registered['upload']['attempt_id'])
+                self.assertTrue(entered.wait(2))
+                self.assertNotEqual(worker_threads, [request_thread])
+                status = self.client.get(reply.json['status_url'])
+                self.assertEqual(status.json['upload']['phase'], 'processing')
+                self.assertEqual(self.client.get(f'/api/file/{upload_id}').status_code, 404)
+                self.assertEqual(self.client.post(f'/api/upload/{upload_id}/cancel', json={}).status_code, 200)
+            finally:
+                release.set()
+                with vdl._worker_condition:
+                    self.assertTrue(vdl._worker_condition.wait_for(
+                        lambda: upload_id not in vdl._live_worker_ids, timeout=5
+                    ))
+            self.assertEqual(self.operation(upload_id)['phase'], 'cancelled')
+            self.assertEqual(os.listdir(self.download_dir), [])
+
+    def test_transfer_capacity_rejects_before_claim_and_accepts_after_worker_exit(self):
+        first, _ = self.register()
+        second, _ = self.register()
+        started, release = threading.Event(), threading.Event()
+
+        def inspect(_path):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return '720p'
+
+        with mock.patch.object(vdl, '_UPLOAD_ACTOR_TRANSFERS', 1), \
+                mock.patch.object(vdl, 'inspect_uploaded_video', side_effect=inspect):
+            first_path = f"/api/upload/{first['id']}"
+            second_path = f"/api/upload/{second['id']}"
+            try:
+                reply = self.client.put(first_path, data=b'video', headers={'X-VDL-Async': '1'})
+                self.assertEqual(reply.status_code, 202)
+                self.assertTrue(started.wait(2))
+                limited = self.client.put(second_path, data=b'video', headers={'X-VDL-Async': '1'})
+                self.assertEqual(limited.status_code, 429)
+                self.assertEqual(limited.json['code'], 'upload_transfer_capacity')
+                self.assertEqual(self.client.get(second_path + '/status').json['upload']['phase'], 'registered')
+                self.assertEqual(self.client.get('/api/current-downloads').status_code, 200)
+            finally:
+                release.set()
+                self.wait_worker_stopped(first['id'])
+            self.assertEqual(self.client.put(second_path, data=b'video').status_code, 200)
+
     def test_cancel_during_processing_waits_for_actual_cleanup(self):
         payload, _ = self.register()
         entered, release = threading.Event(), threading.Event()

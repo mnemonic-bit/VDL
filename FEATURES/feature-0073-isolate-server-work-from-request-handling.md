@@ -2,7 +2,7 @@
 
 **Source:** User request for a more responsive server and independent execution
 of filesystem workloads  
-**Status:** Proposed  
+**Status:** Implemented in VDL `1.1.0`\
 **Baseline:** VDL `0.72.1`, commit `d165712`  
 **Related:** [Bug 0094](../BUGS/bug-0094-library-hover-previews-stall-before-playback.md),
 [Bug 0090](../BUGS/bug-0090-library-thumbnails-lag-after-pagination-and-delete.md),
@@ -148,5 +148,55 @@ an idle SQLite writer.
 | AC-07 | During media delivery, replace a preview, issue conditional and range reads, remove a video, and revoke a user's access. Verify authorized active hovers keep their pinned version during replacement and that fresh unauthorized or removed-media requests are rejected. |
 | AC-08 | Exercise current bundled and compatible clients. Verify existing response shapes, partial reuse, download limits, safe Retry, upload and bulk-clear recovery, playback order, and SSE reconciliation. Run the focused test-area union and the repository unit coverage gate before completing implementation. |
 
-**Verification:** `not_run` for the proposed architecture. The baseline
-reproduction and its measurements are recorded in [Bug 0094](../BUGS/bug-0094-library-hover-previews-stall-before-playback.md).
+The baseline reproduction and its measurements are recorded in
+[Bug 0094](../BUGS/bug-0094-library-hover-previews-stall-before-playback.md).
+
+## Endpoint rollout and limits
+
+The bundled client reads `async_operations` and `async_probe` from
+`GET /api/client-capabilities`. An upgraded client sends `X-VDL-Async: 1`
+when it wants an asynchronous response. Mutation responses include
+`operation_id`, `operation_status`, and `status_url`. Probe responses include
+`id`, `status`, and `status_url` inside `operation`. The client reads the
+status URL using its current session. SSE signals a state change and prompts a
+fresh read. The response retains existing download, upload, scope, and mutation
+identities.
+
+| Workload | Admission and status | Capacity and deadline |
+| --- | --- | --- |
+| Rename, Delete, Clear Library, and Settings directory preparation | The mutation receipt and work record commit together. `GET /api/mutations/<mutation_id>` reads the recorded outcome. Clear Library captures its targets at admission. | Three interactive workers, two Current Downloads removal workers, one Clear Library worker, and one Settings worker. Each class admits up to 16 operations per actor and 128 per process. Admission returns `429` at capacity. An operation waiting more than 24 hours records interruption. Execution deadlines are 10 minutes for interactive and Current Downloads removal, one hour for Clear Library, and 30 seconds for Settings. Workers check deadlines at safe boundaries between filesystem effects. |
+| URL download commands and submissions | The existing command ledger links dispatch, receipt, and attempt. Retry cleanup and handoff run on workers. A restart records interruption for a vanished attempt. | Two dispatch workers and two Retry workers. Pending protocol dispatches are limited to 16 per actor and 128 per process. Admission returns `429` for the actor limit or `503` for the process limit. Actual transfer slots continue to follow the global and per-source-server preferences. |
+| Upload | Registration reserves the upload identity. `PUT /api/upload/<id>` accepts the body. After staging is durable, the asynchronous response exposes processing through `GET /api/upload/<id>/status`. Cancellation remains independent of byte transport. | Up to 100 outstanding registrations per actor and 256 per process. Four active upload workers, with up to two per actor. The request thread hands off at most two buffered chunks of up to 1 MiB per transfer. Admission returns `429` for an actor limit or `503` for a process limit. Transfer workers check a one-hour deadline. Media inspection uses the existing 30-second FFprobe deadline. |
+| URL probe | `POST /api/probe` queues extraction. `GET /api/probe/<id>` returns the outcome for the accepting session. The client associates the operation with the URL draft. Raw URLs are stored in memory. | Two workers, up to three active probes per actor and 12 per process. Admission returns `429` at capacity. Execution has a 20-second deadline and admission through execution has a 40-second deadline. Completed results are retained for up to five minutes, subject to the 128-result cap. |
+
+Compatible requests retain their existing response shapes and wait for their
+own result. Mutation compatibility uses eight waiters and a 30-second wait
+budget. Probe compatibility uses four waiters and the probe deadline.
+Upload registration prepares the directory on a worker for compatible clients.
+A compatible transfer that is still processing after its wait budget exposes
+the status URL.
+
+Upgraded catalog and Library reads use stored asset readiness and the latest
+worker observation of file eligibility. New publications can appear before
+their first eligibility observation. Media delivery verifies the file and
+current authorization before streaming. The file descriptor pins the served
+version while the response transfers bytes. Explicit preview identities retain
+their leases during replacement.
+
+
+## Verification results
+
+- `passed` Python 3.12 unit gate. `./tests/run-all.sh --unit` ran 1,047
+  tests with 10 media cases skipped and reported 92.4% `vdl.py` coverage.
+- `passed` Focused Node test-area union. 356 tests passed.
+- `passed` Real-media test area. All 10 FFmpeg and HTTP integration cases
+  passed.
+- `passed` Chromium and Firefox held-workload fixtures. A cached preview
+  range began within one second and hover playback reached `playing` within
+  three seconds while an unrelated Delete or publication stayed paused for
+  ten seconds.
+- `passed` Focused Chromium workflows for command feedback, uploads, probes,
+  Settings, Library rotation, thumbnails, and playback. Receipt and thumbnail
+  fixtures passed on targeted reruns after updating their asynchronous checks.
+- `passed` Targeted container smoke check. The built image started, served
+  media, and passed the bundled smoke cases.

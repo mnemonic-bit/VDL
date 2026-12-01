@@ -1,5 +1,6 @@
 import os
 import secrets
+import sqlite3
 import threading
 import time
 import unittest
@@ -145,7 +146,7 @@ class RenameMutationTest(AppCase):
         self.assertEqual(self.state().json['rename_revision'], before['rename_revision'])
         self.assertEqual(self.receipt(payload).status_code, 503)
         Path(operation['destination']).unlink()
-        result = self.receipt(payload)
+        result = self.mutate(payload)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json['filename'], 'Renamed_renameproto.mp4')
         self.assertIsNone(result.json['display_filename'])
@@ -179,7 +180,7 @@ class RenameMutationTest(AppCase):
         self.assertEqual(self.client.post('/api/remove/renameproto').status_code, 503)
         self.assertEqual(self.mutate(self.attempt('Other')).status_code, 503)
         os.unlink(operation['destination'])
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_source_replacement_before_anchor_remains_unresolved(self):
         payload = self.attempt()
@@ -246,7 +247,7 @@ class RenameMutationTest(AppCase):
         response.close()
         os.unlink(operation['destination'])
         os.link(operation['anchor'], operation['destination'])
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
         self.assertIsNone(self.operation())
         self.assertFalse(os.path.exists(self.source))
 
@@ -368,27 +369,36 @@ class RenameMutationTest(AppCase):
     def test_filesystem_work_releases_sqlite_lock_and_removal_serializes(self):
         payload = self.attempt()
         legacy_admit('renameproto', payload)
-        entered, release, removal_started = threading.Event(), threading.Event(), threading.Event()
-        clients = [self.authenticated_client(), self.authenticated_client()]
-        def checkpoint(phase, operation):
+        entered, release = threading.Event(), threading.Event()
+        rename_client, removal_client = self.authenticated_client(), self.authenticated_client()
+        headers = {'X-VDL-Async': '1'}
+
+        def checkpoint(phase, _operation):
             if phase == 'destination_created':
                 self.assertTrue(vdl._db_lock.acquire(blocking=False))
                 vdl._db_lock.release()
                 entered.set()
                 self.assertTrue(release.wait(5))
-        def remove():
-            removal_started.set()
-            return clients[1].post('/api/remove/renameproto')
-        with mock.patch.object(vdl, '_rename_checkpoint', side_effect=checkpoint):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                rename = pool.submit(self.mutate, payload, clients[0])
+
+        with (mock.patch.object(vdl, '_rename_checkpoint', side_effect=checkpoint),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            rename = pool.submit(self.mutate, payload, rename_client)
+            try:
                 self.assertTrue(entered.wait(5))
-                removal = pool.submit(remove)
-                self.assertTrue(removal_started.wait(5))
-                self.assertFalse(removal.done())
+                removal = removal_client.post('/api/remove/renameproto', headers=headers)
+                self.assertEqual(removal.status_code, 202, removal.json)
+                status_url = removal.json['status_url']
+                self.assertEqual(removal_client.get(status_url, headers=headers).json['operation_status'], 'accepted')
+            finally:
                 release.set()
-                self.assertEqual(rename.result(5).status_code, 200)
-                self.assertEqual(removal.result(5).status_code, 200)
+            self.assertEqual(rename.result(5).status_code, 200)
+        deadline = time.monotonic() + 3
+        status = removal_client.get(status_url, headers=headers)
+        while status.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = removal_client.get(status_url, headers=headers)
+        self.assertEqual(status.status_code, 409, status.json)
+        self.assertEqual(removal_client.post('/api/remove/renameproto').status_code, 200)
         self.assertIsNone(vdl.db_get_download('renameproto'))
         self.assertFalse(os.path.exists(os.path.join(self.download_dir, 'New.mp4')))
         self.assertEqual(self.receipt(payload).status_code, 404)
@@ -400,7 +410,7 @@ class RenameMutationTest(AppCase):
         self.assertEqual(response.status_code, 500)
         self.assertEqual(vdl.db_get_download('renameproto')['status'], 'finished')
         self.assertEqual(Path(self.source).read_bytes(), b'intended-video')
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
         original = vdl.delete_download_artifacts
         def cleanup_without_db_lock(*args, **kwargs):
             self.assertTrue(vdl._db_lock.acquire(blocking=False))
@@ -444,7 +454,7 @@ class RenameMutationTest(AppCase):
         self.assertFalse(os.path.exists(os.path.join(self.download_dir, 'New.mp4')))
         with vdl._db_lock, vdl.db() as conn:
             conn.execute('UPDATE users SET suspended = 0 WHERE username = ?', ('admin',))
-        self.assertEqual(self.receipt(payload).status_code, 200)
+        self.assertEqual(self.mutate(payload).status_code, 200)
         # A visible row sharing an inaccessible path does not authorize edits to it.
         self.insert('privatealias')
         vdl.db_update_download('privatealias', status='finished', filename=vdl.db_get_download('renameproto')['filename'], output_dir=self.download_dir)
@@ -493,7 +503,7 @@ class RenameMutationTest(AppCase):
                 self.assertEqual(vdl.db_get_download('renameproto')['filename'], self.source)
                 with vdl._db_lock, vdl.db() as conn:
                     conn.execute('UPDATE users SET suspended = 0 WHERE username = ?', ('admin',))
-                self.assertEqual(self.receipt(payload).status_code, 200)
+                self.assertEqual(self.mutate(payload).status_code, 200)
                 self.source = vdl.db_get_download('renameproto')['filename']
 
     def test_fingerprint_actor_scoping_expiry_quotas_and_response_loss(self):
@@ -534,7 +544,7 @@ class RenameMutationTest(AppCase):
                 self.assertEqual(self.client.post('/api/favorite/renameproto', json={
                     'favorite': True, 'expected_revision': '0',
                     'client_mutation_id': self.attempt()['client_mutation_id']}).status_code, 429)
-            self.assertEqual(self.receipt(payload).status_code, 200)
+            self.assertEqual(self.mutate(payload).status_code, 200)
         self.assertEqual(self.mutate(payload).status_code, 200)
 
     def test_postcommit_cleanup_failure_preserves_result_and_bounded_housekeeping(self):
@@ -588,6 +598,48 @@ class RenameMutationTest(AppCase):
         self.assertEqual(Path(replacement).read_bytes(), b'new-canonical-media')
         self.assertEqual(Path(operation['destination']).read_bytes(), b'new-generation-at-old-path')
 
+    def test_terminal_recording_retries_sqlite_busy_without_repeating_rename(self):
+        payload = self.attempt()
+        headers = {'X-VDL-Async': '1'}
+        committed, release, busy = (threading.Event() for _ in range(3))
+
+        def checkpoint(phase, _operation):
+            if phase == 'committed':
+                committed.set()
+                self.assertTrue(release.wait(5))
+
+        def is_busy(error):
+            retriable = check_busy(error)
+            if retriable:
+                busy.set()
+            return retriable
+
+        check_busy = vdl.command_dispatch._is_busy
+        writer = sqlite3.connect(vdl.DB_PATH)
+        try:
+            with (mock.patch.object(vdl, 'DB_BUSY_TIMEOUT_SECONDS', 0.02),
+                  mock.patch.object(vdl, '_rename_checkpoint', side_effect=checkpoint) as seam,
+                  mock.patch.object(vdl.command_dispatch, '_is_busy', side_effect=is_busy)):
+                accepted = self.client.post('/api/rename/renameproto', json=payload, headers=headers)
+                self.assertEqual(accepted.status_code, 202)
+                self.assertTrue(committed.wait(2))
+                writer.execute('BEGIN IMMEDIATE')
+                release.set()
+                self.assertTrue(busy.wait(2))
+                lookup = self.client.get(accepted.json['status_url'], headers=headers)
+                self.assertEqual(lookup.json['operation_status'], 'running')
+                writer.rollback()
+                deadline = time.monotonic() + 3
+                while lookup.status_code == 202 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    lookup = self.client.get(accepted.json['status_url'], headers=headers)
+                self.assertEqual(lookup.status_code, 200, lookup.json)
+                self.assertEqual(lookup.json['operation_status'], 'succeeded')
+                self.assertEqual(seam.call_count, 1)
+        finally:
+            release.set()
+            writer.close()
+
     def test_security_headers_and_publication_do_not_disclose_private_identity(self):
         payload = self.attempt()
         self.assertEqual(self.client.post('/api/rename/renameproto', json=payload,
@@ -595,7 +647,10 @@ class RenameMutationTest(AppCase):
         subscriber = vdl.event_bus.subscribe()
         result = self.mutate(payload)
         self.assertEqual(result.headers['Cache-Control'], 'no-store')
+        self.assertEqual(subscriber.get_nowait(), ('change', {'reason': 'operations'}))
+        self.assertEqual(subscriber.get_nowait(), ('change', {'reason': 'operations'}))
         self.assertEqual(subscriber.get_nowait(), ('change', {'reason': 'rename'}))
+        self.assertEqual(subscriber.get_nowait(), ('change', {'reason': 'operations'}))
         self.assertTrue(subscriber.empty())
         with mock.patch.object(vdl.event_bus, 'publish', side_effect=RuntimeError('offline')):
             result = self.mutate(self.attempt('No-events'))
