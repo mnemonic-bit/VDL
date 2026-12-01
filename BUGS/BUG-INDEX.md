@@ -502,10 +502,11 @@ Both Search fields submit after 2.5 seconds of inactivity or on Enter.
 The local Chromium and Firefox fixtures measured drawer closure and Search
 typing within 100 ms during a 2,000-row refresh.
 
-Issue 94 tracks intermittent delays before Library hover previews start.
-A paused Delete on another video delayed a cached montage for about 10.7
-seconds in Chromium and Firefox. Both operations acquire the same
-publication lock. The trigger in the reported deployment remains open.
+Issue 94's reproduced hover-preview delay was fixed in version `1.0.6` by
+the change for Issue 100. Delete releases the publication lock before
+anchoring and retiring files, so another video's cached montage can start
+while Delete is held. The trigger in the reported deployment remains
+unconfirmed.
 
 Issue 95 was fixed locally in version `1.0.1`. Chromium now fetches and plays
 the H.264 MOV fixture after clicking its Library preview. The single-video
