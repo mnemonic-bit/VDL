@@ -3,9 +3,9 @@
 **Severity:** Medium. The failing Playwright shard blocks the Main validation
 gate and image publication.
 
-**Status:** Open. The reported assertion reproduced under controlled timing
-on VDL `1.2.0` (commit `6269f34`). The hosted removal status and response
-body are unavailable.
+**Status:** Fixed locally in VDL `1.2.4`. The reported assertion first
+reproduced under controlled timing on VDL `1.2.0` (commit `6269f34`).
+The hosted removal status and response body are unavailable.
 
 ### Reported behavior
 
@@ -94,3 +94,28 @@ python3 tests/browser/run.py rename-feedback.spec.cjs \
   unexpected test failure. If the shared `gateRename` helper changes, run
   the full rename feedback spec to verify its other `afterCommit` caller.
   Verify the corresponding hosted shard on the fix revision.
+
+### Fix and verification
+
+`gateRename` forwards HTTP 202 so the page can poll the mutation status.
+The helper holds the first successful terminal receipt for the
+matching mutation. The deletion case verifies the committed display name
+before requesting removal. It reports the HTTP status and any public error
+if removal fails. After the row disappears, the test releases the receipt
+and checks that the row and its client snapshot stay absent. The
+authentication reset assertions still exercise the original late request.
+
+- `failed` — With the rename worker held, all three repetitions of the
+  original spec on `50f5975` returned HTTP 409. Removal captured revision
+  `2`, and the committed rename advanced it to `3`.
+- `passed` — All three repetitions of the corrected spec passed with the
+  same worker hold. Removal captured revision `3` and returned HTTP 200
+  before the browser received the held rename receipt.
+- `passed` — `python3 tests/browser/run.py rename-feedback.spec.cjs`
+  passed all 20 Chromium cases, including both callers of the revised gate.
+- `passed` — `python3 tests/browser/run.py --shard=4/4` passed all 221
+  Chromium cases locally with Python 3.12.14 and Node.js 24.8.0.
+- `passed` — `./tests/run-all.sh --unit` ran 1,072 tests with 10 skips on
+  Python 3.12.14. Line coverage for `vdl.py` was 92.4%.
+- `not_run` — Hosted verification requires a GitHub Actions run on the
+  published fix revision.

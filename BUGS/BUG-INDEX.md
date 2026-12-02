@@ -561,9 +561,9 @@ reads Current Downloads immediately after HTTP 202 and can see `0%` before
 dispatch records that the download is waiting for a slot. Chromium and a
 controlled API probe reproduced the transition.
 
-Issue 107 tracks a separate Playwright failure in the same Main run. The rename
-test can start deletion before an asynchronous rename commits. A controlled
-Chromium run reproduced HTTP 409 after the rename advanced the removal revision.
+Issue 107 was fixed locally in version `1.2.4`. The Playwright rename gate
+waits for the terminal rename receipt before starting deletion. The test
+holds that receipt to check that the late response leaves the deleted row absent.
 
 ## Bug reports
 

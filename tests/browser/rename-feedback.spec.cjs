@@ -32,14 +32,36 @@ async function edit(row, name) {
 function gateRename(page, id, { afterCommit = false } = {}) {
     const requests = [];
     const releases = [];
+    const committed = [];
     const installed = page.route(`**/api/rename/${id}`, async route => {
-        requests.push(route.request().postDataJSON());
-        const response = afterCommit ? await route.fetch() : null;
-        await new Promise(resolve => releases.push(resolve));
-        if (response) await route.fulfill({ response });
-        else await route.continue();
+        const request = route.request().postDataJSON();
+        requests.push(request);
+        if (!afterCommit) {
+            await new Promise(resolve => releases.push(resolve));
+            return route.continue();
+        }
+
+        const admission = await route.fetch();
+        expect(admission.status()).toBe(202);
+        const { status_url: statusUrl } = await admission.json();
+        expect(statusUrl).toBe(`/api/mutations/${encodeURIComponent(request.client_mutation_id)}`);
+        await page.route(url => url.pathname === statusUrl, async statusRoute => {
+            const response = await statusRoute.fetch();
+            if (response.status() === 202) return statusRoute.fulfill({ response });
+            const result = await response.json();
+            expect(response.status(), result.error).toBe(200);
+            expect(result).toMatchObject({
+                id,
+                operation_status: 'succeeded',
+                mutation: { id: request.client_mutation_id, domain: 'rename', outcome: 'committed' },
+            });
+            committed.push(result);
+            await new Promise(resolve => releases.push(resolve));
+            await statusRoute.fulfill({ response });
+        });
+        await route.fulfill({ response: admission });
     });
-    return { requests, releases, installed };
+    return { requests, releases, committed, installed };
 }
 
 async function releaseNext(gate) {
@@ -454,11 +476,17 @@ test('deletion and authentication reset fence late rename callbacks', async ({ p
     const gate = gateRename(page, 'rename-deleted', { afterCommit: true });
     await gate.installed;
     await input(row).press('Enter');
-    await expect.poll(() => gate.releases.length).toBe(1);
-    expect((await page.request.post('/api/remove/rename-deleted')).ok()).toBeTruthy();
+    await expect.poll(() => gate.committed[0]?.display_filename).toBe('Never revive.mp4');
+    const removal = await page.request.post('/api/remove/rename-deleted');
+    const removalError = removal.status() === 200 ? undefined : await removal.json().then(result => result.error).catch(() => undefined);
+    expect(removal.status(), `Removing rename-deleted returned HTTP ${removal.status()}${removalError ? ` (${removalError})` : ''}`).toBe(200);
     await page.evaluate(() => checkTagAvailability('rename-deleted'));
     await expect(row).toHaveCount(0);
+    const lateResponse = page.waitForResponse(response => response.status() === 200
+        && new URL(response.url()).pathname === gate.committed[0].status_url);
     await releaseNext(gate);
+    await (await lateResponse).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await expect(row).toHaveCount(0);
     expect(await snapshot(page, 'rename-deleted')).toBeNull();
     const other = card(page, 'rename-old-account');
