@@ -706,6 +706,141 @@ class EntryRemovalTest(AppCase):
         with vdl.db() as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM removal_operations').fetchone()[0], 1)
 
+    def test_accepted_library_delete_excludes_media_before_inventory(self):
+        self.finished_file('unrelated', 'Neighbor.mp4')
+        payload = dict(self.attempt(), mode='library-delete')
+        headers = {'X-VDL-Async': '1'}
+        # A committed acceptance can outlive a process that never woke its worker.
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            accepted = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            self.assertTrue(accepted.json['removal_accepted'])
+            self.assertFalse(accepted.json['removed'])
+            status = self.client.get(accepted.json['status_url'], headers=headers)
+            self.assertEqual(status.status_code, 202, status.json)
+            self.assertTrue(status.json['removal_accepted'])
+            self.assertTrue(Path(self.source).exists())
+            library = self.client.get('/api/library?include_order=true').json
+            self.assertEqual([item['id'] for item in library['items']], ['unrelated'])
+            for target, expected in [('removeproto', 404), ('unrelated', 206)]:
+                with self.client.get(f'/api/file/{target}', headers={'Range': 'bytes=0-'},
+                                     buffered=True) as media:
+                    self.assertEqual(media.status_code, expected)
+                    if expected == 206:
+                        self.assertEqual(media.data, b'media')
+
+        vdl.init_db()
+        deadline = time.monotonic() + 3
+        status = self.client.get(accepted.json['status_url'], headers=headers)
+        while status.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.client.get(accepted.json['status_url'], headers=headers)
+        self.assertEqual(status.status_code, 200, status.json)
+        self.assertTrue(status.json['removal_accepted'])
+        replay = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+        self.assertEqual(replay.json, status.json)
+        self.assertFalse(Path(self.source).exists())
+        with vdl.db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM removal_operations').fetchone()[0], 1)
+
+    def test_accepted_library_delete_preserves_a_replacement_before_inventory(self):
+        payload = dict(self.attempt(), mode='library-delete')
+        headers = {'X-VDL-Async': '1'}
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            accepted = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            replacement = Path(self.download_dir, 'Replacement.mp4')
+            replacement.write_bytes(b'unrelated replacement')
+            os.replace(replacement, self.source)
+
+        vdl.init_db()
+        deadline = time.monotonic() + 3
+        status = self.client.get(accepted.json['status_url'], headers=headers)
+        while status.json['operation_status'] in ('accepted', 'running') and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.client.get(accepted.json['status_url'], headers=headers)
+        self.assertTrue(status.json['removal_accepted'])
+        self.assertEqual(status.json['operation_status'], 'failed', status.json)
+        self.assertFalse(status.json['removed'])
+        self.assertEqual(Path(self.source).read_bytes(), b'unrelated replacement')
+        self.assertEqual(self.operation(payload)['phase'], 'admitted')
+        self.assertEqual(self.client.get('/api/library').json, [])
+        self.assertEqual(self.client.get('/api/file/removeproto').status_code, 404)
+
+    def test_library_delete_rejects_an_existing_accepted_rename(self):
+        payload = dict(self.attempt(), mode='library-delete')
+        headers = {'X-VDL-Async': '1'}
+        state = self.client.get('/api/downloads/removeproto/editable-state').json
+        rename = {
+            'client_mutation_id': f'{int(time.time() * 1000)}-{secrets.token_hex(16)}',
+            'expected_revision': state['rename_revision'],
+            'filename': 'After rename',
+        }
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            accepted = self.client.post('/api/rename/removeproto', json=rename, headers=headers)
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            rejected = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+            self.assertEqual(rejected.status_code, 409, rejected.json)
+            self.assertIsNone(self.operation(payload))
+            self.assertEqual([item['id'] for item in self.client.get('/api/library').json], ['removeproto'])
+
+        vdl._command_dispatcher.wake()
+        deadline = time.monotonic() + 3
+        status = self.client.get(accepted.json['status_url'], headers=headers)
+        while status.status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.client.get(accepted.json['status_url'], headers=headers)
+        self.assertEqual(status.status_code, 200, status.json)
+        self.assertEqual(status.json['display_filename'], 'After rename.mp4')
+        self.assertEqual(Path(self.source).read_bytes(), b'admitted-media')
+
+    def test_accepted_library_deletes_retire_shared_media_with_its_last_owner(self):
+        alias = self.insert('shared-source')
+        vdl.db_update_download(alias, status='finished', filename=self.source, output_dir=self.download_dir)
+        headers = {'X-VDL-Async': '1'}
+        operations = []
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            for target in ('removeproto', alias):
+                payload = dict(self.attempt(target=target), mode='library-delete')
+                accepted = self.client.post(f'/api/remove/{target}', json=payload, headers=headers)
+                self.assertEqual(accepted.status_code, 202, accepted.json)
+                operations.append(accepted.json['status_url'])
+            self.assertTrue(Path(self.source).exists())
+            self.assertEqual(self.client.get('/api/library').json, [])
+
+        vdl._command_dispatcher.wake()
+        deadline = time.monotonic() + 3
+        for operation in operations:
+            status = self.client.get(operation, headers=headers)
+            while status.status_code == 202 and time.monotonic() < deadline:
+                time.sleep(0.01)
+                status = self.client.get(operation, headers=headers)
+            self.assertEqual(status.json['operation_status'], 'succeeded', status.json)
+        self.assertFalse(Path(self.source).exists())
+
+    def test_accepted_library_delete_retains_history_and_receipt_after_cleanup_failure(self):
+        payload = dict(self.attempt(), mode='library-delete')
+        headers = {'X-VDL-Async': '1'}
+        before = self.client.get('/api/history').json['items']
+        with mock.patch.object(vdl, '_finish_removal_cleanup', side_effect=OSError('fixture cleanup failed')):
+            accepted = self.client.post('/api/remove/removeproto', json=payload, headers=headers)
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            deadline = time.monotonic() + 3
+            status = self.client.get(accepted.json['status_url'], headers=headers)
+            while status.json['operation_status'] in ('accepted', 'running') and time.monotonic() < deadline:
+                time.sleep(0.01)
+                status = self.client.get(accepted.json['status_url'], headers=headers)
+            self.assertEqual(status.json['operation_status'], 'interrupted', status.json)
+            self.assertTrue(status.json['removal_accepted'])
+            self.assertEqual(self.operation(payload)['phase'], 'done')
+            self.assertEqual(self.client.get('/api/library').json, [])
+            after = self.client.get('/api/history').json['items']
+            self.assertEqual([item['id'] for item in after], [item['id'] for item in before])
+            self.assertEqual(after[0]['media_state'], 'removed')
+
+        vdl.init_db()
+        self.assertEqual(self.operation(payload)['phase'], 'cleaned')
+
     def test_admission_limit_rejects_before_recording_a_receipt(self):
         self.finished_file('next', 'Next.mp4')
         first, second = self.attempt(), self.attempt(target='next')

@@ -1981,7 +1981,8 @@ const tagMutations = VDL.createMutations({
             : url;
         const pending = () => response.status === 202 && result?.status_url === statusUrl
             && ['accepted', 'running'].includes(result?.operation_status)
-            && !['download-submission', 'download-command'].includes(result?.mutation?.domain);
+            && !['download-submission', 'download-command'].includes(result?.mutation?.domain)
+            && !(result?.mutation?.domain === 'entry-removal' && result.removal_accepted === true);
         for (let attempt = 0; asynchronous && pending() && attempt < 120; attempt++) {
             await waitForOperationChange();
             if (actorEpoch !== tagSessionEpoch) throw new Error('Authentication changed');
@@ -1996,7 +1997,7 @@ const tagMutations = VDL.createMutations({
         const domainMetrics = ['history.clear', 'library.clear'].includes(event.action) ? bulkClearMetrics : event.action === 'entry.remove' ? removalMutationMetrics : event.action.startsWith('upload.') ? uploadMutationMetrics : event.action === 'download.submit' ? downloadSubmissionMetrics : event.action.startsWith('download.') ? downloadCommandMetrics : event.action.startsWith('playlist.') ? playlistMutationMetrics : event.action === 'preference.set' ? preferenceMutationMetrics : event.action === 'rename.set' ? renameMutationMetrics : event.action === 'visibility.set' ? visibilityMutationMetrics : event.action === 'favorite.set' ? favoriteMutationMetrics : tagMutationMetrics;
         for (const metrics of [domainMetrics, mutationMetrics]) {
             if (event.outcome === 'presented') metrics.submissions++;
-            if (event.outcome === 'confirmed') {
+            if (event.outcome === 'confirmed' || event.action === 'entry.remove' && event.outcome === 'accepted') {
                 metrics.acknowledgements++;
                 metrics.latestAcknowledgementMs = event.elapsedMs;
             }
@@ -3693,7 +3694,7 @@ function refreshRemovalPresentations(root = document) {
     }
     for (const [field, statuses] of [['pending', ['queued', 'sending', 'unconfirmed', 'conflicted']], ['unconfirmed', ['unconfirmed']], ['conflicted', ['conflicted']]]) removalMutationMetrics[field] = entries.filter(entry => statuses.includes(entry.status)).length;
 }
-function finishRemovalPresentation(id, { announce = true, render = true } = {}) {
+function finishRemovalPresentation(id, { announce = 'Entry removed.', render = true } = {}) {
     removalPositions.delete(String(id));
     invalidateLibraryOrder();
     // Playback stays intact while delivery is unresolved. Only a correlated
@@ -3714,14 +3715,14 @@ function finishRemovalPresentation(id, { announce = true, render = true } = {}) 
         if (node.querySelector('details')) node.querySelector('details').open = Boolean(opened);
         if (hadFocus) node.focus({ preventScroll: true });
     }
-    if (announce) announceTagStatus('Entry removed.');
+    if (announce) announceTagStatus(announce);
     if (render) { renderDownloadCollections(); renderUploadRecovery(); refreshRemovalPresentations(); }
 }
 function handleRemovalMutationEvent(event) {
     const entry = tagMutations.status(event.intentId);
     if (event.outcome === 'reconciliation') removalMutationMetrics.reconciliationReads++;
-    if (event.outcome === 'confirmed' && entry) {
-        finishRemovalPresentation(entry.targetId);
+    if (entry && ['accepted', 'confirmed'].includes(event.outcome)) {
+        finishRemovalPresentation(entry.targetId, { announce: event.outcome === 'accepted' ? 'Entry removed from the Library.' : 'Entry removed.' });
         if (entry.value.scope === 'current-download-and-files' && attemptHistoryOpen) fetchAttemptHistory();
     }
     else {

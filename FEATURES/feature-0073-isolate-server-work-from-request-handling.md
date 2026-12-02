@@ -108,6 +108,10 @@ Update the bundled client to render accepted work as pending and reconcile
 terminal results through authorized status reads and SSE. A lost response
 can be checked using the existing receipt identity. Keep confirmed media
 identity and collection state until a terminal result establishes a change.
+Library menu Delete excludes the target from the Library and blocks new
+playback at durable acceptance. Its cleanup outcome remains available
+through the same operation receipt.
+[Bug 0105](../BUGS/bug-0105-library-delete-restores-tiles-and-blocks-playback.md)
 
 Keep existing synchronous response shapes for clients that have not opted
 into the new contract. A compatibility handler may await its own operation

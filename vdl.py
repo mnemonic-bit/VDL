@@ -728,6 +728,12 @@ def _read_operation(conn, actor, mutation_id, *, include_operation=True):
             outcome = 'succeeded'
         else:
             result, status = _removal_unresolved()
+    if kind == 'removal' and journal is not None and journal['admitted_inventory'] is not None and status >= 400:
+        # A cleanup failure preserves the accepted Library exclusion.
+        cleanup_error = result.get('error')
+        result = json.loads(operation['pending_response'])
+        result.update(cleanup_error=cleanup_error, code='removal_recovery_required')
+        status = 200
     if kind in ('rename', 'rename.recover'):
         if outcome == 'interrupted':
             journal = conn.execute('SELECT phase FROM rename_operations WHERE actor_id=? AND mutation_id=?',
@@ -1468,6 +1474,16 @@ def init_db():
         # report the lost work without retaining or replaying the source URL.
         conn.execute("UPDATE url_probes SET status='interrupted', updated_at=? "
                      "WHERE status IN ('accepted', 'running')", (time.time(),))
+        if 'admitted_inventory' not in {row['name'] for row in conn.execute('PRAGMA table_info(removal_operations)')}:
+            conn.execute('ALTER TABLE removal_operations ADD COLUMN admitted_inventory TEXT')
+        conn.execute("""
+            CREATE VIEW IF NOT EXISTS visible_downloads AS
+            SELECT d.* FROM downloads d
+            WHERE NOT EXISTS (
+                SELECT 1 FROM removal_operations r
+                WHERE r.target_id = d.id AND r.admitted_inventory IS NOT NULL
+            )
+        """)
         download_history.initialize(conn)
         conn.executescript("""
             CREATE TRIGGER IF NOT EXISTS download_attempt_delete_command_revision
@@ -1771,7 +1787,7 @@ def db_get_download(download_id):
             "SELECT downloads.*, "
             "COALESCE(users.username, downloads.owner_username) "
             "AS downloaded_by "
-            "FROM downloads "
+            "FROM visible_downloads AS downloads "
             "LEFT JOIN users ON users.id = downloads.owner_user_id "
             "WHERE downloads.id = ?",
             (download_id,),
@@ -1932,10 +1948,10 @@ def _session_actor(conn, actor_id, session_version):
     return user
 
 
-def _tag_visible_row(conn, download_id, actor):
+def _tag_visible_row(conn, download_id, actor, *, include_accepted_removal=False):
+    table = 'downloads' if include_accepted_removal else 'visible_downloads'
     row = conn.execute(
-        "SELECT * "
-        "FROM downloads WHERE id = ?", (download_id,),
+        f"SELECT * FROM {table} WHERE id = ?", (download_id,),
     ).fetchone()
     if row is not None and (row['visibility'] == 'public'
             or row['owner_user_id'] == actor['id'] or 'admin' in actor['roles']):
@@ -1947,7 +1963,7 @@ def _tag_vocabulary(conn, actor):
     return [row['name'] for row in conn.execute(
         "SELECT DISTINCT tags.name FROM tags "
         "JOIN download_tags ON download_tags.tag_id = tags.id "
-        "JOIN downloads ON downloads.id = download_tags.download_id "
+        "JOIN visible_downloads AS downloads ON downloads.id = download_tags.download_id "
         "WHERE ? OR downloads.visibility = 'public' OR downloads.owner_user_id = ? "
         "ORDER BY tags.name COLLATE NOCASE, tags.name",
         ('admin' in actor['roles'], actor['id']),
@@ -2931,7 +2947,7 @@ def _claimed_download_paths(excluding=()):
         }
 
 
-def _download_artifact_candidates(entry, fallback_dir=None, *, strict=False):
+def _download_artifact_candidates(entry, fallback_dir=None, *, strict=False, include_claimed=False):
     """Capture the existing cleanup scope without applying effects."""
     candidates = set()
     filename = entry.get("filename")
@@ -2981,6 +2997,8 @@ def _download_artifact_candidates(entry, fallback_dir=None, *, strict=False):
             if not work_dir or (info.st_dev, info.st_ino) in staged_identities
         )
 
+    if include_claimed:
+        return candidates
     claimed = _claimed_download_paths({entry['id'], *entry.get('_removing_ids', ())})
     return {path for path in candidates if os.path.realpath(path) not in claimed}
 
@@ -3045,7 +3063,7 @@ def _removal_authorized(conn, operation, request_actor):
         _actor, status = _bulk_clear_actor(conn, parent, request_actor)
         if status != 200:
             return None, None, status
-    row = _tag_visible_row(conn, operation['target_id'], actor)
+    row = _tag_visible_row(conn, operation['target_id'], actor, include_accepted_removal=True)
     if row is None and operation['phase'] not in ('done', 'cleaned'):
         return actor, None, 404
     # Once removed, the actor-bound operation is the minimal authority record;
@@ -3087,9 +3105,11 @@ def _removal_matches(path, identity, *, pristine=False):
     return all(current[key] == identity[key] for key in keys)
 
 
-def _removal_inventory(row):
+def _removal_inventory(row, *, include_claimed=False):
     current = {}
-    for path in _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True):
+    for path in _download_artifact_candidates(
+        row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True, include_claimed=include_claimed,
+    ):
         path = os.path.abspath(path)
         try:
             current[path] = _removal_stat_identity(os.lstat(path))
@@ -3120,6 +3140,15 @@ def _is_removal_asset_temporary(path, temporary):
     return path == temporary or (path.startswith(temporary + '.') and '.tmp.' in path[len(temporary):])
 
 
+def _removal_asset_temporaries(conn, download_id):
+    return [record[0] for record in conn.execute(
+        "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
+        "AND temporary_path IS NOT NULL UNION "
+        "SELECT temporary_path FROM preview_jobs WHERE download_id=? AND state='generating' "
+        "AND temporary_path IS NOT NULL", (download_id, download_id),
+    )]
+
+
 def _published_removal_thumbnail(row, thumbnail, job, captured, current):
     if (thumbnail in captured or thumbnail not in current or current[thumbnail]['symlink']
             or job is None or job['state'] not in ('queued', 'running')):
@@ -3140,10 +3169,34 @@ def _published_removal_thumbnail(row, thumbnail, job, captured, current):
 
 
 @contextmanager
-def _lock_removal_inventory(assets, row, scope):
+def _lock_removal_inventory(assets, row, scope, *, admitted_inventory=None):
     if scope == 'entry':
         with assets.publication_scope(row['id']):
             yield [], True
+        return
+    if admitted_inventory is not None:
+        # A queued or restarted Delete can retire only files observed at acceptance.
+        admitted = json.loads(admitted_inventory)
+        eligible = _removal_inventory(row)
+        artifacts = []
+        for path, observed in admitted.items():
+            if path not in eligible:
+                continue
+            if eligible[path] != observed:
+                yield [], False
+                return
+            try:
+                item = _capture_removal_artifact(path)
+            except FileNotFoundError:
+                continue
+            if any(item['identity'][key] != value for key, value in observed.items()):
+                yield [], False
+                return
+            artifacts.append(item)
+        with assets.publication_scope(row['id']):
+            current = _removal_inventory(row)
+            captured = {item['source']: admitted[item['source']] for item in artifacts}
+            yield artifacts, all(current.get(path) == identity for path, identity in captured.items())
         return
     paths = _download_artifact_candidates(row, row.get('output_dir') or DEFAULT_DOWNLOAD_DIR, strict=True)
     thumbnail = _thumbnail_path(row)
@@ -3254,6 +3307,12 @@ def _recover_removal_operation(operation, request_actor=False, *, wait_for_worke
             return _removal_response(row['id'], operation['mutation_id'], row['removal_revision'], operation['scope'],
                                      outcome='conflicted', error='Entry changed; review the current state'), 409
         return _prepare_removal_operation(operation, dict(row))
+    if operation['phase'] == 'done' and status != 200 and not request_actor:
+        # Publication already committed. Cleaning pinned names needs no user authorization.
+        try:
+            _finish_removal_cleanup(operation)
+        except OSError:
+            return _removal_unresolved()
     if status != 200:
         if operation['phase'] not in ('done', 'cleaned'):
             _restore_aborted_removal(assets, operation)
@@ -3341,6 +3400,8 @@ def _recover_removal_operation(operation, request_actor=False, *, wait_for_worke
                     raise OSError('Resource changed during removal')
                 result = _removal_response(operation['target_id'], operation['mutation_id'],
                                            int(operation['expected_revision']) + 1, operation['scope'], removed=True)
+                if operation.get('admitted_inventory') is not None:
+                    result['removal_accepted'] = True
                 _db_remove_download_from_playlists(conn, operation['target_id'])
                 if operation['scope'] == _CURRENT_DOWNLOAD_REMOVAL_SCOPE:
                     download_history.mark_removed(conn, operation['target_id'])
@@ -3437,7 +3498,16 @@ def _complete_current_download_removal(operation, request_actor, wait_for_worker
 
 
 def _execute_removal_mutation(download_id, payload, *, _bulk=None, asynchronous=False):
-    result, status = _admit_removal_mutation(download_id, payload, _bulk=_bulk)
+    library_delete = asynchronous and payload.get('mode') == 'library-delete'
+    if library_delete:
+        assets = _get_asset_queue()
+        with assets.publication_scope(download_id):
+            admitted_inventory = _snapshot_library_delete(download_id, payload)
+            result, status = _admit_removal_mutation(
+                download_id, payload, library_delete=True, admitted_inventory=admitted_inventory,
+            )
+    else:
+        result, status = _admit_removal_mutation(download_id, payload, _bulk=_bulk)
     if status == 202:
         if _bulk is None:
             result, status = _operation_reply(result['actor_id'], result['mutation_id'], asynchronous=asynchronous,
@@ -3449,6 +3519,33 @@ def _execute_removal_mutation(download_id, payload, *, _bulk=None, asynchronous=
     return result, status
 
 
+def _snapshot_library_delete(download_id, payload):
+    mutation_id = payload.get('client_mutation_id')
+    if (set(payload) != {'client_mutation_id', 'expected_revision', 'scope', 'mode'}
+            or not isinstance(mutation_id, str) or not MUTATION_ID_PATTERN.fullmatch(mutation_id)
+            or payload.get('scope') != 'entry-and-files'):
+        return None
+    with db() as conn:
+        actor = _tag_actor(conn)
+        row = _tag_visible_row(conn, download_id, actor) if actor is not None else None
+        if (row is None or row['status'] != 'finished'
+                or payload.get('expected_revision') != str(row['removal_revision'])):
+            return None
+        temporary_paths = _removal_asset_temporaries(conn, download_id)
+    try:
+        # Alias authorization is checked by the worker before hashing. The
+        # admission request needs only the target's candidate stat identities.
+        inventory = _removal_inventory(dict(row), include_claimed=True)
+        media_path = os.path.abspath(row['filename']) if row['filename'] else None
+        # Active encoders own their temporary files and can still write them.
+        return json.dumps({
+            path: identity for path, identity in inventory.items()
+            if path == media_path or not any(_is_removal_asset_temporary(path, temporary) for temporary in temporary_paths)
+        })
+    except OSError:
+        return None
+
+
 def _run_removal_operation(command):
     with db() as conn:
         operation = conn.execute('SELECT * FROM removal_operations WHERE actor_id=? AND mutation_id=?',
@@ -3458,15 +3555,20 @@ def _run_removal_operation(command):
     operation = dict(operation)
     if operation['phase'] == 'stopping':
         _removal_checkpoint('stopping', operation)
+    if operation['phase'] == 'admitted' and operation['admitted_inventory'] is not None:
+        _removal_checkpoint('admitted', operation)
     result, status = _recover_removal_operation(operation, wait_for_worker=True)
-    if status >= 400 and operation['phase'] == 'admitted':
-        with _db_lock, db() as conn:
-            conn.execute("DELETE FROM removal_operations WHERE actor_id=? AND mutation_id=? AND phase='admitted'",
-                         (operation['actor_id'], operation['mutation_id']))
+    if status >= 400:
+        if operation['admitted_inventory'] is not None:
+            app.logger.warning('Library Delete operation_id=%s outcome=cleanup-required', operation['mutation_id'])
+        elif operation['phase'] == 'admitted':
+            with _db_lock, db() as conn:
+                conn.execute("DELETE FROM removal_operations WHERE actor_id=? AND mutation_id=? AND phase='admitted'",
+                             (operation['actor_id'], operation['mutation_id']))
     return result, status
 
 
-def _admit_removal_mutation(download_id, payload, *, _bulk=None):
+def _admit_removal_mutation(download_id, payload, *, _bulk=None, library_delete=False, admitted_inventory=None):
     current_scope_only = payload == {'scope': _CURRENT_DOWNLOAD_REMOVAL_SCOPE}
     protocol = not current_scope_only and any(
         key in payload for key in ('client_mutation_id', 'expected_revision', 'scope'))
@@ -3520,7 +3622,10 @@ def _admit_removal_mutation(download_id, payload, *, _bulk=None):
             error, status = 'Too many mutations; wait before submitting more', 429
         elif _bulk is None and (int(match.group(1)) / 1000 < now - MUTATION_REPLAY_SECONDS or int(match.group(1)) / 1000 > now + 300):
             error, status = 'Mutation identifier expired or clock is incorrect', 400
-        elif protocol and set(payload) != {'client_mutation_id', 'expected_revision', 'scope'}:
+        elif protocol and set(payload) != (
+            {'client_mutation_id', 'expected_revision', 'scope', 'mode'} if library_delete
+            else {'client_mutation_id', 'expected_revision', 'scope'}
+        ):
             error, status = 'Unsupported removal fields', 400
         elif scope not in ('entry', 'entry-and-files', _CURRENT_DOWNLOAD_REMOVAL_SCOPE):
             error, status = 'Removal scope must be explicit', 400
@@ -3528,6 +3633,16 @@ def _admit_removal_mutation(download_id, payload, *, _bulk=None):
             error, status = 'Expected revision must be a decimal string', 400
         elif expected != str(row['removal_revision']):
             error, status, outcome = 'Entry changed; review the current state', 409, 'conflicted'
+        elif library_delete and (scope != 'entry-and-files' or row['status'] != 'finished'):
+            error, status = 'Library Delete requires a finished entry and file removal', 409
+        elif library_delete and (
+            conn.execute('SELECT 1 FROM rename_operations WHERE target_id=?', (download_id,)).fetchone()
+            or conn.execute("SELECT 1 FROM command_operations WHERE target_id=? AND kind IN ('rename','rename.recover') "
+                            "AND operation_status IN ('accepted','running')", (download_id,)).fetchone()
+        ):
+            error, status = 'Resolve the pending rename first', 409
+        elif library_delete and admitted_inventory is None:
+            error, status = 'Unable to verify files for Library Delete', 409
         elif removing_current and (row['source_type'] != 'download'
                 or row['status'] not in (*download_history.ACTIVE, 'cancelled', 'interrupted')):
             error, status = 'Only URL downloads in Current Downloads can be removed with this action', 409
@@ -3547,12 +3662,21 @@ def _admit_removal_mutation(download_id, payload, *, _bulk=None):
         operation = dict(actor_id=actor['id'], mutation_id=mutation_id, target_id=download_id,
                          fingerprint=fingerprint, actor_session_version=actor['session_version'],
                          expected_revision=expected, scope=scope, artifacts='[]',
-                         phase='stopping' if removing_current else 'admitted', recorded_at=now)
+                         phase='stopping' if removing_current else 'admitted', recorded_at=now,
+                         admitted_inventory=admitted_inventory)
         if _bulk is None:
-            pending = _removal_response(download_id, mutation_id, expected, scope, outcome='accepted')
+            revision = int(expected) + 1 if library_delete else expected
+            pending = _removal_response(download_id, mutation_id, revision, scope, outcome='accepted')
+            if library_delete:
+                pending['removal_accepted'] = True
             kind = 'download.remove' if removing_current else 'removal'
+            resources = _command_resources(download_id, row['filename'])
+            if library_delete:
+                for path in json.loads(admitted_inventory):
+                    if path != row['filename']:
+                        resources.extend(_command_resources(None, path))
             if not _admit_operation(conn, actor, mutation_id, kind, download_id, fingerprint, pending,
-                                    payload={}, resources=_command_resources(download_id, row['filename'])):
+                                    payload={}, resources=resources):
                 return _operation_overload()
         _insert_removal_operation(conn, operation, insert_receipt=_bulk is not None)
         if _bulk is None:
@@ -3577,7 +3701,9 @@ def _prepare_removal_operation(operation, row):
     assets = _get_asset_queue()
     try:
         _assert_no_pending_rename(row, exclude_removal=(operation['actor_id'], mutation_id))
-        with _lock_removal_inventory(assets, row, scope) as (artifacts, inventory_unchanged):
+        with _lock_removal_inventory(
+            assets, row, scope, admitted_inventory=operation.get('admitted_inventory'),
+        ) as (artifacts, inventory_unchanged):
             with _db_lock, db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 current, latest, status = _removal_authorized(conn, operation, False)
@@ -3592,12 +3718,7 @@ def _prepare_removal_operation(operation, row):
                     return _removal_response(download_id, mutation_id, latest['removal_revision'], scope,
                                              outcome='conflicted', error=error), 409
                 # Only the encoder's journaled temporaries can disappear during anchoring.
-                temporary_paths = [record[0] for record in conn.execute(
-                    "SELECT temporary_path FROM generated_assets WHERE download_id=? AND state='running' "
-                    "AND temporary_path IS NOT NULL UNION "
-                    "SELECT temporary_path FROM preview_jobs WHERE download_id=? AND state='generating' "
-                    "AND temporary_path IS NOT NULL", (download_id, download_id),
-                )]
+                temporary_paths = _removal_asset_temporaries(conn, download_id)
                 media_path = os.path.abspath(row['filename']) if row.get('filename') else None
                 for item in artifacts:
                     path = item['source']
@@ -3652,7 +3773,7 @@ def _create_bulk_clear_scope(kind):
                                    "WHERE status NOT IN ('starting','downloading','paused') ORDER BY id LIMIT 10001").fetchall()
         else:
             targets = conn.execute("SELECT id, removal_revision AS revision, filename IS NOT NULL AS with_file "
-                                   "FROM downloads WHERE status IN ('finished','error') ORDER BY id LIMIT 10001").fetchall()
+                                   "FROM visible_downloads WHERE status IN ('finished','error') ORDER BY id LIMIT 10001").fetchall()
         if len(targets) > 10000:
             return {'error': 'Clear scope exceeds the 10000-record limit'}, 413
         previews = conn.execute("SELECT id FROM bulk_clear_scopes WHERE actor_id=? AND actor_session_version=? "
@@ -3690,7 +3811,8 @@ def _bulk_clear_preview_response(kind):
                                      "('starting','downloading','paused')").fetchone()[0]
                 result = {'entries': count, 'with_files': 0}
             else:
-                counts = conn.execute("SELECT COUNT(*), COUNT(filename) FROM downloads WHERE status IN ('finished','error')").fetchone()
+                counts = conn.execute("SELECT COUNT(*), COUNT(filename) FROM visible_downloads "
+                                      "WHERE status IN ('finished','error')").fetchone()
                 result = {'entries': counts[0], 'with_files': counts[1]}
     response = jsonify(result)
     response.status_code = status
@@ -4059,7 +4181,8 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
             values.extend(statuses)
         visibility_sql = "WHERE " + " AND ".join(conditions) + " " if conditions else ""
         # Preserve insertion order when two downloads have the same timestamp.
-        order_sql = ("ORDER BY downloads.created_at ASC, downloads.rowid ASC" if oldest_first
+        order_sql = ("ORDER BY downloads.created_at ASC, (SELECT persisted.rowid FROM downloads AS persisted "
+                     "WHERE persisted.id = downloads.id) ASC" if oldest_first
                      else "ORDER BY downloads.created_at DESC")
         rows = conn.execute(
             "SELECT downloads.id, url, status, progress, "
@@ -4072,7 +4195,7 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
             "(downloads.ingest_source_path IS NOT NULL) AS mounted_import, "
             "COALESCE(users.username, downloads.owner_username) "
             "AS downloaded_by "
-            "FROM downloads "
+            "FROM visible_downloads AS downloads "
             "LEFT JOIN users ON users.id = downloads.owner_user_id "
             + visibility_sql
             + order_sql,
@@ -4084,7 +4207,7 @@ def db_list_downloads(user_id=None, is_admin=False, statuses=None, *, oldest_fir
             "SELECT download_tags.download_id, tags.name, tags.normalized_name "
             "FROM download_tags "
             "JOIN tags ON tags.id = download_tags.tag_id "
-            "JOIN downloads ON downloads.id = download_tags.download_id "
+            "JOIN visible_downloads AS downloads ON downloads.id = download_tags.download_id "
             + visibility_sql
             + "ORDER BY tags.name COLLATE NOCASE, tags.name",
             values,
@@ -4938,7 +5061,7 @@ def library_storage():
             # alias cannot hide a shared file or expose its owner's collection.
             rows = conn.execute(
                 'SELECT m.device, m.inode, MAX(m.byte_size) AS byte_size '
-                'FROM library_storage_members m JOIN downloads d '
+                'FROM library_storage_members m JOIN visible_downloads d '
                 'ON d.id = m.download_id AND d.created_at = m.entry_created_at '
                 "WHERE d.status = 'finished' AND (? OR d.visibility = 'public' "
                 'OR d.owner_user_id = ?) GROUP BY m.device, m.inode',
@@ -5358,7 +5481,7 @@ def _playlist_download_playable(entry, user_id, is_admin):
 def _playlist_download_row(conn, download_id):
     row = conn.execute(
         "SELECT id, status, filename, display_filename, title, duration_seconds, visibility, "
-        "owner_user_id FROM downloads WHERE id = ?",
+        "owner_user_id FROM visible_downloads WHERE id = ?",
         (download_id,),
     ).fetchone()
     return dict(row) if row is not None else None
@@ -5419,7 +5542,7 @@ class PlaylistService:
             "downloads.title, downloads.duration_seconds, "
             "downloads.visibility, downloads.owner_user_id "
             "FROM playlist_items "
-            "LEFT JOIN downloads ON downloads.id = playlist_items.download_id "
+            "LEFT JOIN visible_downloads AS downloads ON downloads.id = playlist_items.download_id "
             "WHERE playlist_items.playlist_id = ? "
             "ORDER BY playlist_items.position",
             (playlist_id,),
@@ -12119,6 +12242,7 @@ def client_capabilities():
     response = jsonify({
         'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.start', 'download.suspend', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
         'async_operations': 1, 'async_probe': 1, 'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
+        'library_delete_acceptance': 1,
         'extension_connection_revocation': 1, 'user_administration': 1,
         'media_diagnostics': _media_debug_enabled(),
         'tag_identity_version': TAG_IDENTITY_VERSION,

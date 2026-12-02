@@ -428,7 +428,15 @@ deletion installs a terminal identity fence and invalidates collection and
 attempt-History reads before retiring the presentation. Filtered or paginated
 absence cannot establish a removal outcome.
 
-The server serializes removal with file operations and worker ownership.
+For Library menu Delete, verified durable acceptance also installs the
+identity fence. The admission transaction records the Library exclusion
+alongside the command and journal. Library reads omit the target and new
+playback opens reject it from that commit onward. An authorized receipt can
+establish acceptance when the initial response is lost. The worker records
+the physical cleanup outcome independently of the Library exclusion.
+
+The command dispatcher serializes conflicting removal and file operations
+by their resources. Worker ownership protects active downloads.
 It hashes candidate files before taking the asset publication lock, then
 checks that the inventory still matches while committing the journal and
 blocking the target's asset reads and generation. If a thumbnail job
@@ -450,9 +458,9 @@ and retirement paths before effects. Hardlinks pin the admitted inode;
 exclusive retirement claims the source name before checking its identity again.
 Recovery preserves unrelated replacements. Authorized database publication
 removes playlist membership and the entry while retaining attempt snapshots,
-and records the terminal receipt in the same transaction. Owned-byte cleanup
-finishes before acknowledgement or receipt exposure reports success. Partial
-or ambiguous cleanup remains unresolved and protects its receipt from pruning.
+and records the terminal receipt in the same transaction. The completion
+response reports success after owned-byte cleanup. Partial or ambiguous
+cleanup remains unresolved and protects its receipt from pruning.
 Startup and authorized recovery resume the same journal. Before database
 publication, revoked authorization restores owned source links where that can
 be done without overwriting a file. After committed deletion, startup may clean

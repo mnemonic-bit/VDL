@@ -7,8 +7,8 @@ const summary = page => page.locator('#removal-mutation-summary');
 const recovery = (surface, action) => surface.locator(`[data-removal-action="${action}"]`).first();
 const collectionRequest = request => /\/api\/(library|history|current-downloads)(\?|$)/.test(request.url());
 
-async function ready(page, rows) {
-    await page.route('**/api/events', route => route.abort());
+async function ready(page, rows, { sse = false } = {}) {
+    if (!sse) await page.route('**/api/events', route => route.abort());
     await page.reload();
     await expect.poll(() => page.evaluate(() => tagCapabilities?.entry_removal)).toBe(1);
     for (const row of rows) await seed(page, { status: 'finished', ...row });
@@ -44,6 +44,15 @@ async function missingReceipts(page) {
 
 async function flush(page) {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+async function holdRemoval(page, target) {
+    const endpoint = '/__test__/asset-hold/removal';
+    expect((await page.request.post(endpoint, { data: { target } })).ok()).toBe(true);
+    return {
+        active: async () => (await (await page.request.get(endpoint)).json()).active,
+        release: async () => expect((await page.request.delete(endpoint)).ok()).toBe(true),
+    };
 }
 
 test.beforeEach(async ({ page }) => reset(page));
@@ -182,6 +191,112 @@ test('a committed removal with a lost response is established by its receipt wit
     await expect(card(page, id)).toHaveCount(0);
     expect(writes).toBe(1);
     expect((await page.request.get(`/api/file/${id}`)).status()).toBe(404);
+});
+
+test('three accepted Library Deletes stay absent and unrelated video plays during held cleanup', async ({ page }) => {
+    const targets = ['remove-held-first', 'remove-held-second', 'remove-held-third'];
+    const neighbor = 'remove-held-neighbor';
+    await page.clock.install();
+    await ready(page, [
+        ...targets.map(id => ({ id })),
+        { id: neighbor, name: `${neighbor}.webm`, media_fixture: 'fit-16-9' },
+    ], { sse: true });
+    const hold = await holdRemoval(page, targets[0]);
+    const statusUrls = [];
+    try {
+        for (const id of targets) {
+            const row = card(page, id);
+            await row.locator('.kebab-btn').click();
+            const responsePromise = page.waitForResponse(`**/api/remove/${id}`, { timeout: 1_000 });
+            await row.getByRole('button', { name: 'Delete', exact: true }).click();
+            await expect(row).toHaveCount(0);
+            const response = await responsePromise;
+            expect(response.status()).toBe(202);
+            statusUrls.push((await response.json()).status_url);
+            await expect.poll(hold.active).toBe(true);
+        }
+
+        const [snapshot] = await Promise.all([
+            page.request.get('/api/library?include_order=true'),
+            refresh(page),
+        ]);
+        expect((await snapshot.json()).items.map(item => item.id)).toEqual([neighbor]);
+        await page.clock.fastForward(31_100);
+        await expect(summary(page)).toBeEmpty();
+        await expect(page.getByRole('button', { name: /^(Check|Recover) removal$/ })).toHaveCount(0);
+        for (const id of targets) {
+            await expect(card(page, id)).toHaveCount(0);
+            const media = await page.request.get(`/api/file/${id}`, { headers: { Range: 'bytes=0-' } });
+            expect(media.status()).toBe(404);
+        }
+        await page.reload();
+        const play = card(page, neighbor).getByRole('button', { name: 'Play', exact: true });
+        await expect(play).toBeVisible();
+        for (const id of targets) await expect(card(page, id)).toHaveCount(0);
+
+        const media = page.waitForResponse(response =>
+            new URL(response.url()).pathname === `/api/file/${neighbor}` && response.request().headers().range,
+        { timeout: 1_000 });
+        const started = Date.now();
+        await play.click();
+        expect((await media).status()).toBe(206);
+        await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.currentTime), {
+            timeout: 1_000,
+        }).toBeGreaterThan(0);
+        expect(Date.now() - started).toBeLessThan(1_000);
+        expect(await hold.active()).toBe(true);
+    } finally {
+        await hold.release();
+        for (const url of statusUrls) {
+            await expect.poll(async () => (await page.request.get(url)).status()).toBe(200);
+        }
+    }
+});
+
+test('a lost Library Delete acceptance is recovered by receipt during held cleanup', async ({ page }) => {
+    const id = 'remove-lost-acceptance';
+    await page.clock.install();
+    await ready(page, [{ id }]);
+    const hold = await holdRemoval(page, id);
+    let acknowledgement;
+    let writes = 0;
+    await page.route(`**/api/remove/${id}`, async route => {
+        writes++;
+        acknowledgement = await route.fetch();
+        await route.abort('failed');
+    });
+    await page.evaluate(id => {
+        const row = () => document.querySelector(`[data-row-id="${id}"]`);
+        let hidden = false;
+        window.removalReappeared = false;
+        const observer = new MutationObserver(() => {
+            if (!row()) hidden = true;
+            if (hidden && row()) window.removalReappeared = true;
+            if (document.querySelector('[data-removal-action="check"], [data-removal-action="replay"]')) {
+                window.removalReappeared = true;
+            }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    }, id);
+    try {
+        await removeThroughMenu(card(page, id));
+        await expect.poll(hold.active).toBe(true);
+        await expect.poll(() => acknowledgement?.status()).toBe(202);
+        await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
+        await page.clock.fastForward(31_100);
+        await expect(card(page, id)).toHaveCount(0);
+        await expect(summary(page)).toBeEmpty();
+        await expect(page.getByRole('button', { name: /^(Check|Recover) removal$/ })).toHaveCount(0);
+        expect(await page.evaluate(() => window.removalReappeared)).toBe(false);
+        expect(writes).toBe(1);
+        expect(await hold.active()).toBe(true);
+    } finally {
+        await hold.release();
+        if (acknowledgement?.status() === 202) {
+            const { status_url: url } = await acknowledgement.json();
+            await expect.poll(async () => (await page.request.get(url)).status()).toBe(200);
+        }
+    }
 });
 
 test('unknown removal retains its exact attempt until deliberate replay confirms the result', async ({ page }) => {
@@ -392,7 +507,7 @@ test('a slow Library Delete stays hidden without removal feedback after five sec
         expect(held.requests).toHaveLength(1);
         held.release();
         await expect.poll(() => page.evaluate(id => tagState.selectDownload(id), id)).toBeNull();
-        await expect(page.locator('#tagMutationStatus')).toHaveText('Entry removed.');
+        await expect(page.locator('#tagMutationStatus')).toHaveText('Entry removed from the Library.');
     } finally { held.release(); }
 });
 

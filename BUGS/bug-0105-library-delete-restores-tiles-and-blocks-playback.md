@@ -3,7 +3,8 @@
 **Severity:** High. A slow Delete can block playback of any other Library
 video and leave later Delete requests vulnerable to a server restart.
 
-**Status:** Open. Reproduced on 2026-11-29 with VDL `1.0.9`
+**Status:** Fixed locally in VDL `1.2.3`. Originally reproduced on
+2026-11-29 with VDL `1.0.9`
 (commit `85d1e7b`), Python 3.12.14, and Chromium against the threaded Flask
 browser fixture on Linux. The reporter's deployed revision and the cause of
 the original 1–3 minute delay are unconfirmed.
@@ -164,6 +165,30 @@ or accept other Deletes. Treat durable acceptance and physical cleanup as
 separate protocol outcomes so a cleanup delay cannot restore an accepted
 tile.
 
+### Resolution
+
+Feature 0073 moved removal into the command dispatcher and separated media
+reads from the old file-operation lock. Library Delete now also commits a
+durable visibility fence with the removal operation. After admission, the
+Library omits the download entry and new playback opens return HTTP 404.
+Workers use the stored journal to finish retirement and cleanup after restart.
+An authorized acceptance response or mutation receipt keeps the target hidden
+through stale client reads. Physical cleanup retains a separate operation
+status.
+
+The worker hashes and validates the accepted file identities before
+retirement. Admission captures filesystem metadata for the target's
+candidate artifacts so a queued or restarted worker can recognize a
+replacement at the original path.
+
+Synchronous compatibility remains available. Three local synchronous
+Deletes for a 512 MiB sparse file with thumbnail and montage sidecars
+returned HTTP 200 and removed all three artifacts. On local overlay
+storage, the median response took 13.770 seconds, including 13.163 seconds
+for identity hashing and 0.135 seconds for directory synchronization.
+Median admission-to-worker time was 0.109 seconds. The dispatcher recorded
+zero resource wait in those runs.
+
 ### Acceptance criteria
 
 The 1-second budgets below are proposed local regression thresholds.
@@ -200,6 +225,29 @@ The 1-second budgets below are proposed local regression thresholds.
   History, and that a cleanup failure leaves a diagnosable durable record
   without restoring a tile whose Delete was accepted.
   [Existing removal regressions](../tests/test_entry_removal.py)
+
+### Fix verification
+
+- `passed` — A loopback HTTP run accepted three Library Deletes in 5–19 ms
+  each on the local tmpfs fixture. The first operation was held during
+  anchoring. The other two remained at the admission checkpoint. A real
+  `SIGKILL` left all three files in place. The replacement process cleaned
+  all three operations before any replay. Replaying each mutation returned
+  the original receipt.
+- `passed` — The 30-case Chromium removal spec covered hidden tiles through
+  deadlines, stale reads, and reload, a dropped acceptance response, and
+  unrelated range playback within one second while cleanup was held.
+  [Browser regressions](../tests/browser/entry-removal-feedback.spec.cjs)
+- `passed` — Six new Python regressions covered restart before dispatch,
+  replacement files, a pending rename, shared media, cleanup failure,
+  and authorization changes.
+  [Removal tests](../tests/test_entry_removal.py) ·
+  [Authorization tests](../tests/test_entry_removal_security.py)
+- `passed` — The focused Python and Node selection ran 723 Python tests
+  and 363 Node tests. The wider Chromium selection ran 332 cases, and the
+  real-media selection ran 10 tests.
+- `passed` — `./tests/run-all.sh --unit` ran 1,072 tests with 10 skips on
+  Python 3.12.14. Line coverage for `vdl.py` was 92.4%.
 
 ### Baseline regression checks
 

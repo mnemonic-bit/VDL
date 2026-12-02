@@ -7,6 +7,7 @@
     const connectionAction = kind => kind === 'connection.revoke';
     const pairingAction = kind => kind.startsWith('pairing.');
     const removalAction = kind => kind === 'entry.remove';
+    const durableLibraryRemoval = intent => intent.attempt?.body.mode === 'library-delete';
     const bulkAction = kind => kind === 'history.clear' || kind === 'library.clear';
     const uploadAction = kind => kind.startsWith('upload.');
     const playlistAction = kind => kind.startsWith('playlist.');
@@ -99,7 +100,7 @@
                 ...(intent.kind === 'visibility.set' ? { canResolve: !!intent.safeToResolve || !!intent.attempt && BigInt(state.writer.confirmed(intent.targetId)?.visibility_revision || '0') > BigInt(intent.attempt.body.expected_revision), replayExpired: !!intent.expiredAbsence || !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
                 ...(intent.bulkResult ? { bulkResult: intent.bulkResult } : {}),
                 ...(intent.acceptedJob ? { acceptedJob: intent.acceptedJob } : {}),
-                ...(bulkAction(intent.kind) || uploadAction(intent.kind) || removalAction(intent.kind) ? { canResolve: !!intent.safeToResolve, replayExpired: !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
+                ...(bulkAction(intent.kind) || uploadAction(intent.kind) || removalAction(intent.kind) ? { canResolve: !!intent.safeToResolve, replayExpired: removalAction(intent.kind) && !!intent.expiredAbsence || !!intent.attempt && now() + timeOffset - Number(intent.attempt.body.client_mutation_id.split('-')[0]) > 86400000 } : {}),
                 ...(intent.fieldErrors ? { fieldErrors: intent.fieldErrors } : {}),
             };
         }
@@ -222,7 +223,9 @@
                 // Worker shutdown may advance the live row before removal commits.
                 const validNextRevision = body.scope === 'current-download-and-files'
                     ? revision >= nextRevision : revision === nextRevision;
-                return mutation.outcome === 'committed' && body.removed === true && validNextRevision;
+                return validNextRevision && (mutation.outcome === 'committed' && body.removed === true
+                    || durableLibraryRemoval(intent) && mutation.outcome === 'accepted'
+                        && body.removal_accepted === true && body.removed === false);
             }
             if (uploadAction(intent.kind)) {
                 return !!mutation && mutation.id === intent.attempt.body.client_mutation_id
@@ -390,7 +393,8 @@
                 });
                 if (intent.status === 'confirmed') {
                     if (playlistAction(intent.kind)) intent.acknowledgedRevision = body.revision;
-                    emit(intent.kind, 'confirmed', intent, intent.sentAt);
+                    const outcome = removalAction(intent.kind) && body.mutation.outcome === 'accepted' ? 'accepted' : 'confirmed';
+                    emit(intent.kind, outcome, intent, intent.sentAt);
                     if (newerRemote && !bulkAction(intent.kind) && !removalAction(intent.kind) && !commandAction(intent.kind) && options.onNotice) {
                         try { options.onNotice(Object.freeze({ targetId: intent.targetId, message: `Your save was confirmed. Newer ${descriptor(intent).noun} changes are now shown.` })); }
                         catch (_) { /* A view notification cannot undo a committed save. */ }
@@ -425,7 +429,22 @@
         }
         function markUnknown(intent) {
             clearTimers(intent);
-            update(intent, { status: 'unconfirmed', message: userAction(intent.kind) ? 'Change not confirmed. Check the original request before submitting another change.' : connectionAction(intent.kind) ? 'Revocation not confirmed. Check the original request; this connection may still be active.' : pairingAction(intent.kind) ? intent.kind === 'pairing.create' ? 'Pairing request not confirmed. Check the original request before creating another code.' : 'Pairing invalidation not confirmed. The code may still be usable; check the original request.' : intent.kind === 'visibility.set' ? 'Visibility change not confirmed. Requested and last confirmed visibility are retained; check the original request.' : bulkAction(intent.kind) ? 'Clear request not confirmed. Check its status before recovering the original clear.' : removalAction(intent.kind) ? 'Removal not confirmed. Check its status before recovering the original removal.' : uploadAction(intent.kind) ? 'Upload request not confirmed. Check upload status before recovering the original request.' : submissionAction(intent.kind) ? 'Download request not confirmed. Check its status before recovering the original request.' : commandAction(intent.kind) ? 'Request not confirmed. Check its status before replaying.' : intent.kind === 'playlist.add' ? 'Add not confirmed. Check its status before replaying.' : intent.kind === 'playlist.delete' ? 'Delete not confirmed. Check its status before replaying.' : intent.kind === 'rename.set' ? 'Rename not confirmed. Check its status before replaying.' : 'Save not confirmed. Check its status before retrying.', delayed: true });
+            if (durableLibraryRemoval(intent) && intent.status === 'sending') {
+                if (recoveries.has(intent.id)) return;
+                if (!intent.autoChecked) {
+                    // Keep the Library tile hidden while a lost acceptance can still be confirmed.
+                    intent.autoChecked = true;
+                    const attempt = intent.attempt;
+                    recover(intent.id, { automatic: true }).then(() => {
+                        if (intents.has(intent.id) && state.isAvailable(intent.targetId) && intent.attempt === attempt && intent.status === 'sending') markUnknown(intent);
+                    });
+                    return;
+                }
+            }
+            const removalMessage = intent.expiredAbsence && intent.safeToResolve
+                ? intent.message
+                : 'Removal not confirmed. Check its status before recovering the original removal.';
+            update(intent, { status: 'unconfirmed', message: userAction(intent.kind) ? 'Change not confirmed. Check the original request before submitting another change.' : connectionAction(intent.kind) ? 'Revocation not confirmed. Check the original request; this connection may still be active.' : pairingAction(intent.kind) ? intent.kind === 'pairing.create' ? 'Pairing request not confirmed. Check the original request before creating another code.' : 'Pairing invalidation not confirmed. The code may still be usable; check the original request.' : intent.kind === 'visibility.set' ? 'Visibility change not confirmed. Requested and last confirmed visibility are retained; check the original request.' : bulkAction(intent.kind) ? 'Clear request not confirmed. Check its status before recovering the original clear.' : removalAction(intent.kind) ? removalMessage : uploadAction(intent.kind) ? 'Upload request not confirmed. Check upload status before recovering the original request.' : submissionAction(intent.kind) ? 'Download request not confirmed. Check its status before recovering the original request.' : commandAction(intent.kind) ? 'Request not confirmed. Check its status before replaying.' : intent.kind === 'playlist.add' ? 'Add not confirmed. Check its status before replaying.' : intent.kind === 'playlist.delete' ? 'Delete not confirmed. Check its status before replaying.' : intent.kind === 'rename.set' ? 'Rename not confirmed. Check its status before replaying.' : 'Save not confirmed. Check its status before retrying.', delayed: true });
             emit(intent.kind, 'unconfirmed', intent, intent.sentAt);
         }
         async function transmit(intent, capturedEpoch) {
@@ -457,10 +476,12 @@
             const mutationId = `${Math.trunc(now() + timeOffset)}-${random()}`;
             if (!/^\d+-[a-f0-9]{32}$/.test(mutationId)) throw new Error('Invalid mutation identifier source');
             if (intent.kind === 'playlist.add') intent.basePlaylist = clone(confirmed.playlist);
+            const libraryDelete = removalAction(intent.kind) && intent.value.scope === 'entry-and-files'
+                && intent.viewToken === 'library-delete' && capabilities?.async_operations === 1 && capabilities?.library_delete_acceptance === 1;
             intent.attempt = Object.freeze({
                 url: userAction(intent.kind) ? intent.kind === 'user.create' ? '/api/users' : `/api/users/${encodeURIComponent(targetId.slice(5))}` : connectionAction(intent.kind) ? `/api/extension/connections/${encodeURIComponent(targetId)}` : pairingAction(intent.kind) ? descriptor(intent).route : bulkAction(intent.kind) ? descriptor(intent).route : uploadAction(intent.kind) ? intent.kind === 'upload.register' ? '/api/upload' : `/api/upload/${encodeURIComponent(targetId)}/cancel` : submissionAction(intent.kind) ? '/api/download' : playlistAction(intent.kind) ? intent.kind === 'playlist.create' ? '/api/playlists' : `/api/playlists/${encodeURIComponent(targetId.slice(9))}${intent.kind === 'playlist.add' ? '/items' : ''}` : intent.kind === 'preference.set' ? '/api/preferences' : `/api/${descriptor(intent).route}/${encodeURIComponent(targetId)}`,
                 method: descriptor(intent).method,
-                body: immutable(userAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.user_revision } : connectionAction(intent.kind) ? { generation: intent.value.generation, client_mutation_id: mutationId, expected_revision: confirmed.connection_revision } : pairingAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.pairing_revision } : bulkAction(intent.kind) ? { scope_id: intent.value.scope_id, expected_revision: intent.value.revision, client_mutation_id: mutationId } : removalAction(intent.kind) ? { scope: intent.value.scope, client_mutation_id: mutationId, expected_revision: confirmed.removal_revision } : uploadAction(intent.kind) ? { ...intent.value, ...(intent.kind === 'upload.register' ? { id: targetId } : {}), client_mutation_id: mutationId } : submissionAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId } : commandAction(intent.kind) ? { client_mutation_id: mutationId, expected_revision: confirmed.command_revision, expected_attempt_id: intent.value.attempt_id } : playlistAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, ...(intent.kind === 'playlist.create' ? {} : { expected_revision: intent.kind === 'playlist.replace' ? intent.expectedRevision : confirmed.playlist_revision }) } : { [descriptor(intent).field]: intent.value, client_mutation_id: mutationId, expected_revision: confirmed[descriptor(intent).revision] }),
+                body: immutable(userAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.user_revision } : connectionAction(intent.kind) ? { generation: intent.value.generation, client_mutation_id: mutationId, expected_revision: confirmed.connection_revision } : pairingAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, expected_revision: confirmed.pairing_revision } : bulkAction(intent.kind) ? { scope_id: intent.value.scope_id, expected_revision: intent.value.revision, client_mutation_id: mutationId } : removalAction(intent.kind) ? { scope: intent.value.scope, client_mutation_id: mutationId, expected_revision: confirmed.removal_revision, ...(libraryDelete ? { mode: 'library-delete' } : {}) } : uploadAction(intent.kind) ? { ...intent.value, ...(intent.kind === 'upload.register' ? { id: targetId } : {}), client_mutation_id: mutationId } : submissionAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId } : commandAction(intent.kind) ? { client_mutation_id: mutationId, expected_revision: confirmed.command_revision, expected_attempt_id: intent.value.attempt_id } : playlistAction(intent.kind) ? { ...intent.value, client_mutation_id: mutationId, ...(intent.kind === 'playlist.create' ? {} : { expected_revision: intent.kind === 'playlist.replace' ? intent.expectedRevision : confirmed.playlist_revision }) } : { [descriptor(intent).field]: intent.value, client_mutation_id: mutationId, expected_revision: confirmed[descriptor(intent).revision] }),
             });
             intent.sentAt = now();
             update(intent, { status: 'sending' });
@@ -761,7 +782,9 @@
 
         async function recover(id, recoveryOptions = {}) {
             const intent = intents.get(id);
-            if (!intent || intent.status !== 'unconfirmed' || !intent.attempt) return false;
+            if (!intent?.attempt) return false;
+            const checkingAcceptance = recoveryOptions.automatic && intent.status === 'sending' && durableLibraryRemoval(intent);
+            if (intent.status !== 'unconfirmed' && !checkingAcceptance) return false;
             if (recoveries.has(id)) return recoveries.get(id);
             if (recoveries.size >= 4) return false;
             const capturedEpoch = epoch;

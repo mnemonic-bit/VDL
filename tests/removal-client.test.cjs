@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const plain = value => JSON.parse(JSON.stringify(value));
 const tick = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
-function harness(capable = true, publicFilename = false) {
+function harness(capable = true, publicFilename = false, durableLibraryRemoval = false) {
     const context = vm.createContext({ Uint8Array, crypto: require('node:crypto').webcrypto });
     for (const name of ['tag-identity', 'client-state', 'mutations']) vm.runInContext(fs.readFileSync(path.join(__dirname, `../static/${name}.js`), 'utf8'), context);
     const state = context.VDL.createClientState();
@@ -15,18 +15,23 @@ function harness(capable = true, publicFilename = false) {
     const requests = [], events = [], timers = new Map();
     const mutations = context.VDL.createMutations({ state, now: () => now,
         random: () => (++random).toString(16).padStart(32, '0'),
-        capabilities: { mutation_protocol: 1, entry_removal: capable ? 1 : undefined, actions: ['entry.remove', 'favorite.set', 'rename.set', 'download.retry'], server_time: now },
+        capabilities: { mutation_protocol: 1, entry_removal: capable ? 1 : undefined, actions: ['entry.remove', 'favorite.set', 'rename.set', 'download.retry'], server_time: now,
+            ...(durableLibraryRemoval ? { async_operations: 1, library_delete_acceptance: 1 } : {}) },
         setTimeout(callback, delay) { const id = {}; timers.set(id, { callback, at: now + delay }); return id; }, clearTimeout(id) { timers.delete(id); },
         onEvent: event => events.push(plain(event)),
         transport(request) { return new Promise((resolve, reject) => requests.push({ ...plain(request), resolve, reject })); },
     });
-    const submit = (scope = 'entry-and-files', targetId = 'a') => mutations.submit({ kind: 'entry.remove', targetId, value: { scope } });
+    const submit = (scope = 'entry-and-files', targetId = 'a', viewToken = null) => mutations.submit({ kind: 'entry.remove', targetId, value: { scope }, viewToken });
     function ack(request, outcome = 'committed', revision = '8') {
         return { status: outcome === 'committed' ? 200 : outcome === 'conflicted' ? 409 : 400, body: { id: decodeURIComponent(request.url.split('/').at(-1)), scope: request.body.scope, removed: outcome === 'committed', removal_revision: revision,
             mutation: { id: request.body.client_mutation_id, domain: 'entry-removal', action: 'entry.remove', outcome, revision } } };
     }
+    function acceptance(request) {
+        const reply = ack(request, 'accepted');
+        return { status: 202, body: { ...reply.body, removal_accepted: true } };
+    }
     const advance = ms => { now += ms; for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.callback(); } };
-    return { state, mutations, requests, events, submit, ack, advance };
+    return { state, mutations, requests, events, submit, ack, acceptance, advance };
 }
 
 test('removal immediately retains confirmed fields and presents status before transport; canonical result fences without reads', async () => {
@@ -47,6 +52,86 @@ test('removal immediately retains confirmed fields and presents status before tr
     assert.equal(h.mutations.hasPending(), false);
     assert.equal(h.requests.length, 1);
     assert.equal(h.events.at(-1).outcome, 'confirmed');
+});
+
+test('durable Library Delete acceptance retires the intent and fences stale collections during cleanup', async () => {
+    const h = harness(true, false, true);
+    const old = h.state.writer.confirmed('a');
+    const token = h.state.beginCollection('library');
+    const entry = h.submit('entry-and-files', 'a', 'library-delete');
+    await tick();
+    h.requests[0].resolve(h.acceptance(h.requests[0]));
+    await tick();
+    assert.equal(h.mutations.status(entry.intentId), null);
+    assert.equal(h.requests[0].body.mode, 'library-delete');
+    assert.equal(h.state.selectDownload('a'), null);
+    assert.equal(h.state.acceptCollection(token, [old]), false);
+    h.state.acceptCollection(h.state.beginCollection('library'), [old]);
+    assert.deepEqual(plain(h.state.collectionIds('library')), []);
+    h.advance(30000);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.events.at(-1).outcome, 'accepted');
+});
+
+for (const failure of ['response loss', 'timeout']) test(`Library Delete after ${failure} stays hidden while the acceptance receipt is checked`, async () => {
+    const h = harness(true, false, true);
+    const entry = h.submit('entry-and-files', 'a', 'library-delete');
+    await tick();
+    const original = h.requests[0];
+    if (failure === 'response loss') original.reject(new Error('lost'));
+    else h.advance(30000);
+    await tick();
+    assert.equal(h.mutations.status(entry.intentId).status, 'sending');
+    assert.match(h.requests[1].url, /^\/api\/mutations\//);
+    h.requests[1].resolve(h.acceptance(original));
+    await tick();
+    assert.equal(h.mutations.status(entry.intentId), null);
+    assert.equal(h.state.selectDownload('a'), null);
+    assert.equal(h.requests.filter(request => request.method === 'POST').length, 1);
+    assert.equal(h.events.some(event => event.outcome === 'unconfirmed'), false);
+});
+
+test('Library Delete without an acceptance receipt shows recovery after the receipt check', async () => {
+    const h = harness(true, false, true);
+    const entry = h.submit('entry-and-files', 'a', 'library-delete');
+    await tick();
+    h.requests[0].reject(new Error('lost'));
+    await tick();
+    h.requests[1].resolve({ status: 404, body: { error: 'Mutation unavailable', final: false } });
+    await tick();
+    assert.equal(h.mutations.status(entry.intentId).status, 'unconfirmed');
+    assert.equal(h.state.selectDownload('a').title, 'Confirmed title');
+    assert.equal(h.requests.filter(request => request.method === 'POST').length, 1);
+});
+
+test('a final Library Delete receipt absence preserves the authorized state check and disables replay', async () => {
+    const h = harness(true, false, true);
+    const entry = h.submit('entry-and-files', 'a', 'library-delete');
+    await tick();
+    h.requests[0].reject(new Error('lost'));
+    await tick();
+    h.requests[1].resolve({ status: 404, body: { error: 'Mutation unavailable', final: true } });
+    await tick();
+    assert.equal(h.requests[2].url, '/api/downloads/a/editable-state');
+    h.requests[2].resolve({ status: 200, body: { id: 'a', title: 'Current authorized title', removal_revision: '11' } });
+    await tick();
+    const outcome = h.mutations.status(entry.intentId);
+    assert.equal(outcome.status, 'unconfirmed');
+    assert.match(outcome.message, /The current authorized entry is shown/);
+    assert.equal(outcome.canResolve, true);
+    assert.equal(outcome.replayExpired, true);
+    assert.equal(h.mutations.resolve(entry.intentId), true);
+    assert.equal(h.state.selectDownload('a').title, 'Current authorized title');
+});
+
+test('Library Delete negotiates durable acceptance and keeps other entry removals on the existing request', async () => {
+    const oldServer = harness();
+    oldServer.submit('entry-and-files', 'a', 'library-delete');
+    const newServer = harness(true, false, true);
+    newServer.submit();
+    await tick();
+    assert.equal(Object.hasOwn(oldServer.requests[0].body, 'mode'), false);
+    assert.equal(Object.hasOwn(newServer.requests[0].body, 'mode'), false);
 });
 
 test('captured scope is immutable and duplicate admission never sends another removal', async () => {

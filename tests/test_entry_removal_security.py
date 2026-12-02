@@ -175,6 +175,36 @@ class EntryRemovalSecurityTest(AppCase):
         self.assertEqual(Path(self.path).read_bytes(), b'owned-media')
         self.assertEqual(self.receipt(payload).status_code, 401)
 
+    def test_library_delete_rechecks_authorization_after_durable_acceptance(self):
+        headers = {'X-VDL-Async': '1'}
+        stale = dict(self.attempt(), mode='library-delete')
+        vdl.db_set_download_visibility('remove-security', 'private')
+        self.assertEqual(self.remove(stale, self.observer_client, headers=headers).status_code, 404)
+        self.assertEqual(self.remove(stale, headers=headers).status_code, 409)
+        self.assertTrue(Path(self.path).is_file())
+        payload = dict(self.attempt(), mode='library-delete')
+        with mock.patch.object(vdl._command_dispatcher, 'wake'):
+            accepted = self.remove(payload, headers=headers)
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            self.assertTrue(accepted.json['removal_accepted'])
+            vdl.db_update_user(self.owner['id'], password='replacement-password')
+
+        vdl.init_db()
+        deadline = time.monotonic() + 3
+        while True:
+            with vdl.db() as conn:
+                operation = conn.execute('SELECT operation_status FROM command_operations WHERE mutation_id=?',
+                                         (payload['client_mutation_id'],)).fetchone()
+            if operation['operation_status'] not in ('accepted', 'running') or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        self.assertEqual(operation['operation_status'], 'cancelled')
+        self.assertEqual(Path(self.path).read_bytes(), b'owned-media')
+        self.assertEqual(self.receipt(payload).status_code, 401)
+        new_session = self.authenticated_client('remover', 'replacement-password')
+        self.assertEqual(self.receipt(payload, new_session).status_code, 404)
+        self.assertEqual(new_session.get('/api/library').json, [])
+
     def test_removing_public_alias_preserves_private_entries_shared_media(self):
         vdl.db_insert_download('private-alias', 'https://fixture.invalid/alias',
                                owner_user_id=self.owner['id'], owner_username='remover')

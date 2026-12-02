@@ -61,6 +61,12 @@ Invalidate older relevant collection membership reads. Delayed acknowledgements
 for other metadata edits cannot recreate the entry. Absence from a filter,
 page, or rotation alone never proves deletion.
 
+Library menu Delete can establish the removal fence at durable acceptance.
+The server commits Library exclusion with the queued operation and rejects
+new playback of the target as soon as the transaction commits. The worker
+continues the journaled file removal and records the cleanup outcome
+independently. [Bug 0105](../BUGS/bug-0105-library-delete-restores-tiles-and-blocks-playback.md)
+
 ## Recovery and compatibility
 
 Pending presentation can ship with the existing endpoint. Do not enable replay
@@ -108,6 +114,15 @@ with the same ID, `entry-removal` domain, `entry.remove` action, committed
 outcome, and terminal revision. Only a validated acknowledgement or authorized
 receipt retires the intent and installs the deletion fence. Neither a matching
 read nor absence from a collection establishes the request's outcome.
+
+The `library_delete_acceptance: 1` capability enables Library menu Delete to
+send `mode: "library-delete"` with the `entry-and-files` scope and
+`X-VDL-Async: 1`. Its correlated HTTP 202 response carries
+`removal_accepted: true`, `removed: false`, and mutation outcome
+`accepted`. An authorized receipt can confirm the same Library exclusion
+after a lost response. The client retires the Library intent when it verifies
+the acceptance. The operation status remains available for physical cleanup
+diagnosis.
 
 The existing authenticated visibility rules apply to removal. Current actor,
 session, target authorization, resource generation, and worker eligibility are

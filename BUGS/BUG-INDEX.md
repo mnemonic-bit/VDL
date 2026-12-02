@@ -551,10 +551,10 @@ unexpected failures and History Logs warns if the worker stops with work
 pending. The queue status refreshes even when the log read fails. The reported
 installation's trigger remains unconfirmed.
 
-Issue 105 tracks Library Delete restoring hidden tiles with recovery controls
-and holding up playback of unrelated videos. Chromium reproduced both
-symptoms. A process restart recovered the first journaled Delete and lost
-the second request while it was waiting for the same file-operation lock.
+Issue 105 was fixed locally in version `1.2.3`. Library Delete hides the
+video and blocks new playback when acceptance commits. The command
+dispatcher recovers accepted work after restart, and unrelated media reads
+continue during cleanup.
 
 Issue 106 tracks a Playwright regression introduced by Feature 0073. The test
 reads Current Downloads immediately after HTTP 202 and can see `0%` before

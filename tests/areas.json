@@ -881,11 +881,11 @@
             "expands_to": []
         },
         "entry-removal": {
-            "summary": "Entry/file retirement, active URL download shutdown, ownership journals, authorization, canonical receipts, and recovery.",
+            "summary": "Durable Library Delete acceptance and visibility, file retirement, active URL download shutdown, ownership journals, authorization, receipts, and recovery.",
             "source_hints": [
                 {
                     "path": "vdl.py",
-                    "scope": "remove_download and entry-removal journal/recovery helpers"
+                    "scope": "remove_download, visible_downloads, and entry-removal journal/recovery helpers"
                 },
                 {
                     "path": "static/app.js",
@@ -893,7 +893,7 @@
                 },
                 {
                     "path": "static/mutations.js",
-                    "scope": "Removal scope and receipt validation"
+                    "scope": "Removal scope, Library Delete acceptance, and receipt validation"
                 }
             ],
             "tests": {
