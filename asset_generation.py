@@ -2,6 +2,7 @@
 import glob
 import errno
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -14,6 +15,9 @@ from preview_maintenance import PreviewMaintenance
 from cache_retirement import CacheRetirement
 
 
+logger = logging.getLogger(__name__)
+
+
 class RegistrationBusy(Exception):
     pass
 
@@ -24,6 +28,7 @@ class AssetQueue:
     MAX_TABS = 256
     DEMAND_SECONDS = 60
     RETRY_DELAYS = (30, 300)
+    MAX_PREVIEW_WORKER_FAILURES = 3
 
     def __init__(self, *, db, db_lock, get_entry, eligible, asset_path,
                  generate, versions, notify=None, clock=time.time, confined=None,
@@ -60,6 +65,7 @@ class AssetQueue:
         self._thumbnail_wake = threading.Event()
         self._stop = threading.Event()
         self._recovered = threading.Event()
+        self._preview_running = threading.Event()
         self._thread = None
         self._thumbnail_thread = None
         self._foreground_count = 0
@@ -179,6 +185,9 @@ class AssetQueue:
 
     def maintenance_status(self):
         return self.previews.status()
+
+    def preview_worker_running(self):
+        return self._preview_running.is_set() and not self._stop.is_set()
 
     def system_logs(self, **kwargs):
         return self.maintenance.logs(**kwargs)
@@ -935,7 +944,15 @@ class AssetQueue:
             task, worked, notifications = self.previews.next()
             if task is not None:
                 self._maintenance_hint(changed=True)
-                self._execute(task)
+                try:
+                    self._execute(task)
+                except BaseException:
+                    # Preserve the claim so recovery can settle the job even
+                    # after an exception outside the normal retry path.
+                    self._deferred_failures.setdefault(
+                        'montage', (task, 'extraction_failed', self.clock()),
+                    )
+                    raise
                 self._thumbnail_wake.set()
             else:
                 self._notify_preview_change(notifications, maintenance=bool(notifications))
@@ -1053,19 +1070,35 @@ class AssetQueue:
         self._maintenance_hint()
 
     def _run(self):
-        while not self._stop.is_set():
-            self._wake.clear()
-            try:
-                if not self._recovered.is_set():
-                    self._recover()
-                    self._recovered.set()
-                    self._thumbnail_wake.set()
-                if self._step_preview():
+        failures = 0
+        self._preview_running.set()
+        try:
+            self._maintenance_hint(changed=True)
+            while not self._stop.is_set():
+                self._wake.clear()
+                try:
+                    if not self._recovered.is_set():
+                        self._recover()
+                        self._recovered.set()
+                        self._thumbnail_wake.set()
+                    worked = self._step_preview()
+                    delay = 0 if worked else self.previews.retry_wait()
+                except (OSError, sqlite3.Error):
+                    delay = 1
+                except Exception:
+                    failures += 1
+                    if failures >= self.MAX_PREVIEW_WORKER_FAILURES:
+                        logger.exception('Preview processing stopped after repeated worker failures')
+                        return
+                    logger.exception('Preview worker iteration failed')
+                    self._stop.wait(1)
                     continue
-                delay = self.previews.retry_wait()
-            except (OSError, sqlite3.Error):
-                delay = 1
-            self._wake.wait(delay)
+                else:
+                    failures = 0
+                self._wake.wait(delay)
+        finally:
+            self._preview_running.clear()
+            self._maintenance_hint(changed=True)
 
     def _run_visible_thumbnails(self):
         while not self._stop.is_set():
@@ -1085,19 +1118,22 @@ class AssetQueue:
     def start(self):
         """Start independent preview and thumbnail workers."""
         with self._service_lock:
-            if any(thread is not None and thread.is_alive()
-                   for thread in (self._thread, self._thumbnail_thread)):
+            preview_alive = self._thread is not None and self._thread.is_alive()
+            thumbnail_alive = self._thumbnail_thread is not None and self._thumbnail_thread.is_alive()
+            if preview_alive or (self._stop.is_set() and thumbnail_alive):
                 return self._thread
-            self._deferred_failures.clear()
-            self._shutdown = False
-            self._stop.clear()
-            self._recovered.clear()
-            self._scan_cursor, self._scan_done = 0, False
+            if not thumbnail_alive:
+                self._deferred_failures.clear()
+                self._shutdown = False
+                self._stop.clear()
+                self._recovered.clear()
+                self._scan_cursor, self._scan_done = 0, False
             self._thread = threading.Thread(target=self._run, name='vdl-assets', daemon=True)
-            self._thumbnail_thread = threading.Thread(target=self._run_visible_thumbnails,
-                                                       name='vdl-visible-thumbnails', daemon=True)
             self._thread.start()
-            self._thumbnail_thread.start()
+            if not thumbnail_alive:
+                self._thumbnail_thread = threading.Thread(target=self._run_visible_thumbnails,
+                                                           name='vdl-visible-thumbnails', daemon=True)
+                self._thumbnail_thread.start()
             return self._thread
 
     def stop(self):

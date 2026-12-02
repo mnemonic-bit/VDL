@@ -53,6 +53,13 @@ class PreviewMaintenanceApiTest(AppCase):
                 self.assertEqual(self.client.get(path).status_code, 200)
                 self.assertEqual(self.client.post(path).status_code, 405)
 
+    def test_maintenance_reports_pending_work_when_preview_worker_is_stopped(self):
+        self.finished_file('queued', 'queued.mp4')
+        self.demand('queued')
+        response = self.client.get('/api/preview-maintenance')
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.get_json(), {'waiting': 1, 'generating': 0, 'worker_running': False})
+
     def test_log_reads_are_bounded_and_validate_filters(self):
         initial = self.client.get('/api/system/logs').get_json()
         self.assertEqual(initial['page_size'], 50)

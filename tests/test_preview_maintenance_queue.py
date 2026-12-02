@@ -48,6 +48,99 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
             return tuple(conn.execute('SELECT preview_state,preview_version FROM downloads WHERE id=?',
                                       (entry['id'],)).fetchone())
 
+    def watch_preview_publication(self, entry):
+        published = threading.Event()
+
+        def notify(ids):
+            if entry['id'] in ids and self.download_state(entry)[0] == 'ready':
+                published.set()
+
+        self.queue.notify = notify
+        return published
+
+    def test_preview_worker_retries_unexpected_resolution_failure(self):
+        entry = self.add('queued', register=False)
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
+        resolve = self.queue._resolve
+        fault = threading.Event()
+        published = self.watch_preview_publication(entry)
+
+        def fail_once(download_id):
+            if threading.current_thread() is self.queue._thread and not fault.is_set():
+                fault.set()
+                raise RuntimeError('Test preview resolution failure')
+            return resolve(download_id)
+
+        with (mock.patch.object(self.queue, '_resolve', side_effect=fail_once),
+              self.assertLogs('asset_generation', 'ERROR') as logs):
+            preview = self.queue.start()
+            try:
+                self.assertTrue(fault.wait(2))
+                self.assertTrue(published.wait(3), 'Accepted preview did not publish after resolution failed')
+                self.assertTrue(preview.is_alive())
+                self.assertTrue(self.queue._thumbnail_thread.is_alive())
+                self.assertEqual(self.queue.maintenance_status(), {'waiting': 0, 'generating': 0})
+                self.assertEqual(self.generated.count(('queued.mp4', 'montage')), 1)
+            finally:
+                self.queue.stop()
+        self.assertIn('Test preview resolution failure', logs.output[0])
+
+    def test_preview_worker_recovers_unexpected_publication_failure(self):
+        entry = self.add('claimed', register=False)
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
+        sync_directory = self.queue._sync_directory
+        fault = threading.Event()
+        published = self.watch_preview_publication(entry)
+
+        def fail_once(path):
+            if path == self.path(entry, 'montage') and not fault.is_set():
+                fault.set()
+                raise RuntimeError('Test preview publication failure')
+            return sync_directory(path)
+
+        with (mock.patch.object(self.queue, '_sync_directory', side_effect=fail_once),
+              self.assertLogs('asset_generation', 'ERROR') as logs):
+            self.queue.start()
+            try:
+                self.assertTrue(fault.wait(2))
+                self.assertTrue(published.wait(3), 'Claimed preview did not recover its publication')
+                self.assertEqual(self.queue.maintenance_status(), {'waiting': 0, 'generating': 0})
+                self.assertEqual(self.generated.count(('claimed.mp4', 'montage')), 1)
+                self.assertEqual([event['event_type'] for event in self.outcome_events()], ['preview_published'])
+            finally:
+                self.queue.stop()
+        self.assertIn('Test preview publication failure', logs.output[0])
+
+    def test_preview_worker_restarts_without_replacing_live_thumbnail_worker(self):
+        entry = self.add('queued', register=False)
+        self.assertEqual(self.queue.request_preview(entry), 'queued')
+        resolve = self.queue._resolve
+        published = self.watch_preview_publication(entry)
+
+        def fail_preview(download_id):
+            if threading.current_thread() is self.queue._thread:
+                raise RuntimeError('Test persistent preview failure')
+            return resolve(download_id)
+
+        with (mock.patch.object(self.queue, '_resolve', side_effect=fail_preview),
+              self.assertLogs('asset_generation', 'ERROR') as logs):
+            original = self.queue.start()
+            original.join(5)
+        self.assertFalse(original.is_alive())
+        self.assertEqual(len(logs.records), self.queue.MAX_PREVIEW_WORKER_FAILURES)
+        self.assertIn('Preview processing stopped', logs.output[-1])
+        self.assertFalse(self.queue.preview_worker_running())
+        thumbnail = self.queue._thumbnail_thread
+        self.assertTrue(thumbnail.is_alive())
+        self.assertEqual(self.queue.maintenance_status(), {'waiting': 1, 'generating': 0})
+
+        replacement = self.queue.start()
+        self.assertIsNot(replacement, original)
+        self.assertIs(self.queue._thumbnail_thread, thumbnail)
+        self.assertTrue(published.wait(3))
+        self.assertTrue(self.queue.preview_worker_running())
+        self.assertEqual(self.queue.maintenance_status(), {'waiting': 0, 'generating': 0})
+
     def test_cached_thumbnails_queue_missing_before_stale_and_keep_fifo(self):
         stale, stale_path = self.legacy('stale')
         first = self.add('first', register=False)

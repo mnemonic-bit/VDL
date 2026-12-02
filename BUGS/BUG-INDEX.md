@@ -546,15 +546,24 @@ validation under QEMU. A controlled amd64 reproduction returned 409 when
 thumbnail publication changed the artifact inventory during removal.
 The hosted response body is unavailable.
 
-Issue 104 tracks a preview queue that appears or remains stalled in History
-Logs. A controlled worker exit left 38 preview jobs waiting. A separate
-Chromium reproduction retained the same count after the queue had drained.
-The reported installation's trigger remains unconfirmed.
+Issue 104 was fixed locally in version `1.2.1`. The preview worker retries
+unexpected failures and History Logs warns if the worker stops with work
+pending. The queue status refreshes even when the log read fails. The reported
+installation's trigger remains unconfirmed.
 
 Issue 105 tracks Library Delete restoring hidden tiles with recovery controls
 and holding up playback of unrelated videos. Chromium reproduced both
 symptoms. A process restart recovered the first journaled Delete and lost
 the second request while it was waiting for the same file-operation lock.
+
+Issue 106 tracks a Playwright regression introduced by Feature 0073. The test
+reads Current Downloads immediately after HTTP 202 and can see `0%` before
+dispatch records that the download is waiting for a slot. Chromium and a
+controlled API probe reproduced the transition.
+
+Issue 107 tracks a separate Playwright failure in the same Main run. The rename
+test can start deletion before an asynchronous rename commits. A controlled
+Chromium run reproduced HTTP 409 after the rename advanced the removal revision.
 
 ## Bug reports
 
@@ -663,6 +672,8 @@ the second request while it was waiting for the same file-operation lock.
 - [Bug 0103 — Container smoke upload removal can conflict with thumbnail publication](bug-0103-container-smoke-upload-removal-conflicts-with-thumbnail.md)
 - [Bug 0104 — History Logs can show a preview queue that appears or remains stalled](bug-0104-preview-queue-can-appear-or-remain-stalled.md)
 - [Bug 0105 — Library Delete restores videos and blocks unrelated playback](bug-0105-library-delete-restores-tiles-and-blocks-playback.md)
+- [Bug 0106 — Playwright checks download queue state before asynchronous dispatch](bug-0106-playwright-checks-download-queue-before-dispatch.md)
+- [Bug 0107 — Playwright removes an entry before its asynchronous rename commits](bug-0107-playwright-removes-entry-before-rename-commits.md)
 
 ## Accepted UI decisions
 

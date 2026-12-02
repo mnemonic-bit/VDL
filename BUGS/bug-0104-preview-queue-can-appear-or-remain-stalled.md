@@ -2,9 +2,9 @@
 
 **Severity:** Medium
 
-**Status:** Open. Reproduced on VDL `1.0.9`, commit `85d1e7b`, with an
-isolated SQLite database and Python 3.12.14. The trigger in the reported
-installation remains unconfirmed.
+**Status:** Fixed locally in VDL `1.2.1`. Originally reproduced on VDL
+`1.0.9`, commit `85d1e7b`, with an isolated SQLite database and Python
+3.12.14. The trigger in the reported installation remains unconfirmed.
 
 ### Reported behavior
 
@@ -84,7 +84,34 @@ maintenance hints to trigger another refresh.
   the successful maintenance response or explicitly marks its last count as
   stale. Verify that a clean reconnect still updates the visible Logs tab.
 
-### Verification and installation evidence
+### Resolution
+
+The preview worker retries unexpected iteration failures. If a failure
+interrupts an owned job, the worker recovers any recorded publication before
+settling the job. After three consecutive unexpected failures, the worker
+stops and publishes a maintenance update. The maintenance API reports worker
+availability alongside the queue counts, and service startup can replace a
+dead preview worker while the thumbnail worker continues running.
+
+History Logs refreshes the queue status and log entries independently. A
+failed log read leaves the current queue response visible. A failed queue read
+shows an explicit status error, and queued work with no running preview
+worker shows a stopped-processing message.
+
+### Fix verification
+
+- `passed` — After a one-time pre-claim exception, all 38 accepted jobs
+  published once while both workers stayed alive. The maintenance API reported
+  zero waiting and zero generating.
+- `passed` — After publishing all 38 jobs while Chromium was disconnected,
+  reconnecting updated the status line to zero even when the Logs read
+  returned HTTP 503.
+- `passed` — The focused `asset-queue` and `preview-maintenance` checks ran
+  113 Python tests, 21 Chromium tests, and 10 real-media tests.
+- `passed` — `./tests/run-all.sh --unit` ran 1,066 tests with 10 skips on
+  Python 3.12.14. Line coverage for `vdl.py` was 92.4%.
+
+### Original investigation and installation evidence
 
 - `failed` — The controlled worker-exit probe left all 38 jobs queued after
   the additional demand and start call. The stop/start control processed all

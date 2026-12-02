@@ -2083,6 +2083,8 @@ function resetTagSession() {
     historySearchSubmission.reset();
     supersedeCollectionRefresh('library');
     supersedeCollectionRefresh('attempts');
+    supersedeCollectionRefresh('systemLogs');
+    supersedeCollectionRefresh('previewMaintenance');
     librarySubmittedFilter = libraryAppliedFilter = attemptSubmittedFilter = '';
     librarySearchMatches = null;
     searchTerms = [];
@@ -6473,7 +6475,11 @@ function systemLogsVisible() {
 }
 
 function maintenanceStatusText(data) {
-    return `Preview queue has ${data.waiting} waiting and ${data.generating} generating.`;
+    const counts = `Preview queue has ${data.waiting} waiting and ${data.generating} generating.`;
+    if (data.worker_running === false && (data.waiting > 0 || data.generating > 0)) {
+        return `Preview processing has stopped. ${counts}`;
+    }
+    return counts;
 }
 
 function logDateTime(value) {
@@ -6537,12 +6543,32 @@ function renderSystemLogEntries(items) {
 
 function fetchSystemLogs() {
     if (!systemLogsVisible()) return;
-    return coordinateRefresh('systemLogs', loadSystemLogs);
+    return Promise.all([
+        coordinateRefresh('systemLogs', loadSystemLogs, { cancellable: true }),
+        coordinateRefresh('previewMaintenance', loadPreviewMaintenance, { cancellable: true }),
+    ]);
 }
 
-async function loadSystemLogs() {
+async function loadPreviewMaintenance(signal) {
+    if (!systemLogsVisible()) return;
+    const session = tagSessionEpoch;
+    const status = document.getElementById('previewMaintenanceStatus');
+    let message;
+    try {
+        const response = await apiFetch('/api/preview-maintenance', { signal });
+        if (!response.ok) throw new Error('Could not load preview queue status.');
+        message = maintenanceStatusText(await response.json());
+    } catch (_error) {
+        message = 'Could not load preview queue status. Use Refresh logs to try again.';
+    }
+    if (session === tagSessionEpoch && systemLogsVisible()) status.textContent = message;
+}
+
+async function loadSystemLogs(signal) {
     if (!systemLogsVisible()) return;
     const generation = ++systemLogRequest;
+    const session = tagSessionEpoch;
+    const isCurrent = () => generation === systemLogRequest && session === tagSessionEpoch;
     const page = systemLogPage;
     const filter = document.getElementById('systemLogFilter').value;
     const severity = document.getElementById('systemLogSeverity').value;
@@ -6555,28 +6581,25 @@ async function loadSystemLogs() {
     list.setAttribute('aria-busy', 'true');
     if (!systemLogsLoaded) status.textContent = 'Loading system logs…';
     try {
-        const [logsResponse, maintenanceResponse] = await Promise.all([
-            apiFetch('/api/system/logs?' + query), apiFetch('/api/preview-maintenance'),
-        ]);
-        if (!logsResponse.ok || !maintenanceResponse.ok) throw new Error('Could not load system logs.');
-        const [data, maintenance] = await Promise.all([logsResponse.json(), maintenanceResponse.json()]);
-        if (generation !== systemLogRequest || !systemLogsVisible()) return;
+        const response = await apiFetch('/api/system/logs?' + query, { signal });
+        if (!response.ok) throw new Error('Could not load system logs.');
+        const data = await response.json();
+        if (!isCurrent() || !systemLogsVisible()) return;
         systemLogPage = data.page;
         if (data.snapshot_id !== undefined) systemLogSnapshot = data.snapshot_id;
         renderSystemLogEntries(data.items);
         systemLogsLoaded = true;
-        document.getElementById('previewMaintenanceStatus').textContent = maintenanceStatusText(maintenance);
         status.textContent = data.total ? `${data.total} ${data.total === 1 ? 'entry' : 'entries'}`
             : filter.trim() || severity ? 'No system logs match these filters.' : 'No system logs yet.';
         document.getElementById('systemLogPageInfo').textContent = `Page ${data.page} of ${data.pages || Math.max(1, Math.ceil(data.total / data.page_size))}`;
         document.getElementById('systemLogPrev').disabled = data.page <= 1;
         document.getElementById('systemLogNext').disabled = data.page * data.page_size >= data.total;
     } catch (_error) {
-        if (generation === systemLogRequest && systemLogsVisible()) {
+        if (isCurrent() && systemLogsVisible()) {
             status.textContent = 'Could not load system logs. Use Refresh logs to try again.';
         }
     } finally {
-        if (generation === systemLogRequest) list.setAttribute('aria-busy', 'false');
+        if (isCurrent()) list.setAttribute('aria-busy', 'false');
     }
 }
 

@@ -9,10 +9,13 @@ async function openLogs(page) {
 
 async function installLogs(page, { fail = false } = {}) {
     const calls = [];
-    const state = { fail, extra: false, waiting: 49, generating: 1 };
-    await page.route('**/api/preview-maintenance', route => route.fulfill({ json: {
-        waiting: state.waiting, generating: state.generating,
-    } }));
+    const state = { fail, extra: false, waiting: 49, generating: 1, workerRunning: true, failMaintenance: false };
+    await page.route('**/api/preview-maintenance', route => {
+        if (state.failMaintenance) return route.fulfill({ status: 503, json: { error: 'Unavailable' } });
+        return route.fulfill({ json: {
+            waiting: state.waiting, generating: state.generating, worker_running: state.workerRunning,
+        } });
+    });
     await page.route('**/api/system/logs?*', async route => {
         const query = new URL(route.request().url()).searchParams;
         calls.push(Object.fromEntries(query));
@@ -128,6 +131,42 @@ test('logs distinguish load failure, retry, and an empty installation', async ({
     await page.route('**/api/system/logs?*', route => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 50, pages: 1 } }));
     await page.locator('#systemLogsRefresh').click();
     await expect(page.locator('#systemLogsStatus')).toHaveText('No system logs yet.');
+});
+
+test('a reconnect refreshes the preview queue when the Logs read fails', async ({ page }) => {
+    const { state } = await installLogs(page);
+    await openLogs(page);
+    const queueStatus = page.locator('#previewMaintenanceStatus');
+    await expect(queueStatus).toHaveText('Preview queue has 49 waiting and 1 generating.');
+    await expect(page.locator('.system-log-entry')).toHaveCount(50);
+
+    state.waiting = 0;
+    state.generating = 0;
+    state.fail = true;
+    await page.evaluate(() => window.__logStreams.at(-1).dispatchEvent(new MessageEvent('ready', { data: '{}' })));
+    await expect(page.locator('#systemLogsStatus')).toContainText('Could not load system logs');
+    await expect(queueStatus).toHaveText('Preview queue has 0 waiting and 0 generating.');
+    await expect(page.locator('.system-log-entry')).toHaveCount(50);
+});
+
+test('History Logs distinguish a stopped preview worker and an unavailable queue status', async ({ page }) => {
+    const { state } = await installLogs(page);
+    state.workerRunning = false;
+    state.generating = 0;
+    await openLogs(page);
+    const queueStatus = page.locator('#previewMaintenanceStatus');
+    await expect(queueStatus).toHaveText('Preview processing has stopped. Preview queue has 49 waiting and 0 generating.');
+
+    state.failMaintenance = true;
+    await page.locator('#systemLogNext').click();
+    await expect(page.locator('#systemLogPageInfo')).toHaveText('Page 2 of 2');
+    await expect(page.locator('.system-log-entry')).toHaveCount(2);
+    await expect(queueStatus).toHaveText('Could not load preview queue status. Use Refresh logs to try again.');
+
+    state.failMaintenance = false;
+    state.workerRunning = true;
+    await page.locator('#systemLogsRefresh').click();
+    await expect(queueStatus).toHaveText('Preview queue has 49 waiting and 0 generating.');
 });
 
 test('legacy hover keeps the selected identity until pointer leaves after publication', async ({ page }) => {

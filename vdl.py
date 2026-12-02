@@ -13108,7 +13108,8 @@ def system_logs():
 @app.route('/api/preview-maintenance', methods=['GET'])
 @admin_required
 def preview_maintenance():
-    response = jsonify(_get_asset_queue().maintenance_status())
+    queue = _get_asset_queue()
+    response = jsonify(**queue.maintenance_status(), worker_running=queue.preview_worker_running())
     response.headers['Cache-Control'] = 'no-store'
     return response
 
