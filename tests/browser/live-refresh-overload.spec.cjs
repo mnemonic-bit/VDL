@@ -41,17 +41,25 @@ test('progress bursts and manual refreshes share one outstanding request per col
 
 test('a queued download accepted through the form appears while Library is delayed', async ({ page }) => {
     const gate = deferred();
+    let libraryHeld = false;
     await page.request.post('/__test__/preferences', { data: { max_concurrent: '1' } });
     await page.request.post('/__test__/hold-downloads');
-    const first = await page.request.post('/api/download', { data: { url: 'https://fixture.invalid/running-first' } });
-    expect(first.ok()).toBe(true);
-    await refresh(page);
-    await page.route('**/api/library?include_order=true', async route => {
-        await gate.promise;
-        await route.continue();
-    });
     try {
+        const first = await page.request.post('/api/download', { data: { url: 'https://fixture.invalid/running-first' } });
+        expect(first.ok()).toBe(true);
+        const { id: firstId } = await first.json();
+        await expect.poll(async () => {
+            const rows = await (await page.request.get('/api/current-downloads')).json();
+            return rows.find(row => row.id === firstId)?.progress;
+        }).toBe('Waiting for media');
+        await refresh(page);
+        await page.route('**/api/library?include_order=true', async route => {
+            libraryHeld = true;
+            await gate.promise;
+            await route.continue();
+        });
         await page.evaluate(() => { void fetchHistory(); });
+        await expect.poll(() => libraryHeld).toBe(true);
         await openNewDownload(page);
         await page.locator('#urlInput').fill('https://fixture.invalid/accepted-queued');
         await expect(page.locator('#downloadSubmit')).toBeEnabled();
@@ -59,16 +67,19 @@ test('a queued download accepted through the form appears while Library is delay
             response.url().endsWith('/api/download') && response.request().method() === 'POST');
         await page.locator('#downloadSubmit').click();
         const response = await acceptedResponse;
-        expect(response.ok()).toBe(true);
+        expect(response.status()).toBe(202);
         const accepted = await response.json();
-        const current = await page.request.get('/api/current-downloads');
-        const queued = (await current.json()).find(row => row.id === accepted.id);
-        expect(queued).toMatchObject({ status: 'starting', progress: 'Waiting for a download slot' });
+        expect(accepted.operation_status).toBe('accepted');
         await expect(page.locator('#newDownloadDialog')).toBeHidden();
         await expect(page.locator('#currentDownloadsButton')).toBeVisible();
         await expect(page.locator('#currentBadge')).toHaveText('2');
         await openCurrent(page);
         await expect(page.locator(`#activeList [data-row-id="${accepted.id}"]`)).toBeVisible();
+        // The dispatcher enqueues the accepted download asynchronously.
+        await expect.poll(async () => {
+            const rows = await (await page.request.get('/api/current-downloads')).json();
+            return rows.find(row => row.id === accepted.id);
+        }).toMatchObject({ status: 'starting', progress: 'Waiting for a download slot', can_start: true });
     } finally {
         gate.resolve();
         await page.request.post('/__test__/release-downloads');

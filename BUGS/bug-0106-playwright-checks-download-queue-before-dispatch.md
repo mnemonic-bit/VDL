@@ -3,9 +3,9 @@
 **Severity:** Medium. The failing Playwright shard blocks the Main validation
 gate and image publication.
 
-**Status:** Open. Reproduced locally on VDL `1.2.0` (commit `6269f34`).
-The regression first reproduced on Feature 0073 (commit `6754666`,
-VDL `1.1.0`).
+**Status:** Fixed locally in VDL `1.2.2`. Hosted verification is pending.
+Reproduced locally on VDL `1.2.0` (commit `6269f34`). The regression first
+reproduced on Feature 0073 (commit `6754666`, VDL `1.1.0`).
 
 ### Reported behavior
 
@@ -86,3 +86,27 @@ python3 tests/browser/run.py live-refresh-overload.spec.cjs \
   HTTP 202 as acknowledgement of durable acceptance.
 - **AC-3** Repeat the focused Chromium case and verify the corresponding
   GitHub Actions shard on the fix revision.
+
+### Fix and verification
+
+The Playwright case confirms that the first worker holds the sole download
+slot and that the Library request is intercepted before form submission. It
+checks the HTTP 202 acknowledgement, dialog dismissal, badge count, and
+accepted row while the Library request remains held. A bounded poll then
+checks the accepted row for the scheduler's queue state before either hold
+is released.
+
+- `failed` — On VDL `1.2.1`, the focused Chromium case returned `0%` on all
+  three repetitions.
+- `passed` — `python3 tests/browser/run.py live-refresh-overload.spec.cjs`
+  passed all nine Chromium cases on the fix.
+- `passed` — The focused case passed all ten Chromium repetitions with
+  `--repeat-each=10` on the fix.
+- `passed` — `python3 tests/run-area.py live-refresh --layer browser`
+  passed all 66 Chromium cases.
+- `passed` — `./tests/run-all.sh --unit` ran 1,066 tests with 10 skips on
+  Python 3.12.14. Line coverage for `vdl.py` was 92.4%.
+- `passed` — `python3 tests/browser/run.py --shard=3/4` passed all 218
+  Chromium cases locally with Python 3.12.14 and Node.js 24.8.0.
+- `not_run` — Hosted verification requires a GitHub Actions run on the
+  published fix revision.
