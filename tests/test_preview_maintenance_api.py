@@ -4,6 +4,7 @@ import json
 import os
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import vdl
@@ -57,11 +58,99 @@ class PreviewMaintenanceApiTest(AppCase):
         self.assertEqual(initial['page_size'], 50)
         self.assertEqual(initial['items'], [])
         for query in ('page=0', 'page=oops', 'page_size=0', 'page_size=101',
-                      'snapshot_id=-1', 'snapshot_id=oops', 'severity=debug',
+                      'snapshot_id=-1', 'snapshot_id=oops', 'severity=unknown',
                       'filter=' + 'x' * 501):
             with self.subTest(query=query):
                 self.assertEqual(self.client.get('/api/system/logs?' + query).status_code, 400)
         self.assertEqual(self.client.get('/api/system/logs?page_size=100').status_code, 200)
+
+    def test_log_level_applies_immediately_and_history_filters_exactly(self):
+        severities = ('error', 'warning', 'info', 'debug')
+        maintenance = vdl._get_asset_queue().maintenance
+        cumulative = set()
+        for index, level in enumerate(severities):
+            with self.subTest(level=level):
+                result = self.client.post('/api/preferences', json={'log_level': level})
+                self.assertEqual(result.status_code, 200)
+                version = index + 10
+                task = {'download_id': 'example', 'version': version}
+                with vdl._db_lock, vdl.db() as conn:
+                    maintenance.log_outcome(conn, task, 'failed', 'retries_exhausted')
+                    maintenance.log_outcome(conn, task, 'unavailable', 'source_missing')
+                    maintenance.log_outcome(conn, task, 'ready', None)
+                vdl._log_media_debug('fixture_diagnostic', 'Observed video delivery.', task['download_id'],
+                                     opening=version)
+                cumulative.update((version, severity) for severity in severities[:index + 1])
+                items = self.client.get('/api/system/logs').json['items']
+                self.assertEqual({(row['target'] if row['target'] is not None else row['data']['opening'],
+                                   row['severity']) for row in items}, cumulative)
+        self.assertEqual(self.client.post('/api/preferences', json={'log_level': 'error'}).status_code, 200)
+        self.assertEqual(self.client.get('/api/system/logs').json['total'], len(cumulative))
+        items = self.client.get('/api/system/logs?severity=debug').json['items']
+        self.assertEqual([row['severity'] for row in items], ['debug'])
+
+    def test_log_retention_on_upgrade_hourly_and_when_shortened(self):
+        reference = datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc)
+        severities = ('error', 'warning', 'info', 'debug')
+        self.insert('retained-attempt')
+        vdl.db_update_download('retained-attempt', status='error')
+        attempt = self.client.get('/api/history').json['items'][0]['id']
+
+        def seed(boundaries):
+            with vdl._db_lock, vdl.db() as conn:
+                conn.execute('DELETE FROM system_logs')
+                conn.executemany(
+                    'INSERT INTO system_logs(timestamp,severity,event_type,component,lifecycle_state,'
+                    'message,data,counters) VALUES (?,?,?,?,?,?,?,?)',
+                    [(stamp.isoformat().replace('+00:00', 'Z'), severity, name,
+                      'Preview cache', 'ready', 'Fixture', '{}', '{}')
+                     for name, stamp in boundaries for severity in severities],
+                )
+
+        def boundaries(cutoff):
+            return (('expired', cutoff - timedelta(microseconds=1)),
+                    ('boundary', cutoff), ('kept', cutoff + timedelta(microseconds=1)))
+
+        def assert_kept():
+            items = self.client.get('/api/system/logs').json['items']
+            self.assertCountEqual([(row['event_type'], row['severity']) for row in items],
+                                  [('kept', severity) for severity in severities])
+            self.assertEqual(self.client.get('/api/history').json['items'][0]['id'], attempt)
+
+        with mock.patch.object(vdl, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = reference
+            seed(boundaries(reference - timedelta(days=30)))
+            with vdl._db_lock, vdl.db() as conn:
+                conn.execute("DELETE FROM preferences WHERE key = 'log_retention_days'")
+            vdl.init_db()
+            assert_kept()
+
+            seed(boundaries(reference - timedelta(days=30)))
+            longer = self.client.post('/api/preferences', json={'log_retention_days': 90})
+            self.assertEqual(longer.status_code, 200)
+            self.assertEqual(vdl._purge_system_logs(), 0)
+            self.assertEqual(self.client.get('/api/system/logs').json['total'], 12)
+
+            cutoff = reference - timedelta(days=7)
+            seed(boundaries(cutoff))
+            shorter = self.client.post('/api/preferences', json={'log_retention_days': 7})
+            self.assertEqual(shorter.status_code, 200)
+            assert_kept()
+
+            next_hour = reference + timedelta(hours=1)
+            seed(boundaries(next_hour - timedelta(days=7)))
+            with (mock.patch.object(vdl, '_system_log_timer', None),
+                  mock.patch.object(vdl.threading, 'Timer', side_effect=lambda *_: mock.Mock()) as timer):
+                vdl._start_system_log_cleanup()
+                timer.assert_called_once()
+                interval, cleanup = timer.call_args.args
+                self.assertEqual(interval, 3600)
+                clock.now.return_value = next_hour
+                cleanup()
+                self.assertEqual(timer.call_count, 2)
+                self.assertEqual(timer.call_args.args[0], 3600)
+                vdl._stop_system_log_cleanup()
+            assert_kept()
 
     def test_filtering_precedes_pagination_and_snapshot_preserves_older_pages(self):
         with vdl._db_lock, vdl.db() as connection:

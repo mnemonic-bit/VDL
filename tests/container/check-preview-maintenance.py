@@ -77,6 +77,7 @@ print(json.dumps({'status':status,'logs':logs}))
             run('volume', 'create', volume)
         offline("""
 import shutil, subprocess
+from datetime import datetime, timezone
 import vdl
 vdl.init_db()
 vdl.db_set_initial_admin_password(vdl.db_get_initial_admin()['id'], 'preview-restart-password')
@@ -98,8 +99,9 @@ queue.register(entry)
 with vdl._db_lock, vdl.db() as conn:
     conn.execute(
         "INSERT INTO system_logs(timestamp,severity,event_type,component,lifecycle_state,"
-        "message,data,counters) VALUES ('2026-01-01T00:00:00Z','info','finished',"
-        "'Preview cache','completed','Historical pass retained.','{}','{}')"
+        "message,data,counters) VALUES (?,'info','finished',"
+        "'Preview cache','completed','Historical pass retained.','{}','{}')",
+        (datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),),
     )
 """)
         start()

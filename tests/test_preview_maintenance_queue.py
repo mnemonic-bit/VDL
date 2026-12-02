@@ -181,6 +181,7 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
 
     def test_failed_upgrade_keeps_fallback_and_hover_does_not_reset_backoff(self):
         entry, path = self.legacy()
+        self.queue.log_level = lambda _conn: 'debug'
         self.queue.generate = lambda *_args: False
         self.queue.request_preview(entry, direct=True)
         for advance in (30, 300, 10000):
@@ -226,6 +227,52 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.assertTrue(replacement.step())
         self.assertEqual(self.generated[-1], ('first.mp4', 'montage'))
 
+    def test_preview_generation_timing_preserves_original_queue_wait_after_promotion(self):
+        entry = self.add('timed', register=False)
+        self.queue.log_level = lambda _conn: 'debug'
+        computation_clock = [0.0]
+        self.queue.monotonic = lambda: computation_clock[0]
+        original_validate = self.queue.validate
+
+        def validate(*args):
+            self.now += 3
+            computation_clock[0] += 3
+            return original_validate(*args)
+
+        def fail(*_args):
+            self.now += 10
+            computation_clock[0] += 10
+            return False
+
+        def succeed(*args):
+            computation_clock[0] += 0.250
+            return self.generate(*args)
+
+        self.queue.validate = validate
+        self.queue.generate = fail
+        self.queue.request_preview(entry)
+        self.now += 2
+        self.queue.request_preview(entry, direct=True)
+        self.now += 5
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.system_logs(severity='debug')['items'], [])
+        self.now += 33
+        replacement = self.make_queue(succeed)
+        replacement.log_level = self.queue.log_level
+        replacement.monotonic = self.queue.monotonic
+        replacement.validate = validate
+        replacement._recover()
+        self.assertTrue(replacement.step())
+        self.assertTrue(replacement.delivery(entry)['available'])
+        self.assertEqual(replacement.request_preview(entry, direct=True), 'ready')
+        while replacement.step():
+            pass
+        events = replacement.system_logs(severity='debug')['items']
+        self.assertEqual([event['event_type'] for event in events], ['preview_generated'])
+        self.assertEqual(events[0]['data'], {
+            'download_id': 'timed', 'queue_wait_ms': 40000, 'computation_ms': 250,
+        })
+
     def test_publication_commit_failure_recovers_without_second_encode(self):
         entry, path = self.legacy()
         self.queue.request_preview(entry, direct=True)
@@ -239,6 +286,24 @@ class PreviewMaintenanceQueueTests(unittest.TestCase):
         self.assertTrue(replacement.delivery(entry)['current'])
         replacement._recover()
         self.assertEqual([event['event_type'] for event in self.outcome_events(replacement)], ['preview_published'])
+
+    def test_publication_recovery_records_generation_timing_once(self):
+        entry, _ = self.legacy()
+        self.queue.monotonic = mock.Mock(side_effect=[0, 0.125])
+        self.queue.request_preview(entry, direct=True)
+        self.now += 2
+        with mock.patch.object(self.queue, '_commit_publication', side_effect=sqlite3.OperationalError('full')):
+            self.assertTrue(self.queue.step())
+        replacement = self.make_queue()
+        replacement.log_level = lambda _conn: 'debug'
+        replacement._recover()
+        replacement._recover()
+        self.assertEqual(len(self.generated), 1)
+        events = replacement.system_logs(severity='debug')['items']
+        self.assertEqual([event['event_type'] for event in events], ['preview_generated'])
+        self.assertEqual(events[0]['data'], {
+            'download_id': entry['id'], 'queue_wait_ms': 2000, 'computation_ms': 125,
+        })
 
     def test_publication_replace_failure_preserves_old_sequence(self):
         entry, path = self.legacy()

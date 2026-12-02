@@ -3,6 +3,65 @@ const { reset, seed, refresh, switchAccount, holdNativeMedia } = require('./supp
 
 test.beforeEach(async ({ page }) => reset(page));
 
+test('Debug correlates built-in and new-tab playback with the first media body', async ({ page }) => {
+    const id = 'diagnostic-player';
+    await seed(page, { id, status: 'finished', name: `${id}.webm`, media_fixture: 'crossfade' });
+    const preferenceResponse = await page.request.post('/api/preferences', { data: { log_level: 'debug' } });
+    expect(preferenceResponse.ok()).toBe(true);
+    await expect.poll(() => page.evaluate(() => mediaDiagnosticsEnabled)).toBe(true);
+    await refresh(page);
+    const play = page.locator(`[data-row-id="${id}"]`).getByRole('button', { name: 'Play', exact: true });
+
+    async function events() {
+        const response = await page.request.get('/api/system/logs?severity=debug');
+        const { items } = await response.json();
+        return items.filter(row => row.data.download_id === id && row.event_type.startsWith('video_')).reverse();
+    }
+
+    let releaseMedia;
+    const heldMedia = new Promise(resolve => { releaseMedia = resolve; });
+    const mediaPattern = `**/api/file/${id}?media_channel=*`;
+    await page.route(mediaPattern, async route => {
+        await heldMedia;
+        await route.continue();
+    });
+    await play.press('Enter');
+    let shown;
+    try {
+        await expect.poll(async () => (await events()).map(row => row.event_type)).toEqual(['video_clicked']);
+        shown = (await events())[0];
+    } finally {
+        releaseMedia();
+    }
+    await expect.poll(async () => (await events()).map(row => row.event_type))
+        .toEqual(['video_clicked', 'video_delivery_started']);
+    await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.readyState)).toBeGreaterThan(0);
+    const src = await page.locator('#playerVideo source').getAttribute('src');
+    const seek = await page.request.get(src, { headers: { Range: 'bytes=5-14' } });
+    expect(seek.status()).toBe(206);
+    expect((await events()).map(row => row.data.interaction_id))
+        .toEqual([shown.data.interaction_id, shown.data.interaction_id]);
+    await page.unroute(mediaPattern);
+    const saved = await page.request.post('/api/preferences', { data: { player_mode: 'new_tab' } });
+    expect(saved.ok()).toBe(true);
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => [mediaDiagnosticsEnabled, playerMode])).toEqual([true, 'new_tab']);
+    const [tab] = await Promise.all([page.waitForEvent('popup'), play.press('Enter')]);
+    try {
+        await expect(tab).toHaveURL(new RegExp(`/api/play-video/${id}/[a-f0-9]{32}$`));
+        await expect(tab.locator('video')).toHaveAttribute('src', `/api/file/${id}`);
+        await expect(tab.getByRole('link', { name: 'Download video' })).toBeVisible();
+        await expect.poll(() => tab.locator('video').evaluate(video => video.readyState)).toBeGreaterThan(0);
+        await expect.poll(async () => (await events()).map(row => row.event_type))
+            .toEqual(['video_clicked', 'video_delivery_started', 'video_clicked', 'video_delivery_started']);
+        const rows = await events();
+        expect(rows[2].data.interaction_id).not.toBe(shown.data.interaction_id);
+        expect(rows[2].data.interaction_id).toBe(rows[3].data.interaction_id);
+    } finally {
+        await tab.close();
+    }
+});
+
 async function installFullscreenHarness(page) {
     await page.addInitScript(() => {
         Object.defineProperty(document, 'fullscreenElement', {

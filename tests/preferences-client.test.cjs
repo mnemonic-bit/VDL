@@ -141,6 +141,28 @@ test('canonical values compare by field instead of object property insertion ord
     h.mutations.reset();
 });
 
+test('preference snapshots accept the member shape and track changes to the administrator logging fields', async () => {
+    const h = harness();
+    const member = h.snapshot('2');
+    delete member.values.log_level;
+    delete member.values.log_retention_days;
+    assert.equal(h.state.acceptPreferences(member), true);
+    assert.equal(h.state.selectPreferences().values.log_level, undefined);
+    assert.equal(h.state.acceptPreferences({ ...member, values: { ...member.values, log_level: 'info' } }), false);
+
+    h.state.acceptPreferences(h.snapshot('3', { log_level: 'info', log_retention_days: '30' }));
+    assert.equal(h.submit({ log_level: 'debug', log_retention_days: '14' }).accepted, true);
+    await tick();
+    const request = h.requests[0];
+    assert.equal(request.body.values.log_level, 'debug');
+    assert.equal(request.body.values.log_retention_days, '14');
+    request.resolve(h.reply(request, 'committed', '4', { log_level: 'debug', log_retention_days: '14' }));
+    await tick();
+    assert.equal(h.state.selectPreferences().values.log_level, 'debug');
+    assert.equal(h.state.selectPreferences().values.log_retention_days, '14');
+    h.mutations.reset();
+});
+
 test('definite validation failure retains submitted values and field errors without applying them', async () => {
     const h = harness();
     const first = h.submit({ max_concurrent: 'invalid' });

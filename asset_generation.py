@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from preview_jobs import PreviewJobs, PreviewUnavailable
 from preview_maintenance import PreviewMaintenance
 from cache_retirement import CacheRetirement
@@ -26,7 +27,8 @@ class AssetQueue:
 
     def __init__(self, *, db, db_lock, get_entry, eligible, asset_path,
                  generate, versions, notify=None, clock=time.time, confined=None,
-                 notify_maintenance=None, validate=None, legacy_path=None):
+                 notify_maintenance=None, validate=None, legacy_path=None,
+                 monotonic=time.monotonic, log_level=None):
         self.db = db
         self.db_lock = db_lock
         self.get_entry = get_entry
@@ -36,6 +38,8 @@ class AssetQueue:
         self.versions = dict(versions)
         self.notify = notify or (lambda ids: None)
         self.clock = clock
+        self.monotonic = monotonic
+        self.log_level = log_level
         self.confined = confined or (lambda path: True)
         self.validate = validate or (lambda kind, path: self._nonempty(path))
         self.legacy_path = legacy_path or self._legacy_path
@@ -133,6 +137,17 @@ class AssetQueue:
             );
             CREATE INDEX IF NOT EXISTS legacy_preview_demand
                 ON asset_demands(download_id) WHERE kind='montage' AND tier=2;
+            CREATE TABLE IF NOT EXISTS pending_generation_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                download_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                queue_wait_ms INTEGER NOT NULL,
+                computation_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pending_generation_log_expiry
+                ON pending_generation_logs(rtrim(timestamp, 'Z'));
         """)
 
         if 'provisional' not in {row[1] for row in conn.execute('PRAGMA table_info(asset_invalidations)')}:
@@ -140,6 +155,16 @@ class AssetQueue:
         PreviewJobs.init_schema(conn)
         PreviewMaintenance.init_schema(conn)
         CacheRetirement.init_schema(conn)
+
+        for table, fields in (
+            ('generated_assets', {'queued_at': 'REAL', 'queue_wait': 'REAL NOT NULL DEFAULT 0'}),
+            ('preview_jobs', {'queued_at': 'REAL', 'queue_wait': 'REAL NOT NULL DEFAULT 0'}),
+            ('preview_publications', {'queue_wait': 'REAL', 'computation_ms': 'INTEGER'}),
+        ):
+            columns = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+            for name, definition in fields.items():
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
 
     def _legacy_path(self, entry, kind, version):
         path = self.asset_path(entry, kind)
@@ -276,8 +301,10 @@ class AssetQueue:
                 row = next((row for row in records if row['version'] == version and row['source'] == identity), None)
                 if row is None:
                     state = 'ready' if exists else 'queued'
-                    conn.execute('INSERT INTO generated_assets (download_id,kind,version,source,state) VALUES (?,?,?,?,?)',
-                                 (download_id, kind, version, identity, state))
+                    conn.execute('INSERT INTO generated_assets (download_id,kind,version,source,state,queued_at) '
+                                 'VALUES (?,?,?,?,?,?)',
+                                 (download_id, kind, version, identity, state,
+                                  self.clock() if state == 'queued' else None))
                 else:
                     state = row['state']
                     if state == 'queued' and row['attempts'] == 0 and exists:
@@ -285,8 +312,9 @@ class AssetQueue:
                     elif state == 'ready' and not exists:
                         state = 'failed' if row['attempts'] >= 3 else 'queued'
                     if state != row['state']:
-                        conn.execute('UPDATE generated_assets SET state=?,retry_at=0 WHERE sequence=?',
-                                     (state, row['sequence']))
+                        conn.execute('UPDATE generated_assets SET state=?,retry_at=0,queue_wait=0,queued_at=? '
+                                     'WHERE sequence=?',
+                                     (state, self.clock() if state == 'queued' else None, row['sequence']))
             if blocking:
                 self.cache_retirement.discover(current)
         self._thumbnail_wake.set()
@@ -523,6 +551,11 @@ class AssetQueue:
                                ' ORDER BY a.sequence LIMIT 1', args).fetchone()
             return dict(row) if row else None
 
+    def _queue_wait(self, task):
+        # A claim preserves the elapsed wait if the attempt is interrupted.
+        queued_at = task['queued_at']
+        return task['queue_wait'] + (max(0, self.clock() - queued_at) if queued_at is not None else 0)
+
     def _claim(self, task):
         with self.publication_scope(task['download_id']):
             if self._shutdown:
@@ -543,22 +576,25 @@ class AssetQueue:
             temporary = f'{output}.{token}.asset-tmp.jpg'
             self.cache_retirement.discover(entry)
             with self.db_lock, self.db() as conn:
+                queue_wait = self._queue_wait(task)
                 updated = conn.execute(
-                    "UPDATE generated_assets SET state='running',attempts=attempts+1,token=?,temporary_path=? "
+                    "UPDATE generated_assets SET state='running',attempts=attempts+1,token=?,temporary_path=?,"
+                    "queued_at=NULL,queue_wait=? "
                     "WHERE sequence=? AND state='queued' AND source=? AND attempts<3",
-                    (token, temporary, task['sequence'], identity)).rowcount
+                    (token, temporary, queue_wait, task['sequence'], identity)).rowcount
                 if not updated:
                     # A lost sidecar cannot repeatedly reset an exhausted budget.
                     conn.execute("UPDATE generated_assets SET state='failed' WHERE sequence=? AND attempts>=3",
                                  (task['sequence'],))
                     return None
             task.update(token=token, temporary_path=temporary, entry=entry,
-                        attempts=task['attempts'] + 1)
+                        attempts=task['attempts'] + 1, queue_wait=queue_wait)
             return task
 
     def _finish(self, task, generated, failure):
         changed = False
         published = False
+        log_id = None
         download_id = task['download_id']
         owner = (task['sequence'], task['token'])
         with self.publication_scope(download_id):
@@ -594,17 +630,22 @@ class AssetQueue:
                         "token=NULL,temporary_path=NULL WHERE sequence=? AND token=?",
                         owner,
                     ).rowcount != 0
+                    if changed:
+                        log_id = self._queue_generation_log(conn, task)
                 else:
                     exhausted = task['attempts'] >= 3
                     delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
+                    failed_at = self.clock()
                     updated = conn.execute(
-                        'UPDATE generated_assets SET state=?,retry_at=?,failure=?,token=NULL,'
+                        'UPDATE generated_assets SET state=?,retry_at=?,failure=?,queued_at=?,token=NULL,'
                         'temporary_path=NULL WHERE sequence=? AND token=?',
-                        ('failed' if exhausted else 'queued', self.clock() + delay,
-                         (failure or 'Preview extraction failed')[:240], *owner),
+                        ('failed' if exhausted else 'queued', failed_at + delay,
+                         (failure or 'Preview extraction failed')[:240],
+                         None if exhausted else failed_at, *owner),
                     ).rowcount
                     changed = exhausted and updated
         if changed and published:
+            self._record_generation_log(log_id)
             self.cache_retirement.replacement_ready(entry)
         if changed:
             try:
@@ -667,10 +708,11 @@ class AssetQueue:
                 # Negative keys leave the legacy generated_assets sequence keys
                 # available for interrupted publications written by older versions.
                 conn.execute('INSERT INTO preview_publications '
-                             '(sequence,token,download_id,source,version,path,file_identity,identity,job_id) '
-                             'VALUES (?,?,?,?,?,?,?,?,?)',
+                             '(sequence,token,download_id,source,version,path,file_identity,identity,job_id,'
+                             'queue_wait,computation_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                              (-task['id'], task['token'], download_id, task['source'],
-                              task['version'], output, file_identity, identity, task['id']))
+                              task['version'], output, file_identity, identity, task['id'],
+                              task['queue_wait'], task['computation_ms']))
             try:
                 os.replace(temporary, output)
                 moved = True
@@ -690,13 +732,15 @@ class AssetQueue:
                 if not self.previews.owned(conn, task):
                     return
                 if verified:
-                    self._commit_publication(conn, task, resolved[0], output, file_identity, identity)
-                    return
-                self.previews.failure(conn, task, resolved, reason or failure or 'extraction_failed',
-                                      failed_at=self.clock(), cache=cache)
-                conn.execute('DELETE FROM preview_publications WHERE job_id=?', (task['id'],))
-            if moved:
+                    log_id = self._commit_publication(conn, task, resolved[0], output, file_identity, identity)
+                else:
+                    self.previews.failure(conn, task, resolved, reason or failure or 'extraction_failed',
+                                          failed_at=self.clock(), cache=cache)
+                    conn.execute('DELETE FROM preview_publications WHERE job_id=?', (task['id'],))
+            if moved and not verified:
                 self._remove_if_owned(output, file_identity)
+        if verified:
+            self._record_generation_log(log_id)
 
     def _commit_publication(self, conn, task, entry, output, file_identity, identity):
         self.maintenance.add_delivery(conn, entry, task['source'], task['version'], output, file_identity, identity)
@@ -707,6 +751,7 @@ class AssetQueue:
                              cache={'current': task['version'] == self.versions['montage'],
                                     'version': task['version']})
         conn.execute('DELETE FROM preview_publications WHERE job_id=?', (task['id'],))
+        return self._queue_generation_log(conn, task)
 
     def _valid_preview(self, path):
         try:
@@ -733,7 +778,8 @@ class AssetQueue:
                 return
             for row in rows:
                 with self.publication_scope(row['download_id']):
-                    self._recover_publication(row)
+                    log_id = self._recover_publication(row)
+                self._record_generation_log(log_id)
 
     def _recover_publication(self, row):
         resolved = self._resolve(row['download_id'])
@@ -755,11 +801,10 @@ class AssetQueue:
             self._remove_if_owned(row['path'], row['file_identity'])
         with self.db_lock, self.db() as conn:
             if row['job_id'] is not None:
-                task = dict(row, id=row['job_id'])
+                task = dict(row, id=row['job_id'], kind='montage')
                 if valid and self.previews.owned(conn, task):
-                    self._commit_publication(conn, task, resolved[0], row['path'],
-                                             row['file_identity'], row['identity'])
-                    return
+                    return self._commit_publication(conn, task, resolved[0], row['path'],
+                                                    row['file_identity'], row['identity'])
             elif valid:
                 owned = conn.execute(
                     "SELECT 1 FROM generated_assets WHERE sequence=? AND token=? AND state='running'",
@@ -794,10 +839,10 @@ class AssetQueue:
             delay = 0 if exhausted else self.RETRY_DELAYS[task['attempts'] - 1]
             with self.publication_lock, self.db_lock, self.db() as conn:
                 changed = conn.execute(
-                    'UPDATE generated_assets SET state=?,retry_at=?,failure=?,token=NULL,'
+                    'UPDATE generated_assets SET state=?,retry_at=?,failure=?,queued_at=?,token=NULL,'
                     "temporary_path=NULL WHERE sequence=? AND token=? AND state='running'",
                     ('failed' if exhausted else 'queued', failed_at + delay, failure,
-                     task['sequence'], task['token']),
+                     None if exhausted else failed_at, task['sequence'], task['token']),
                 ).rowcount
             if changed and exhausted:
                 self._notify_preview_change([task['download_id']])
@@ -810,6 +855,70 @@ class AssetQueue:
             except Exception:
                 pass
         self._maintenance_hint(changed=maintenance)
+
+    def _queue_generation_log(self, conn, task):
+        # Persist an admitted event with the publication so recovery can
+        # finish a write interrupted between publication and History.
+        if task['computation_ms'] is None or self.log_level is None:
+            return None
+        try:
+            if self.log_level(conn) != 'debug':
+                return None
+            timestamp = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat().replace('+00:00', 'Z')
+            return conn.execute(
+                'INSERT INTO pending_generation_logs (timestamp,download_id,kind,version,queue_wait_ms,computation_ms) '
+                'VALUES (?,?,?,?,?,?)',
+                (timestamp, task['download_id'], task['kind'], task['version'],
+                 round(task['queue_wait'] * 1000), task['computation_ms']),
+            ).lastrowid
+        except sqlite3.Error:
+            if not conn.in_transaction:
+                # The worker must recover a publication if SQLite rolled back its transaction.
+                raise
+            return None
+
+    def _record_generation_log(self, log_id):
+        if log_id is None:
+            return
+        try:
+            # A diagnostics write cannot undo a published asset.
+            with self.db_lock, self.db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT * FROM pending_generation_logs WHERE id=?', (log_id,)).fetchone()
+                if row is None:
+                    return
+                if row['kind'] == 'montage':
+                    event, component, message = 'preview_generated', 'Preview cache', 'Preview sequence generated'
+                else:
+                    event, component, message = 'thumbnail_generated', 'Thumbnail cache', 'Thumbnail generated'
+                data = {key: row[key] for key in ('download_id', 'queue_wait_ms', 'computation_ms')}
+                self.maintenance.log_event(conn, 'debug', event, component, 'ready', message, data,
+                                           target=row['version'], timestamp=row['timestamp'], admitted=True)
+                conn.execute('DELETE FROM pending_generation_logs WHERE id=?', (log_id,))
+        except Exception:
+            try:
+                # Drop a failed write so a diagnostics fault cannot back up generation.
+                with self.db_lock, self.db() as conn:
+                    conn.execute('DELETE FROM pending_generation_logs WHERE id=?', (log_id,))
+            except sqlite3.Error:
+                pass
+        else:
+            self._maintenance_hint(changed=True)
+
+    def _recover_generation_logs(self):
+        last_id = 0
+        while True:
+            try:
+                with self.db() as conn:
+                    rows = conn.execute('SELECT id FROM pending_generation_logs WHERE id>? ORDER BY id LIMIT ?',
+                                        (last_id, self.BATCH_SIZE)).fetchall()
+            except sqlite3.Error:
+                return
+            if not rows:
+                return
+            for row in rows:
+                last_id = row['id']
+                self._record_generation_log(last_id)
 
     def step(self):
         """Run one eligible preview or thumbnail task for deterministic callers."""
@@ -853,6 +962,7 @@ class AssetQueue:
     def _execute(self, task):
         kind = task['kind']
         generated, failure = False, ''
+        started = self.monotonic()
         try:
             generated = bool(self.generate(kind, task['entry']['filename'], task['temporary_path']))
         except PreviewUnavailable:
@@ -860,6 +970,7 @@ class AssetQueue:
         except Exception:
             # Decoder errors are recorded against the job's bounded budget.
             failure = 'extraction_failed'
+        task['computation_ms'] = round((self.monotonic() - started) * 1000) if generated else None
         try:
             try:
                 if kind == 'montage':
@@ -919,6 +1030,7 @@ class AssetQueue:
 
     def _recover(self):
         self._recover_publications()
+        self._recover_generation_logs()
         with self.db() as conn:
             interrupted = conn.execute("SELECT * FROM preview_jobs WHERE state='generating'").fetchall()
             abandoned = conn.execute("SELECT * FROM generated_assets WHERE state='running'").fetchall()
@@ -931,10 +1043,12 @@ class AssetQueue:
         self.previews.recover()
         with self.db_lock, self.db() as conn:
             conn.executemany("UPDATE generated_assets SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,"
-                             'token=NULL,temporary_path=NULL WHERE sequence=?',
-                             [(row['sequence'],) for row in abandoned if row['kind'] == 'thumbnail'])
+                             'queued_at=?,token=NULL,temporary_path=NULL WHERE sequence=?',
+                             [(self.clock(), row['sequence']) for row in abandoned if row['kind'] == 'thumbnail'])
             conn.executemany('DELETE FROM generated_assets WHERE sequence=?',
                              [(row['sequence'],) for row in abandoned if row['kind'] == 'montage'])
+            conn.execute("UPDATE generated_assets SET queued_at=? WHERE kind='thumbnail' AND state='queued' "
+                         "AND queued_at IS NULL", (self.clock(),))
         self.cache_retirement.cleanup()
         self._maintenance_hint()
 

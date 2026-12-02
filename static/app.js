@@ -23,6 +23,7 @@ let libraryRequestEpoch = 0;
 let librarySnapshotVersion = 0;
 let allLibraryEntries = [];
 let tagSessionEpoch = 0;
+let tagCapabilities = null;
 
 function invalidateLibraryOrder() {
     // A hint or save supersedes reads that started before the new server state.
@@ -243,6 +244,13 @@ const assetDemand = {
     tab: globalThis.crypto?.randomUUID?.() || `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     revision: 0, timer: null, inFlight: false, latest: null, signature: null,
 };
+let mediaDiagnosticsEnabled = false;
+let mediaDiagnosticsGeneration = 0;
+
+function setMediaDiagnosticsEnabled(enabled) {
+    mediaDiagnosticsEnabled = enabled;
+    mediaDiagnosticsGeneration++;
+}
 let intentionalHoverPreview = null;
 let assetViewportObserver = null;
 const observedAssetCards = new Set();
@@ -1876,7 +1884,6 @@ const unavailableTagIds = new Set();
 const checkingTagAvailability = new Set();
 const submittedTagIntents = new Set();
 const recoveredTagIntents = new Set();
-let tagCapabilities = null;
 let tagRenderScheduled = false;
 let acceptingTagSnapshots = false;
 const tagMutationMetrics = {
@@ -2220,12 +2227,16 @@ function hasTagProtocol() {
 
 async function loadTagCapabilities() {
     const epoch = tagSessionEpoch;
+    const diagnosticsGeneration = mediaDiagnosticsGeneration;
     try {
         const response = await apiFetch('/api/client-capabilities');
         if (!response.ok) return;
         const capabilities = await response.json();
         if (epoch !== tagSessionEpoch) return;
         tagCapabilities = capabilities;
+        if (diagnosticsGeneration === mediaDiagnosticsGeneration) {
+            setMediaDiagnosticsEnabled(capabilities.media_diagnostics === true);
+        }
         tagMutations.setCapabilities(tagCapabilities);
         extensionPairing.setCapabilities(tagCapabilities);
         extensionConnections.setCapabilities(tagCapabilities);
@@ -4537,6 +4548,41 @@ const HOVER_PREVIEW_DELAY_MS = 250;
 let hoverPreviewTimer = null;
 let pendingHoverPreview = null;
 let activeHoverPreview = null;
+let mediaDiagnosticRevision = 0;
+
+function mediaInteractionId() {
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function sendMediaDiagnostic(diagnostic, action) {
+    const { kind, id, channel, interactionId, revision } = diagnostic;
+    return fetch('/api/media-diagnostics/' + kind + '/' + encodeURIComponent(id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, channel, interaction_id: interactionId, revision }),
+        keepalive: true,
+        signal: AbortSignal.timeout(1000),
+    }).then(response => response.status === 202, () => false);
+}
+
+function startMediaDiagnostic(kind, id) {
+    if (!mediaDiagnosticsEnabled) return null;
+    const diagnostic = {
+        kind, id, channel: assetDemand.tab, interactionId: mediaInteractionId(),
+        revision: ++mediaDiagnosticRevision,
+    };
+    diagnostic.registration = sendMediaDiagnostic(diagnostic, 'start');
+    return diagnostic;
+}
+
+function mediaDiagnosticUrl(url, diagnostic) {
+    if (!diagnostic) return url;
+    const separator = url.includes('?') ? '&' : '?';
+    // Keep the address stable across interactions in this tab so the browser
+    // can reuse its media cache while the server associates active requests.
+    return url + separator + 'media_channel=' + encodeURIComponent(diagnostic.channel);
+}
 
 function hoverPreviewsEnabled() {
     return window.matchMedia('(hover: hover) and (pointer: fine)').matches
@@ -4561,6 +4607,7 @@ function clearHoverPreviewPlayback(preview) {
     preview.classList.remove('preview-loading', 'preview-playing');
     if (!video) return;
     video.onplaying = null;
+    video.oncanplay = null;
     video.onerror = null;
     video.pause();
     video.removeAttribute('src');
@@ -4595,11 +4642,25 @@ async function startHoverPreview(preview) {
 
     stopHoverPreview(intentionalHoverPreview);
     intentionalHoverPreview = preview;
-    const hoverSession = { awaitingDemand: true, receivedReadiness: false, failedUrls: new Set() };
-    preview._hoverSession = hoverSession;
     const id = preview.dataset.downloadId;
+    const diagnostic = startMediaDiagnostic('preview', id);
+    const hoverSession = {
+        awaitingDemand: true, receivedReadiness: false, failedUrls: new Set(),
+        diagnostic: null, registeringDiagnostic: Boolean(diagnostic),
+    };
+    preview._hoverSession = hoverSession;
+    if (diagnostic) {
+        diagnostic.registration.then(registered => {
+            if (preview._hoverSession !== hoverSession) return;
+            hoverSession.registeringDiagnostic = false;
+            if (registered) hoverSession.diagnostic = diagnostic;
+            updateHoverPreview(preview);
+        });
+    }
     const delivery = montageDelivery(id);
-    if (delivery?.available && delivery.url) playHoverPreview(preview, delivery);
+    if (delivery?.available && delivery.url && !hoverSession.registeringDiagnostic) {
+        playHoverPreview(preview, delivery);
+    }
     else setHoverPreviewWaiting(preview, true);
     scheduleAssetDemand({ reconcile: true });
 
@@ -4630,7 +4691,7 @@ function updateHoverPreview(preview) {
         stopHoverPreview(preview);
         return;
     }
-    if (activeHoverPreview === preview) return;
+    if (activeHoverPreview === preview || preview._hoverSession.registeringDiagnostic) return;
     const id = preview.dataset.downloadId;
     const delivery = montageDelivery(id);
     if (delivery?.available && delivery.url && !preview._hoverSession.failedUrls.has(delivery.url)) {
@@ -4651,8 +4712,16 @@ function playHoverPreview(preview, delivery) {
     hoverSession.playbackUrl = delivery.url;
     preview.classList.add('preview-loading');
     video.muted = true;
+    const reportReady = () => {
+        if (activeHoverPreview !== preview || preview._hoverSession !== hoverSession
+                || !hoverSession.diagnostic || hoverSession.reportedReady) return;
+        hoverSession.reportedReady = true;
+        sendMediaDiagnostic(hoverSession.diagnostic, 'ready');
+    };
+    video.oncanplay = reportReady;
     video.onplaying = () => {
         if (activeHoverPreview !== preview) return;
+        reportReady();
         setHoverPreviewWaiting(preview, false);
         preview.classList.remove('preview-loading');
         preview.classList.add('preview-playing');
@@ -4660,7 +4729,7 @@ function playHoverPreview(preview, delivery) {
     video.onerror = () => recoverHoverPreview(preview, delivery.url, hoverSession);
     // A server-issued identity stays pinned until this hover ends, including
     // any later byte-range requests after a replacement is published.
-    video.src = delivery.url;
+    video.src = mediaDiagnosticUrl(delivery.url, hoverSession.diagnostic);
     if (delivery.identity) {
         const leaseTimer = setInterval(async () => {
             if (activeHoverPreview !== preview || intentionalHoverPreview !== preview || preview._hoverSession !== hoverSession) return;
@@ -4760,6 +4829,7 @@ document.addEventListener('click', (ev) => {
             endlessAction.dataset.downloadId,
             endlessAction.dataset.playLabel,
             endlessAction.dataset.playExt,
+            'sequential', { trackOpening: true },
         );
     }
 
@@ -6431,7 +6501,7 @@ function renderSystemLogEntries(items) {
             } else time.textContent = 'Time unavailable';
             const severity = document.createElement('span');
             severity.className = 'system-log-severity';
-            const levels = { info: 'Info', warning: 'Warning', error: 'Error' };
+            const levels = { debug: 'Debug', info: 'Info', warning: 'Warning', error: 'Error' };
             severity.textContent = levels[entry.severity] || entry.severity;
             const component = document.createElement('span');
             component.textContent = entry.component === 'preview_cache' ? 'Preview cache' : entry.component;
@@ -6439,6 +6509,24 @@ function renderSystemLogEntries(items) {
             const message = document.createElement('p');
             message.textContent = entry.message;
             row.append(meta, message);
+            if (entry.severity === 'debug' && entry.data) {
+                const facts = [];
+                if (typeof entry.data.download_id === 'string') facts.push(`Video ${entry.data.download_id}`);
+                if (typeof entry.data.interaction_id === 'string') facts.push(`Interaction ${entry.data.interaction_id}`);
+                for (const [key, label] of [
+                    ['queue_wait_ms', 'Queue wait'],
+                    ['computation_ms', 'Computation time'],
+                    ['elapsed_ms', 'Elapsed'],
+                ]) {
+                    if (Number.isFinite(entry.data[key])) facts.push(`${label} ${entry.data[key]} ms`);
+                }
+                if (facts.length) {
+                    const details = document.createElement('p');
+                    details.className = 'system-log-meta';
+                    details.textContent = facts.join(' · ');
+                    row.append(details);
+                }
+            }
         }
         // Retain unchanged nodes so incoming hints preserve text selection.
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
@@ -8958,7 +9046,9 @@ function observePlaybackPromise(playback, generation) {
     );
 }
 
-function loadPlaybackItem(item, { automatic = false, seekSeconds = null, adopt = false, waitForRetry = false } = {}) {
+function loadPlaybackItem(item, {
+    automatic = false, seekSeconds = null, adopt = false, waitForRetry = false, diagnostic = null,
+} = {}) {
     playerRepeatCurrent = false;
     if (!adopt) clearPlayerPreparation();
     const video = document.getElementById('playerVideo');
@@ -9066,16 +9156,25 @@ function loadPlaybackItem(item, { automatic = false, seekSeconds = null, adopt =
     // With <source> children, an unsupported response can fail on the child
     // without a video error event. It must replace buffering with recovery too.
     source.addEventListener('error', onError, { once: true });
-    source.src = '/api/file/' + encodeURIComponent(item.id);
     const mime = _VIDEO_MIME[item.extension] || null;
     if (mime) source.type = mime;
-    video.appendChild(source);
     video.autoplay = !waitForRetry && !boundary.enabled;
-    video.load();
     if (!waitForRetry) showPlayerBuffering();
-    if (endlessPlayback.active) armPlaybackWatchdog(generation);
-    if (automatic || (boundary.enabled && !waitForRetry)) {
-        playPlayerVideo(video, generation);
+    const loadSource = current(registered => {
+        const url = '/api/file/' + encodeURIComponent(item.id);
+        source.src = mediaDiagnosticUrl(url, registered ? diagnostic : null);
+        video.appendChild(source);
+        video.load();
+        if (endlessPlayback.active) armPlaybackWatchdog(generation);
+        if (automatic || (boundary.enabled && !waitForRetry)) {
+            playPlayerVideo(video, generation);
+        }
+    });
+    if (diagnostic) {
+        video.pause();
+        diagnostic.registration.then(loadSource);
+    } else {
+        loadSource(false);
     }
     return generation;
 }
@@ -9191,8 +9290,11 @@ function deactivateEndlessPlayback({ release = true } = {}) {
 }
 
 function playVideo(id, label, ext) {
-    const url = '/api/file/' + encodeURIComponent(id);
     if (playerMode === 'new_tab') {
+        const encodedId = encodeURIComponent(id);
+        const url = mediaDiagnosticsEnabled
+            ? '/api/play-video/' + encodedId + '/' + mediaInteractionId()
+            : '/api/file/' + encodedId;
         window.open(url, '_blank', 'noopener');
         return;
     }
@@ -9206,7 +9308,9 @@ function playVideo(id, label, ext) {
         fullscreen: startVideosFullscreen,
         requestFullscreen: false,
     });
-    loadPlaybackItem({ id, title: label, extension: ext, filenameTitle: true });
+    loadPlaybackItem({ id, title: label, extension: ext, filenameTitle: true }, {
+        diagnostic: startMediaDiagnostic('video', id),
+    });
     if (startVideosFullscreen) requestPlayerFullscreen({ launch: true });
 }
 
@@ -9518,9 +9622,10 @@ async function selectPlaylistQueueItem(downloadId) {
     }
 }
 
-function startEndlessPlayback(id = null, label = '', extension = '', mode = 'sequential') {
+function startEndlessPlayback(id = null, label = '', extension = '', mode = 'sequential', { trackOpening = false } = {}) {
     if (mode === 'sequential' && !durationSearchConditions().valid) return;
     if (mode === 'sequential' && !id && historyTotal === 0) return;
+    const diagnostic = trackOpening ? startMediaDiagnostic('video', id) : null;
     endlessPlayback.epoch += 1;
     const epoch = endlessPlayback.epoch;
     const replaceClips = mode === 'shuffle_clips' && endlessPlayback.mode !== 'shuffle_clips';
@@ -9626,7 +9731,9 @@ function startEndlessPlayback(id = null, label = '', extension = '', mode = 'seq
         endlessPlayback.currentDownloadId = String(data.item.id);
         startPlaybackKeepalive(epoch);
         syncPlayerControls();
-        loadPlaybackItem(data.item, { automatic: true });
+        loadPlaybackItem(data.item, {
+            automatic: true, diagnostic: String(data.item.id) === String(id) ? diagnostic : null,
+        });
         if (mode !== 'shuffle_clips') recordView(data.item.id);
         maybePreparePlayer();
     }).catch(error => {
@@ -11340,6 +11447,10 @@ function fillPreferenceControls(p) {
 
     const theme = ['light', 'dark', 'system'].includes(p.theme) ? p.theme : 'system';
     document.getElementById('prefTheme').value = theme;
+    for (const [key, id] of Object.entries(loggingPreferenceFieldIds)) {
+        const element = document.getElementById(id);
+        element.value = p[key] ?? element.dataset.defaultValue;
+    }
 }
 
 function applyConfirmedPreferences(p, { preview = true } = {}) {
@@ -11423,7 +11534,7 @@ function readPreferenceDraft() {
         ? document.getElementById('prefFormatCustom').value.trim()
         : sel.value;
 
-    return {
+    const values = {
         download_dir: document.getElementById('prefDir').value,
         format: fmt || 'best',
         history_page_size: document.getElementById('prefPageSize').value,
@@ -11442,6 +11553,10 @@ function readPreferenceDraft() {
             document.getElementById('prefShuffleMinDuration').value,
         theme: document.getElementById('prefTheme').value,
     };
+    for (const [key, id] of Object.entries(loggingPreferenceFieldIds)) {
+        values[key] = document.getElementById(id).value;
+    }
+    return values;
 }
 
 function preferenceIntent() {
@@ -11532,6 +11647,7 @@ function handlePreferenceMutationEvent(event) {
 function finishPreferenceSave(values) {
     const submission = preferenceSubmission;
     if (!submission || submission.epoch !== tagSessionEpoch) return;
+    if (Object.hasOwn(values, 'log_level')) setMediaDiagnosticsEnabled(values.log_level === 'debug');
     if (submission.legacy) {
         for (const metrics of [preferenceMutationMetrics, mutationMetrics]) {
             metrics.acknowledgements++;
@@ -11568,8 +11684,16 @@ function savePreferences() {
     if (tagCapabilities?.actions?.includes('preference.set') && !tagState.selectPreferences()) return;
     const previousIntent = preferenceIntent();
     if (previousIntent && !['rejected'].includes(previousIntent.status)) return;
-    for (const id of ['prefMax', 'prefMaxPerHost', 'prefMaxMbps', 'prefLibraryRotationHours', 'prefShuffleMinDuration']) {
-        if (!document.getElementById(id).reportValidity()) return;
+    for (const id of ['prefMax', 'prefMaxPerHost', 'prefMaxMbps', 'prefLibraryRotationHours', 'prefShuffleMinDuration', 'prefLogRetention']) {
+        const element = document.getElementById(id);
+        if (element && !element.validity.valid) {
+            if (element.closest('[hidden]')) {
+                settingsSearchInput.value = '';
+                applySettingsSearch();
+            }
+            element.reportValidity();
+            return;
+        }
     }
     if (previousIntent && preferenceSubmission.intentId) tagMutations.resolve(preferenceSubmission.intentId);
     const started = performance.now();
@@ -11678,12 +11802,17 @@ function resetPreferenceSession() {
     renderPreferenceStatus();
 }
 
+const loggingPreferenceFieldIds = Object.fromEntries(Object.entries({
+    log_level: 'prefLogLevel',
+    log_retention_days: 'prefLogRetention',
+}).filter(([, id]) => document.getElementById(id)));
 const preferenceFieldIds = {
     download_dir: 'prefDir', format: 'prefFormat', history_page_size: 'prefPageSize', max_concurrent: 'prefMax',
     max_concurrent_per_host: 'prefMaxPerHost', max_total_download_mbps: 'prefMaxMbps', player_mode: 'prefPlayer',
     start_fullscreen: 'prefStartFullscreen', skip_video_edges: 'prefSkipVideoEdges', library_rotation_enabled: 'prefLibraryRotation',
     library_rotation_hours: 'prefLibraryRotationHours', shuffle_min_height: 'prefShuffleMinHeight',
     shuffle_min_duration_minutes: 'prefShuffleMinDuration', theme: 'prefTheme',
+    ...loggingPreferenceFieldIds,
 };
 for (const id of [...Object.values(preferenceFieldIds), 'prefFormatCustom']) {
     for (const type of ['input', 'change']) document.getElementById(id).addEventListener(type, () => {
@@ -11729,7 +11858,8 @@ function scheduleFetch({ sortFavorites = false, currentOnly = false } = {}) {
 
 function connectEventStream() {
     const es = new EventSource('/api/events');
-    es.addEventListener('ready', () => {
+    es.addEventListener('ready', event => {
+        try { setMediaDiagnosticsEnabled(JSON.parse(event.data).media_diagnostics === true); } catch (_) { }
         invalidateLibraryOrder();
         hideServerStatus('events');
         scheduleFetch();
@@ -11749,6 +11879,7 @@ function connectEventStream() {
     es.addEventListener('change', event => {
         let change;
         try { change = JSON.parse(event.data); } catch (_) { /* Reconcile unknown events fully. */ }
+        if (typeof change?.media_diagnostics === 'boolean') setMediaDiagnosticsEnabled(change.media_diagnostics);
         if (['library_rotation', 'library-eligibility'].includes(change?.reason)) invalidateLibraryOrder();
         if (['operations', 'upload', 'download-command', 'download-submission'].includes(change?.reason)) {
             for (const wake of operationStatusWaiters) wake();

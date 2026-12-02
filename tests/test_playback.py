@@ -9,6 +9,96 @@ from tests.support.app_case import AppCase
 
 
 class PlaybackTest(AppCase):
+    def test_video_diagnostics_start_on_first_body_and_ignore_downloads_and_cache_hits(self):
+        payload = bytes(range(100))
+        self.finished_file(data=payload)
+        route = '/api/media-diagnostics/video/test0001'
+        interaction = 'a' * 32
+        diagnostic = {'action': 'start', 'channel': 'player-tab', 'interaction_id': interaction, 'revision': 1}
+        url = '/api/file/test0001?media_channel=player-tab'
+
+        def events():
+            return list(reversed(self.client.get('/api/system/logs?severity=debug').json['items']))
+
+        self.assertEqual(self.client.post(route, json=diagnostic).status_code, 204)
+        with self.client.get(url) as info_stream:
+            self.assertEqual(info_stream.data, payload)
+            etag = info_stream.headers['ETag']
+        self.assertEqual(events(), [])
+        self.assertEqual(self.client.post('/api/preferences', json={'log_level': 'debug'}).status_code, 200)
+        self.assertEqual(self.client.post(route, json=diagnostic).status_code, 202)
+        with self.client.get(url + '&download=1') as attachment:
+            self.assertEqual(attachment.data, payload)
+        with self.client.get(url, headers={'Sec-Purpose': 'prefetch'}) as prefetched:
+            self.assertEqual(prefetched.data, payload)
+        with self.client.get('/api/file/test0001') as untracked:
+            self.assertEqual(untracked.data, payload)
+        with self.client.get(url, headers={'If-None-Match': etag}) as cached:
+            self.assertEqual(cached.status_code, 304)
+            self.assertEqual(cached.data, b'')
+        self.assertEqual([row['event_type'] for row in events()], ['video_clicked'])
+
+        read = vdl._MediaFile.read
+        observed_before_first_byte = []
+
+        def observe(media, size=-1):
+            if not observed_before_first_byte:
+                observed_before_first_byte.extend(row['event_type'] for row in events())
+            return read(media, size)
+
+        with mock.patch.object(vdl._MediaFile, 'read', observe):
+            with self.client.get(url, headers={'Range': 'bytes=0-4'}) as first:
+                self.assertEqual(first.data, payload[:5])
+        self.assertEqual(observed_before_first_byte, ['video_clicked'])
+        with self.client.get(url, headers={'Range': 'bytes=50-59'}) as later:
+            self.assertEqual(later.data, payload[50:60])
+        rows = events()
+        self.assertEqual([row['event_type'] for row in rows], ['video_clicked', 'video_delivery_started'])
+        self.assertEqual([row['data']['interaction_id'] for row in rows], [interaction, interaction])
+        self.assertGreaterEqual(rows[-1]['data']['elapsed_ms'], 0)
+        self.assertEqual(rows[-1]['data']['download_id'], 'test0001')
+
+    def test_native_video_tabs_share_the_media_url_and_have_distinct_diagnostic_events(self):
+        self.finished_file(data=b'video')
+        self.assertEqual(self.client.post('/api/preferences', json={'log_level': 'debug'}).status_code, 200)
+        interaction_ids = ('a' * 32, 'f' * 32)
+        paths = [f'/api/play-video/test0001/{interaction_id}' for interaction_id in interaction_ids]
+        self.assertEqual(self.client.get(paths[0], headers={'Sec-Purpose': 'prefetch'}).status_code, 200)
+        self.assertEqual(self.client.get('/api/system/logs?severity=debug').json['total'], 0)
+        for path in paths:
+            opened = self.client.get(path)
+            self.assertEqual(opened.status_code, 200)
+            self.assertEqual(opened.headers['Referrer-Policy'], 'same-origin')
+            self.assertIn(b'src="/api/file/test0001"', opened.data)
+            self.assertEqual(self.client.get(path).status_code, 200)
+        for path in reversed(paths):
+            with self.client.get('/api/file/test0001', headers={'Referer': f'http://localhost{path}'}) as video:
+                self.assertEqual(video.data, b'video')
+        items = self.client.get('/api/system/logs?severity=debug').json['items']
+        self.assertCountEqual(
+            [(row['data']['interaction_id'], row['event_type']) for row in items],
+            [(interaction_id, event_type) for interaction_id in interaction_ids
+             for event_type in ('video_clicked', 'video_delivery_started')],
+        )
+
+    def test_diagnostics_write_failure_preserves_media_and_invisible_actions_are_rejected(self):
+        self.finished_file(data=b'video')
+        self.assertEqual(self.client.post('/api/preferences', json={'log_level': 'debug'}).status_code, 200)
+        diagnostic = {'action': 'start', 'channel': 'player-tab', 'interaction_id': 'a' * 32, 'revision': 1}
+        route = '/api/media-diagnostics/video/test0001'
+        with mock.patch.object(vdl._get_asset_queue().maintenance, 'log_event', side_effect=OSError('unavailable')):
+            self.assertEqual(self.client.post(route, json=diagnostic).status_code, 202)
+            with self.client.get('/api/file/test0001?media_channel=player-tab') as response:
+                self.assertEqual(response.data, b'video')
+        vdl.db_set_download_visibility('test0001', 'private')
+        vdl.db_create_user('member', 'test-password', 'normal')
+        member = self.authenticated_client('member')
+        self.assertEqual(member.post(route, json=diagnostic).status_code, 404)
+        path = '/api/play-video/test0001/' + diagnostic['interaction_id']
+        self.assertEqual(member.get(path).status_code, 404)
+        self.assertEqual(member.get('/api/system/logs').status_code, 403)
+        self.assertEqual(vdl.app.test_client().post(route, json=diagnostic).status_code, 401)
+
     def test_async_catalog_uses_recorded_readiness_while_eligibility_refresh_waits(self):
         self.finished_file('catalog')
         entered, release = threading.Event(), threading.Event()

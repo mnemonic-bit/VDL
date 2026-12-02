@@ -33,21 +33,23 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from concurrent.futures import TimeoutError as WorkerTimeout
 from contextlib import ExitStack, contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
 from zlib import adler32
+from werkzeug.wsgi import ClosingIterator
 
 import command_dispatch
 import download_history
 import url_probe
 from url_probe import summarize_formats
 from asset_generation import AssetQueue, PreviewUnavailable
+from preview_maintenance import DEFAULT_LOG_LEVEL, LOG_PRIORITIES
 
 from download_bandwidth import SharedBandwidth, govern_download, canonical_mbps
 
@@ -717,7 +719,9 @@ def _read_operation(conn, actor, mutation_id, *, include_operation=True):
                 result['code'] = 'removal_waiting_for_worker'
         else:
             authorized = authorized and _tag_visible_row(conn, operation['target_id'], actor) is not None
-    elif kind != 'preferences.prepare':
+    elif kind == 'preferences.prepare':
+        result = _visible_preference_result(result, actor)
+    else:
         authorized = authorized and _tag_visible_row(conn, operation['target_id'], actor) is not None
     if kind in ('removal', 'download.remove') and outcome == 'interrupted':
         if journal is not None and journal['phase'] == 'cleaned' and status == 200:
@@ -786,6 +790,40 @@ def _queued_command_actor(conn, operation):
             and actor['session_version'] == operation['actor_session_version']):
         return actor
     return None
+
+
+DEFAULT_LOG_RETENTION_DAYS = '30'
+LOGGING_PREFERENCE_FIELDS = frozenset({'log_level', 'log_retention_days'})
+
+
+def _system_log_level(conn):
+    row = conn.execute("SELECT value FROM preferences WHERE key = 'log_level'").fetchone()
+    return row['value'] if row and row['value'] in LOG_PRIORITIES else DEFAULT_LOG_LEVEL
+
+
+def _log_days_order(days):
+    # Compare decimal strings so retention can exceed datetime's calendar range.
+    return len(days), days
+
+
+def _delete_expired_system_logs(conn, retention_days):
+    now = datetime.now(timezone.utc)
+    max_days = str(now.toordinal() - 1)
+    if _log_days_order(retention_days) > _log_days_order(max_days):
+        return 0
+    cutoff = (now - timedelta(days=int(retention_days))).replace(tzinfo=None)
+    # Existing UTC timestamps use either no fraction or six fractional digits.
+    # Removing the UTC suffix gives both forms the same chronological order.
+    cutoff = cutoff.isoformat(timespec='microseconds')
+    conn.execute("DELETE FROM pending_generation_logs WHERE rtrim(timestamp, 'Z') <= ?", (cutoff,))
+    return conn.execute("DELETE FROM system_logs WHERE rtrim(timestamp, 'Z') <= ?", (cutoff,)).rowcount
+
+
+def _purge_system_logs():
+    with _db_lock, db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT value FROM preferences WHERE key = 'log_retention_days'").fetchone()
+        return _delete_expired_system_logs(conn, row['value'] if row else DEFAULT_LOG_RETENTION_DAYS)
 
 
 def init_db():
@@ -1349,6 +1387,8 @@ def init_db():
             "library_rotation_enabled": "false",
             "library_rotation_hours": "24",
             "theme": "system",
+            "log_level": DEFAULT_LOG_LEVEL,
+            "log_retention_days": DEFAULT_LOG_RETENTION_DAYS,
         }
         for k, v in defaults.items():
             conn.execute(
@@ -1457,6 +1497,7 @@ def init_db():
             "UPDATE downloads SET status = 'interrupted', progress = 'Interrupted' "
             "WHERE status IN ('starting', 'downloading', 'paused') AND manual_pause = 0"
         )
+    _purge_system_logs()
     _recover_upload_operations()
     _recover_rename_operations()
     _recover_removal_operations()
@@ -5915,13 +5956,34 @@ def _preference_snapshot(conn):
     return {'id': 'installation', 'values': values, 'preferences_revision': str(revision)}
 
 
+def _visible_preference_result(result, actor):
+    if actor is not None and 'admin' in actor['roles']:
+        return result
+    public = {key: value for key, value in result.items() if key not in LOGGING_PREFERENCE_FIELDS}
+    if 'values' in public:
+        public['values'] = {key: value for key, value in public['values'].items()
+                            if key not in LOGGING_PREFERENCE_FIELDS}
+    return public
+
+
+def _forbidden_logging_preferences(values, actor):
+    return ('admin' not in actor['roles'] and isinstance(values, dict)
+            and not LOGGING_PREFERENCE_FIELDS.isdisjoint(values))
+
+
 def _write_preferences(conn, updates, previous, ids):
     global _rotation_snapshot_revision
+    retention = updates.get('log_retention_days')
+    if retention is not None:
+        row = conn.execute("SELECT value FROM preferences WHERE key = 'log_retention_days'").fetchone()
+        old_retention = row['value'] if row else DEFAULT_LOG_RETENTION_DAYS
     for key, value in updates.items():
         conn.execute(
             'INSERT INTO preferences(key, value) VALUES (?, ?) '
             'ON CONFLICT(key) DO UPDATE SET value = excluded.value', (key, str(value)),
         )
+    if retention is not None and _log_days_order(retention) < _log_days_order(old_retention):
+        _delete_expired_system_logs(conn, retention)
     changed = any(key in updates and str(updates[key]) != previous.get(key)
                   for key in ('library_rotation_enabled', 'library_rotation_hours'))
     if changed:
@@ -5969,8 +6031,11 @@ def db_set_preferences(updates: dict, request_actor=False):
         ids = _new_rotation_members() if rotation_changed and enabled else None
         with _db_lock, db() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            if request_actor and _tag_actor(conn) is None:
-                return False
+            if request_actor:
+                actor = _tag_actor(conn)
+                if actor is None or _forbidden_logging_preferences(updates, actor):
+                    return False
+            updates = dict(updates, **_validated_logging_preferences(updates))
             _write_preferences(conn, updates, previous, ids)
         _reconcile_preference_runtime()
         if rotation_changed:
@@ -12055,6 +12120,7 @@ def client_capabilities():
         'mutation_protocol': 1, 'actions': ['tag.add', 'tag.remove', 'favorite.set', 'visibility.set', 'rename.set', 'preference.set', 'playlist.create', 'playlist.replace', 'playlist.add', 'playlist.delete', 'download.pause', 'download.unpause', 'download.stop', 'download.retry', 'download.resume', 'download.start', 'download.suspend', 'download.submit', 'upload.register', 'upload.cancel', 'entry.remove', 'history.clear', 'library.clear', 'pairing.create', 'pairing.invalidate', 'connection.revoke', 'user.create', 'user.update', 'user.suspend', 'user.remove'],
         'async_operations': 1, 'async_probe': 1, 'upload_recovery': 1, 'entry_removal': 1, 'bulk_clear': 1, 'extension_pairing': 1,
         'extension_connection_revocation': 1, 'user_administration': 1,
+        'media_diagnostics': _media_debug_enabled(),
         'tag_identity_version': TAG_IDENTITY_VERSION,
         'server_time': int(time.time() * 1000),
     })
@@ -12153,6 +12219,8 @@ def mutation_receipt(mutation_id, *, confirm_absence=True):
                 if result is None:
                     return jsonify({'error': 'Mutation unavailable'}), 404
             preference_receipt = result.get('mutation', {}).get('domain') == 'preferences' and receipt['target_id'] == 'installation'
+            if preference_receipt:
+                result = _visible_preference_result(result, actor)
             bulk_receipt = result.get('mutation', {}).get('domain') == 'bulk-clear' and 'admin' in actor['roles']
             playlist_receipt = result.get('mutation', {}).get('domain') == 'playlist'
             submission_rejection = (result.get('mutation', {}).get('domain') == 'download-submission'
@@ -12230,7 +12298,8 @@ def events():
         try:
             # Greet the client so it knows the stream is live; also nudges it
             # to do an initial reconcile against the collection APIs.
-            yield "event: ready\ndata: {}\n\n"
+            readiness = {'media_diagnostics': True} if _media_debug_enabled() else {}
+            yield f"event: ready\ndata: {json.dumps(readiness)}\n\n"
             while True:
                 try:
                     kind, payload = q.get(timeout=KEEPALIVE_SECS)
@@ -12270,6 +12339,8 @@ def events():
                         return
                     if 'admin' not in user['roles']:
                         continue
+                if kind == 'change' and (payload or {}).get('reason') in ('preferences', 'library_rotation'):
+                    payload = dict(payload, media_diagnostics=_media_debug_enabled())
                 data = json.dumps(payload or {})
                 yield f"event: {kind}\ndata: {data}\n\n"
         finally:
@@ -12426,10 +12497,234 @@ def _send_pinned_media(media, info, path, *, mimetype, name=None, attachment=Fal
     return response.make_conditional(request.environ, accept_ranges=True, complete_length=info.st_size)
 
 
+_media_diagnostics_lock = threading.Lock()
+_media_diagnostics = OrderedDict()
+_current_media_diagnostics = {}
+_MEDIA_DIAGNOSTIC_LIMIT = 4096
+_MEDIA_DIAGNOSTIC_SECONDS = 1800
+_MEDIA_INTERACTION_ID = re.compile(r'[a-f0-9]{32}')
+_MEDIA_CHANNEL = re.compile(r'[A-Za-z0-9-]{1,64}')
+
+
+class _MediaDiagnostic:
+    def __init__(self, kind, download_id, interaction_id, revision, started):
+        self.kind = kind
+        self.download_id = download_id
+        self.interaction_id = interaction_id
+        self.revision = revision
+        self.started = started
+        self.ready = False
+        self.delivered = False
+        self.ranges = {}
+
+    def record(self, event_type, message, *, elapsed=True):
+        facts = {'interaction_id': self.interaction_id}
+        if elapsed:
+            facts['elapsed_ms'] = round((time.perf_counter() - self.started) * 1000)
+        _log_media_debug(event_type, message, self.download_id, **facts)
+
+    def mark_ready(self):
+        with _media_diagnostics_lock:
+            if self.ready:
+                return
+            self.ready = True
+        self.record('preview_ready_to_play', 'Preview ready to play')
+
+    def mark_video_started(self):
+        with _media_diagnostics_lock:
+            if self.delivered:
+                return
+            self.delivered = True
+        self.record('video_delivery_started', 'Video delivery started')
+
+    def complete_preview_range(self, identity, start, stop, total):
+        with _media_diagnostics_lock:
+            if self.delivered:
+                return
+            ranges = self.ranges.setdefault((identity, total), [])
+            merged = []
+            for left, right in sorted([*ranges, (start, stop)]):
+                if merged and left <= merged[-1][1]:
+                    previous_left, previous_right = merged[-1]
+                    merged[-1] = (previous_left, max(right, previous_right))
+                else:
+                    merged.append((left, right))
+            complete = merged == [(0, total)]
+            self.delivered = complete
+            if complete:
+                self.ranges.clear()
+            else:
+                self.ranges[(identity, total)] = merged
+        if complete:
+            self.record('preview_fully_transmitted', 'Preview fully transmitted')
+
+
+def _media_diagnostic_key(kind, download_id, channel):
+    return DB_PATH, _asset_demand_owner(), kind, download_id, channel
+
+
+def _register_media_diagnostic(kind, download_id, channel, interaction_id, revision):
+    key = _media_diagnostic_key(kind, download_id, channel)
+    now = time.perf_counter()
+    with _media_diagnostics_lock:
+        previous = _current_media_diagnostics.get(key)
+        interaction_key = key, interaction_id
+        existing = _media_diagnostics.get(interaction_key)
+        if existing is not None:
+            return existing is previous
+        is_current = previous is None or previous.revision < revision
+        while (_media_diagnostics and
+               (len(_media_diagnostics) >= _MEDIA_DIAGNOSTIC_LIMIT
+                or now - next(iter(_media_diagnostics.values())).started >= _MEDIA_DIAGNOSTIC_SECONDS)):
+            (expired_key, _), expired = _media_diagnostics.popitem(last=False)
+            if _current_media_diagnostics.get(expired_key) is expired:
+                _current_media_diagnostics.pop(expired_key)
+        diagnostic = _MediaDiagnostic(kind, download_id, interaction_id, revision, now)
+        _media_diagnostics[interaction_key] = diagnostic
+        if is_current:
+            _current_media_diagnostics[key] = diagnostic
+    if kind == 'preview':
+        diagnostic.record('hover_requested_preview', 'Hover requested preview', elapsed=False)
+    else:
+        diagnostic.record('video_clicked', 'Video clicked', elapsed=False)
+    return is_current
+
+
+def _find_media_diagnostic(kind, download_id, channel, interaction_id=None):
+    if not channel or not _MEDIA_CHANNEL.fullmatch(channel):
+        return None
+    key = _media_diagnostic_key(kind, download_id, channel)
+    with _media_diagnostics_lock:
+        diagnostic = (_media_diagnostics.get((key, interaction_id)) if interaction_id is not None
+                      else _current_media_diagnostics.get(key))
+        if diagnostic is not None and time.perf_counter() - diagnostic.started < _MEDIA_DIAGNOSTIC_SECONDS:
+            return diagnostic
+    return None
+
+
+def _observe_media_response(response, diagnostic, total, identity=None):
+    if (diagnostic is None or request.method != 'GET'
+            or response.status_code not in (200, 206) or not response.content_length):
+        return
+    if response.status_code == 206:
+        start, stop = response.content_range.start, response.content_range.stop
+    else:
+        start, stop = 0, total
+    body = response.response
+
+    def observed():
+        sent = 0
+        for chunk in body:
+            if chunk and not sent and diagnostic.kind == 'video':
+                diagnostic.mark_video_started()
+            sent += len(chunk)
+            yield chunk
+        # A WSGI server that interrupts a response closes the iterable without
+        # exhausting it. Only normal exhaustion can contribute a byte range.
+        if diagnostic.kind == 'preview' and sent == stop - start:
+            diagnostic.complete_preview_range(identity, start, stop, total)
+
+    response.response = ClosingIterator(observed(), getattr(body, 'close', None))
+
+
+def _media_prefetch():
+    purpose = request.headers.get('Sec-Purpose', request.headers.get('Purpose', ''))
+    return 'prefetch' in purpose.lower()
+
+
+def _diagnostic_player_row(download_id):
+    with db() as conn:
+        conn.execute('BEGIN')
+        row = _authorized_media_row(conn, download_id)
+        path, _, _ = _rename_playback_path(conn, row)
+    if not path or not _is_allowed_download_path(path) or not os.path.isfile(path):
+        abort(404)
+    return row
+
+
+@app.route('/api/media-diagnostics/<kind>/<download_id>', methods=['POST'])
+def media_diagnostics(kind, download_id):
+    if kind not in ('preview', 'video'):
+        abort(404)
+    data, error = _read_json_body(1024, require_length=True)
+    if error is not None:
+        return error
+    channel, interaction_id = data.get('channel'), data.get('interaction_id')
+    action, revision = data.get('action'), data.get('revision')
+    if (not isinstance(channel, str) or not _MEDIA_CHANNEL.fullmatch(channel)
+            or not isinstance(interaction_id, str) or not _MEDIA_INTERACTION_ID.fullmatch(interaction_id)
+            or type(revision) is not int or not 1 <= revision <= 9007199254740991
+            or (action != 'start' and (action != 'ready' or kind != 'preview'))):
+        return jsonify(error='Invalid media diagnostic'), 400
+    if kind == 'preview':
+        entry = _visible_download(download_id)
+        if entry is None or not _asset_eligible(entry):
+            abort(404)
+        with db() as conn:
+            conn.execute('BEGIN')
+            _asset_media_row(conn, entry)
+    else:
+        _diagnostic_player_row(download_id)
+    if action == 'start':
+        if (not _media_debug_enabled()
+                or not _register_media_diagnostic(kind, download_id, channel, interaction_id, revision)):
+            return Response(status=204, headers={'Cache-Control': 'no-store'})
+    else:
+        diagnostic = _find_media_diagnostic(kind, download_id, channel, interaction_id)
+        if diagnostic is not None:
+            diagnostic.mark_ready()
+    return Response(status=202, headers={'Cache-Control': 'no-store'})
+
+
+@app.route('/api/play-video/<download_id>/<interaction_id>', methods=['GET'])
+def open_video_tab(download_id, interaction_id):
+    if (not _MEDIA_INTERACTION_ID.fullmatch(interaction_id)
+            or request.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site'):
+        abort(404)
+    row = _diagnostic_player_row(download_id)
+    if request.method == 'GET' and not _media_prefetch() and _media_debug_enabled():
+        _register_media_diagnostic('video', download_id, interaction_id, interaction_id, 0)
+    response = Response(render_template('video-tab.html', download_id=download_id,
+                                        title=_display_filename(dict(row))))
+    response.headers.update({
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'; frame-ancestors 'none'",
+        'Referrer-Policy': 'same-origin',
+    })
+    return response
+
+
+def _video_tab_channel(download_id):
+    referrer = request.referrer
+    if not referrer:
+        return None
+    try:
+        parts = urlsplit(referrer)
+    except ValueError:
+        return None
+    origin = _normalized_http_origin(f'{parts.scheme}://{parts.netloc}')
+    # Fetch Metadata confirms a browser's origin across a TLS-terminating proxy.
+    if (origin is None or (request.headers.get('Sec-Fetch-Site') != 'same-origin'
+                          and origin != _normalized_http_origin(request.host_url))):
+        return None
+    path = parts.path
+    interaction_id = path.rsplit('/', 1)[-1]
+    if (_MEDIA_INTERACTION_ID.fullmatch(interaction_id)
+            and path == url_for('open_video_tab', download_id=download_id,
+                                interaction_id=interaction_id)):
+        return interaction_id
+    return None
+
+
 @app.route('/api/file/<download_id>', methods=['GET'])
 def stream_file(download_id):
     """Serve a finished download for playback or browser download."""
     started = time.perf_counter()
+    attachment = request.args.get('download') == '1'
+    diagnostic = None
+    if not attachment and request.method == 'GET' and not _media_prefetch():
+        channel = request.args.get('media_channel') or _video_tab_channel(download_id)
+        diagnostic = _find_media_diagnostic('video', download_id, channel)
     with db() as conn:
         conn.execute('BEGIN')
         entry = _authorized_media_row(conn, download_id)
@@ -12470,7 +12765,8 @@ def stream_file(download_id):
         # Legacy names can contain line breaks, which cannot reach headers.
         name = (_display_filename(dict(entry)) or os.path.basename(path)).replace('\r', ' ').replace('\n', ' ')
         response = _send_pinned_media(media, info, path, mimetype=mimetype, name=name,
-                                      attachment=request.args.get('download') == '1')
+                                      attachment=attachment)
+        _observe_media_response(response, diagnostic, info.st_size)
         cleanup.pop_all()
     return response
 
@@ -12505,6 +12801,29 @@ def _notify_assets(ids):
 
 def _notify_maintenance():
     event_bus.publish('maintenance', {})
+
+
+def _media_debug_enabled():
+    try:
+        with db() as conn:
+            return _system_log_level(conn) == 'debug'
+    except sqlite3.Error:
+        return False
+
+
+def _log_media_debug(event_type, message, download_id, **facts):
+    try:
+        maintenance = _get_asset_queue().maintenance
+        with _db_lock, db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            recorded = maintenance.log_event(
+                conn, 'debug', event_type, 'Media', 'observed', message,
+                dict(facts, download_id=download_id),
+            )
+        if recorded:
+            _notify_maintenance()
+    except Exception:
+        app.logger.warning('Unable to record media diagnostic')
 
 
 def _public_asset_delivery(entry, selected):
@@ -12543,6 +12862,7 @@ def _get_asset_queue():
                           'montage': _PREVIEW_CACHE_VERSION},
                 notify=_notify_assets, confined=_is_allowed_download_path,
                 notify_maintenance=_notify_maintenance,
+                log_level=_system_log_level,
                 legacy_path=lambda entry, kind, version: (
                     (_preview_path(entry, version=version) if version >= 3 else None) if kind == 'montage'
                     else _thumbnail_path(entry, version=version)),
@@ -12658,6 +12978,8 @@ def _asset_media_row(conn, entry):
 
 def _stream_cached_asset(download_id, kind):
     started = time.perf_counter()
+    diagnostic = (_find_media_diagnostic('preview', download_id, request.args.get('media_channel'))
+                  if kind == 'montage' and request.method == 'GET' and not _media_prefetch() else None)
     entry = _visible_download(download_id)
     if entry is None or entry.get('status') != 'finished':
         abort(404)
@@ -12716,6 +13038,8 @@ def _stream_cached_asset(download_id, kind):
                                       mimetype='image/jpeg' if kind == 'thumbnail' else 'video/mp4',
                                       etag=selected['identity'] if selected else None, max_age=0)
         response.headers['Cache-Control'] = 'private, no-cache'
+        if selected is not None:
+            _observe_media_response(response, diagnostic, info.st_size, selected['identity'])
         cleanup.pop_all()
     return response
 
@@ -12769,7 +13093,7 @@ def system_logs():
         text = request.args.get('filter', '').strip()
         if (page < 1 or not 1 <= page_size <= 100
                 or (snapshot_id is not None and snapshot_id < 0)
-                or severity not in ('', 'info', 'warning', 'error')
+                or (severity and severity not in LOG_PRIORITIES)
                 or len(text) > 500):
             raise ValueError('Invalid system log filter or pagination')
     except ValueError:
@@ -12794,7 +13118,7 @@ PREFERENCE_FIELDS = frozenset({
     'start_fullscreen', 'theme', 'shuffle_min_height', 'max_concurrent_per_host',
     'max_total_download_mbps', 'shuffle_min_duration_minutes', 'skip_video_edges',
     'library_rotation_enabled', 'library_rotation_hours',
-})
+}) | LOGGING_PREFERENCE_FIELDS
 
 
 class PreferenceValidationError(ValueError):
@@ -12803,10 +13127,28 @@ class PreferenceValidationError(ValueError):
         self.field = field
 
 
+def _validated_logging_preferences(data):
+    updates = {}
+    if 'log_level' in data:
+        value = data['log_level']
+        if not isinstance(value, str) or value not in LOG_PRIORITIES:
+            raise PreferenceValidationError('log_level', 'Log Level must be Error, Warning, Info, or Debug')
+        updates['log_level'] = value
+    if 'log_retention_days' in data:
+        value = data['log_retention_days']
+        digits = str(value).lstrip('0')
+        if (isinstance(value, bool) or not isinstance(value, (str, int))
+                or not re.fullmatch(r'[0-9]+', digits)):
+            raise PreferenceValidationError('log_retention_days', 'Log Retention must be a positive whole number of days')
+        updates['log_retention_days'] = digits
+    return updates
+
+
 def _validated_preferences(data):
     if not isinstance(data, dict):
         raise PreferenceValidationError('settings', 'Settings must be an object')
     updates = {key: value for key, value in data.items() if key in PREFERENCE_FIELDS and value is not None}
+    updates.update(_validated_logging_preferences(data))
     for key, label in (('max_concurrent', 'Max concurrent downloads (total)'),
                        ('max_concurrent_per_host', 'Max concurrent downloads per server')):
         if key in data:
@@ -12878,8 +13220,13 @@ def _admit_preference_mutation(conn, payload, fingerprint, match, *, legacy=Fals
     actor = _tag_actor(conn)
     if actor is None:
         return {'reply': {'error': 'Authentication required'}, 'status': 401}
+    if (_forbidden_logging_preferences(payload.get('values'), actor)
+            or _forbidden_logging_preferences(payload, actor)):
+        return {'reply': {'error': 'Administrator access required'}, 'status': 403}
+    if not LOGGING_PREFERENCE_FIELDS.isdisjoint(payload):
+        return {'reply': {'error': 'Include Logging settings in values'}, 'status': 400}
     mutation_id = payload['client_mutation_id']
-    state = _preference_snapshot(conn)
+    state = _visible_preference_result(_preference_snapshot(conn), actor)
     receipt = conn.execute('SELECT fingerprint, status, response FROM mutation_receipts WHERE actor_id = ? AND mutation_id = ?',
                            (actor['id'], mutation_id)).fetchone()
     if receipt is not None:
@@ -12889,7 +13236,7 @@ def _admit_preference_mutation(conn, payload, fingerprint, match, *, legacy=Fals
                               (actor['id'], mutation_id)).fetchone()
         if queued and receipt['status'] == 202:
             return {'queued_actor_id': actor['id']}
-        return {'reply': json.loads(receipt['response']), 'status': receipt['status'],
+        return {'reply': _visible_preference_result(json.loads(receipt['response']), actor), 'status': receipt['status'],
                 'queued_terminal': bool(queued), 'actor': actor}
     if conn.execute("SELECT 1 FROM rename_operations WHERE actor_id = ? AND mutation_id = ? AND phase != 'done'",
                     (actor['id'], mutation_id)).fetchone():
@@ -13039,7 +13386,7 @@ def _execute_preference_mutation(payload, *, asynchronous=False, legacy=False):
                     accepted = pending
                 else:
                     _write_preferences(conn, updates, previous, None)
-                    gate['state'] = _preference_snapshot(conn)
+                    gate['state'] = _visible_preference_result(_preference_snapshot(conn), gate['actor'])
                     if legacy:
                         result, status = gate['state']['values'], 200
                     else:
@@ -13047,7 +13394,7 @@ def _execute_preference_mutation(payload, *, asynchronous=False, legacy=False):
                     changed = True
         if queued_actor_id is not None:
             return _operation_reply(queued_actor_id, mutation_id, asynchronous=asynchronous, acceptance=accepted)
-    if status != 401:
+    if status not in (401, 403):
         _reconcile_preference_runtime_safely()
     if changed:
         _publish_metadata_change('preferences')
@@ -13056,10 +13403,12 @@ def _execute_preference_mutation(payload, *, asynchronous=False, legacy=False):
 
 def _check_preference_operation(conn, operation):
     actor = _queued_command_actor(conn, operation)
-    gate = {'state': _preference_snapshot(conn), 'now': time.time(), 'actor': actor,
+    gate = {'state': _visible_preference_result(_preference_snapshot(conn), actor), 'now': time.time(), 'actor': actor,
             'status': 200, 'outcome': 'committed', 'error': None, 'field_errors': {}}
     if actor is None:
         gate.update(status=401, outcome='rejected', error='Settings authorization changed')
+    elif _forbidden_logging_preferences(operation['payload']['updates'], actor):
+        gate.update(status=403, outcome='rejected', error='Administrator access required')
     elif gate['state']['preferences_revision'] != operation['payload']['expected_revision']:
         gate.update(status=409, outcome='conflicted',
                     error='Settings changed elsewhere; review current values before saving again')
@@ -13098,7 +13447,7 @@ def _run_preferences_operation(operation):
                 _reject_preference_validation(gate, failure)
             else:
                 _write_preferences(conn, updates, gate['state']['values'], ids)
-                gate['state'] = _preference_snapshot(conn)
+                gate['state'] = _visible_preference_result(_preference_snapshot(conn), gate['actor'])
         result = _preference_result(gate, operation['mutation_id'])
         status = gate['status']
         outcome = {200: 'succeeded', 401: 'cancelled', 503: 'interrupted'}.get(status, 'failed')
@@ -13122,7 +13471,7 @@ def preferences():
             actor = _tag_actor(conn)
             if actor is None:
                 return jsonify({'error': 'Authentication required'}), 401
-            state = _preference_snapshot(conn)
+            state = _visible_preference_result(_preference_snapshot(conn), actor)
         return jsonify(dict(state['values'], **state))
     data, invalid = _read_json_body(32768)
     if invalid is not None:
@@ -13131,14 +13480,10 @@ def preferences():
     if 'client_mutation_id' in data or 'expected_revision' in data:
         result, status = _execute_preference_mutation(data, asynchronous=asynchronous)
         return jsonify(result), status
-    try:
-        _validated_preferences(data)
-    except PreferenceValidationError as invalid:
-        return jsonify({'error': str(invalid), 'field_errors': {invalid.field: str(invalid)}}), 400
     payload = {'values': data, 'client_mutation_id': f'{int(time.time() * 1000)}-{secrets.token_hex(16)}'}
     result, status = _execute_preference_mutation(payload, asynchronous=asynchronous, legacy=True)
     if status == 200:
-        return jsonify(db_get_preferences())
+        return jsonify(result.get('values', result))
     if status == 400 and 'field_errors' in result:
         result = {'error': result['error'], 'field_errors': result['field_errors']}
     return jsonify(result), status
@@ -13148,7 +13493,55 @@ def preferences():
 # Boot
 # ---------------------------------------------------------------------------
 
+SYSTEM_LOG_CLEANUP_SECONDS = 3600
+_system_log_timer_lock = threading.Lock()
+_system_log_timer = None
+
+
+def _schedule_system_log_cleanup(database):
+    global _system_log_timer
+
+    def cleanup():
+        with _system_log_timer_lock:
+            if _system_log_timer is not timer or database != DB_PATH:
+                return
+        try:
+            if _purge_system_logs():
+                _notify_maintenance()
+        except sqlite3.Error:
+            app.logger.warning('Unable to expire system logs')
+        finally:
+            with _system_log_timer_lock:
+                if _system_log_timer is timer and database == DB_PATH:
+                    _schedule_system_log_cleanup(database)
+
+    timer = threading.Timer(SYSTEM_LOG_CLEANUP_SECONDS, cleanup)
+    timer.daemon = True
+    timer.name = 'vdl-system-log-cleanup'
+    _system_log_timer = timer
+    timer.start()
+
+
+def _start_system_log_cleanup():
+    with _system_log_timer_lock:
+        if _system_log_timer is None:
+            _schedule_system_log_cleanup(DB_PATH)
+
+
+def _stop_system_log_cleanup():
+    global _system_log_timer
+    with _system_log_timer_lock:
+        if _system_log_timer is not None:
+            _system_log_timer.cancel()
+            _system_log_timer = None
+
+
 init_db()
+if (__name__ != '__main__'
+        and (os.environ.get('FLASK_RUN_FROM_CLI') != 'true'
+             or not app.debug
+             or os.environ.get('WERKZEUG_RUN_MAIN') == 'true')):
+    _start_system_log_cleanup()
 
 _ingest_service_lock = threading.Lock()
 _ingest_thread = None
@@ -13419,6 +13812,7 @@ def main(argv=None):
     if owns_background_work:
         start_asset_generation()
         start_library_storage()
+        _start_system_log_cleanup()
     print(
         f'VDL startup: UI v{APP_VERSION} | API v{APP_VERSION}',
         flush=True,
@@ -13438,6 +13832,7 @@ def main(argv=None):
                 _cancel_rotation_timer()
             stop_library_storage()
             stop_asset_generation()
+            _stop_system_log_cleanup()
         if ingest_thread is not None:
             stop_ingest_import()
         if metadata_thread is not None:

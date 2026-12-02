@@ -1205,11 +1205,11 @@
             "source_hints": [
                 {
                     "path": "vdl.py",
-                    "scope": "generate_video_preview, _preview_segments, stream_preview, renew_preview_lease"
+                    "scope": "generate_video_preview, _preview_segments, stream_preview, renew_preview_lease, media_diagnostics"
                 },
                 {
                     "path": "static/app.js",
-                    "scope": "Hover intent, preview readiness, and lease renewal"
+                    "scope": "Hover intent, preview readiness, lease renewal, and delivery diagnostics"
                 }
             ],
             "tests": {
@@ -1431,11 +1431,15 @@
             "source_hints": [
                 {
                     "path": "vdl.py",
-                    "scope": "stream_file, create_playback_session, prepare_playback_session, advance_playback_session"
+                    "scope": "stream_file, open_video_tab, media_diagnostics, and playback sessions"
                 },
                 {
                     "path": "static/app.js",
                     "scope": "Player lifecycle, controls, seek, fullscreen, session handoff, and Library preview view counts"
+                },
+                {
+                    "path": "templates/video-tab.html",
+                    "scope": "New-tab playback and delivery correlation at Debug level"
                 }
             ],
             "tests": {
@@ -1560,6 +1564,14 @@
                 {
                     "path": "static/app.js",
                     "scope": "Preference draft editor and canonical mutation feedback"
+                },
+                {
+                    "path": "static/client-state.js",
+                    "scope": "Shared preference snapshots and administrator logging fields"
+                },
+                {
+                    "path": "templates/index.html",
+                    "scope": "Administrator Logging controls"
                 }
             ],
             "tests": {
@@ -1588,7 +1600,7 @@
                 },
                 {
                     "path": "preview_maintenance.py",
-                    "scope": "Recipe provenance, reader leases, and system log queries"
+                    "scope": "Recipe provenance, reader leases, and system log recording and queries"
                 },
                 {
                     "path": "cache_inventory.py",

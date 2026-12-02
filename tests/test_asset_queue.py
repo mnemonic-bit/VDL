@@ -91,6 +91,71 @@ class AssetQueueTests(unittest.TestCase):
         self.assertEqual(self.queue.readiness(entry), {'thumbnail': 'ready', 'montage': 'pending'})
         self.assertEqual(self.notifications.count('first'), 1)
 
+    def test_thumbnail_generation_timing_excludes_failed_attempt_and_publication(self):
+        entry = self.add('timed')
+        self.queue.log_level = lambda _conn: 'debug'
+        computation_clock = [0.0]
+        self.queue.monotonic = lambda: computation_clock[0]
+        original_finish = self.queue._finish
+
+        def finish(*args):
+            self.now += 3
+            computation_clock[0] += 3
+            return original_finish(*args)
+
+        def fail(*_args):
+            self.now += 8
+            computation_clock[0] += 8
+            return False
+
+        def succeed(*args):
+            computation_clock[0] += 0.125
+            return self.generate(*args)
+
+        self.queue._finish = finish
+        self.queue.generate = fail
+        self.now += 5
+        self.queue.register(entry)
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.system_logs(severity='debug')['items'], [])
+        self.queue.generate = succeed
+        self.now += 32
+        self.assertTrue(self.queue.step())
+        self.queue.register(entry)
+        self.assertFalse(self.queue.step())
+        events = self.queue.system_logs(severity='debug')['items']
+        self.assertEqual([event['event_type'] for event in events], ['thumbnail_generated'])
+        self.assertEqual(events[0]['data'], {
+            'download_id': 'timed', 'queue_wait_ms': 37000, 'computation_ms': 125,
+        })
+
+    def test_generation_log_failure_leaves_thumbnail_available(self):
+        entry = self.add('available')
+        self.queue.log_level = lambda _conn: 'debug'
+        with self.db() as conn:
+            conn.execute("CREATE TRIGGER reject_diagnostics BEFORE INSERT ON system_logs "
+                         "BEGIN SELECT RAISE(ROLLBACK, 'diagnostics unavailable'); END")
+        self.assertTrue(self.queue.step())
+        self.assertEqual(self.queue.readiness(entry)['thumbnail'], 'ready')
+        self.assertFalse(self.queue.step())
+
+    def test_generation_log_recovery_preserves_level_at_publication(self):
+        debug_entry = self.add('debug')
+        info_entry = self.add('info')
+        self.queue.log_level = lambda _conn: 'debug'
+        with mock.patch.object(self.queue, '_record_generation_log'):
+            self.assertTrue(self.queue.step())
+            self.assertEqual(self.queue.readiness(debug_entry)['thumbnail'], 'ready')
+            self.queue.log_level = lambda _conn: 'info'
+            self.assertTrue(self.queue.step())
+            self.assertEqual(self.queue.readiness(info_entry)['thumbnail'], 'ready')
+        self.assertEqual(self.queue.system_logs(severity='debug')['items'], [])
+        replacement = self.make_queue()
+        replacement._recover()
+        replacement._recover()
+        self.assertEqual([event['data']['download_id']
+                          for event in replacement.system_logs(severity='debug')['items']], ['debug'])
+
     def test_priority_tiers_view_order_stale_requests_and_same_set(self):
         for name in ('background', 'page1', 'page2', 'page3'):
             self.add(name)

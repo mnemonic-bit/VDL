@@ -5,6 +5,10 @@ import os
 from datetime import datetime, timezone
 
 
+LOG_PRIORITIES = {'debug': 0, 'info': 1, 'warning': 2, 'error': 3}
+DEFAULT_LOG_LEVEL = 'info'
+
+
 class PreviewMaintenance:
     COOLDOWN = 30
     LEASE_SECONDS = 120
@@ -35,6 +39,7 @@ class PreviewMaintenance:
                 campaign_id INTEGER, target INTEGER, lifecycle_state TEXT NOT NULL,
                 message TEXT NOT NULL, data TEXT NOT NULL, counters TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS system_log_expiry ON system_logs(rtrim(timestamp, 'Z'));
         """)
         delivery_columns = {row[1] for row in conn.execute('PRAGMA table_info(preview_deliveries)')}
         if 'cleanup_retry_at' not in delivery_columns:
@@ -50,6 +55,20 @@ class PreviewMaintenance:
 
     def __init__(self, queue):
         self.q = queue
+
+    def log_event(self, conn, severity, event_type, component, state, message, data, *,
+                  target=None, timestamp=None, admitted=False):
+        if not admitted:
+            level = self.q.log_level(conn) if self.q.log_level else DEFAULT_LOG_LEVEL
+            if LOG_PRIORITIES[severity] < LOG_PRIORITIES[level]:
+                return False
+        if timestamp is None:
+            timestamp = datetime.fromtimestamp(self.q.clock(), timezone.utc).isoformat().replace('+00:00', 'Z')
+        conn.execute('INSERT INTO system_logs(timestamp,severity,event_type,component,campaign_id,'
+                     'target,lifecycle_state,message,data,counters) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                     (timestamp, severity, event_type, component, None, target, state, message,
+                      json.dumps(data), '{}'))
+        return True
 
     def log_outcome(self, conn, task, state, reason):
         explanation = {
@@ -67,11 +86,8 @@ class PreviewMaintenance:
             event = f'preview_{state}'
             severity = 'error' if state == 'failed' else 'warning'
             message = f'Preview sequence {state} for recipe {version} because {explanation}.'
-        timestamp = datetime.fromtimestamp(self.q.clock(), timezone.utc).isoformat().replace('+00:00', 'Z')
-        conn.execute('INSERT INTO system_logs(timestamp,severity,event_type,component,campaign_id,'
-                     'target,lifecycle_state,message,data,counters) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                     (timestamp, severity, event, 'Preview cache', None, version, state, message,
-                      json.dumps({'download_id': task['download_id'], 'reason': reason}), '{}'))
+        self.log_event(conn, severity, event, 'Preview cache', state, message,
+                       {'download_id': task['download_id'], 'reason': reason}, target=version)
 
     def add_delivery(self, conn, entry, source, version, path, file_identity=None, identity=None):
         if file_identity is None:
@@ -269,6 +285,7 @@ class PreviewMaintenance:
         page_size = max(1, min(int(page_size), 100))
         page = max(1, int(page))
         with self.q.db() as conn:
+            conn.execute('BEGIN')
             snapshot_id = int(snapshot_id) if snapshot_id is not None else conn.execute('SELECT COALESCE(MAX(id),0) FROM system_logs').fetchone()[0]
             where, args = 'id<=?', [snapshot_id]
             if text:
@@ -280,7 +297,8 @@ class PreviewMaintenance:
             total = conn.execute('SELECT COUNT(*) FROM system_logs WHERE ' + where, args).fetchone()[0]
             pages = max(1, (total + page_size - 1) // page_size)
             page = min(page, pages)
-            rows = conn.execute('SELECT * FROM system_logs WHERE ' + where + ' ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?',
+            rows = conn.execute('SELECT * FROM system_logs WHERE ' + where
+                                + " ORDER BY rtrim(timestamp, 'Z') DESC,id DESC LIMIT ? OFFSET ?",
                                 (*args, page_size, (page - 1) * page_size)).fetchall()
             items = []
             for row in rows:

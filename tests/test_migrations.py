@@ -148,6 +148,8 @@ class SchemaMigrationTest(unittest.TestCase):
                     "shuffle_min_duration_minutes": "0",
                     "library_rotation_enabled": "false",
                     "library_rotation_hours": "24",
+                    "log_level": "info",
+                    "log_retention_days": "30",
                     "theme": "dark",
                 })
             finally:

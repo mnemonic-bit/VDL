@@ -172,12 +172,16 @@ the account menu for a separate list of acquisition attempts, or select its
 **Duplicates** tab to review identical media. The Library has no view tabs.
 The Current downloads drawer remains available from both pages.
 
-Administrators also have a **Logs** tab in History. Its System logs show
-one entry per published preview sequence or terminal job outcome, with text
-and severity filters and pagination. The status above the logs shows how many
-sequence jobs are waiting or generating. Jobs and logs live in `DOWNLOADS_DB`,
-so retaining the data volume preserves them across container replacements.
-Clear History keeps these logs.
+Administrators can use **Settings → Logging** to choose which messages VDL
+records in **History → Logs** and how long it keeps them. The defaults are
+**Info** and **30 days**. **Debug** adds thumbnail and preview generation
+timings, hover playback diagnostics, and video delivery start times. Changing
+the level affects future entries. Use the History severity filter to view
+stored entries of a specific severity.
+
+The status above the logs shows how many preview sequence jobs are waiting or
+generating. Jobs and logs live in `DOWNLOADS_DB`, so retaining the data volume
+preserves them across container replacements. Clear History keeps system logs.
 
 An unchanged video's verified old hover preview remains playable while the
 asset worker prepares the current recipe. Thumbnail requests queue missing or

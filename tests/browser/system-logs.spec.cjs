@@ -70,6 +70,26 @@ test('History Logs render escaped events and accessible independent filters in b
     }
 });
 
+test('History filters Debug entries and displays media timing facts', async ({ page }) => {
+    await page.route('**/api/system/logs?*', async route => {
+        const query = new URL(route.request().url()).searchParams;
+        const items = query.get('severity') === 'debug' ? [{
+            id: 1, timestamp: 1793700000, severity: 'debug', component: 'preview_cache',
+            message: 'Preview sequence generated',
+            data: { download_id: 'sample-video', queue_wait_ms: 420, computation_ms: 125 },
+        }] : [];
+        await route.fulfill({ json: { items, page: 1, pages: 1, total: items.length, snapshot_id: 1 } });
+    });
+    await openLogs(page);
+    await page.locator('#systemLogSeverity').selectOption({ label: 'Debug' });
+    const entry = page.locator('.system-log-entry');
+    await expect(entry).toHaveCount(1);
+    await expect(entry).toContainText('Preview sequence generated');
+    await expect(entry).toContainText('sample-video');
+    await expect(entry).toContainText('Queue wait 420 ms');
+    await expect(entry).toContainText('Computation time 125 ms');
+});
+
 test('maintenance hints, reconnect, and focus retain older page and focused controls', async ({ page }) => {
     const { calls, state } = await installLogs(page);
     await openLogs(page);

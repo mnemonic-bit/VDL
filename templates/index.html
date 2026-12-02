@@ -417,6 +417,7 @@
                         <option value="info">Info</option>
                         <option value="warning">Warning</option>
                         <option value="error">Error</option>
+                        <option value="debug">Debug</option>
                     </select>
                 </label>
                 <button id="systemLogsRefresh" type="button">Refresh logs</button>
@@ -451,6 +452,7 @@
                     <button type="button" data-settings-section="playback">Playback</button>
                     <button type="button" data-settings-section="browser-extension">Browser Extension</button>
                     {% if is_admin %}
+                    <button type="button" data-settings-section="logging">Logging</button>
                     <button type="button" data-settings-section="users">Users</button>
                     <button type="button" class="danger" data-settings-section="danger">Danger Zone</button>
                     {% endif %}
@@ -656,6 +658,29 @@
                     </section>
 
                     {% if is_admin %}
+                    <section id="settings-logging" class="settings-section" data-settings-name="logging" tabindex="-1">
+                        <h2>Logging</h2>
+                        <div class="setting-item" data-setting-keywords="logging history logs severity diagnostics debug">
+                            <div class="setting-copy">
+                                <label for="prefLogLevel">Log Level</label>
+                                <span>Minimum severity to record in History. Debug includes media timings.</span>
+                            </div>
+                            <select id="prefLogLevel" data-default-value="info">
+                                <option value="error">Error</option>
+                                <option value="warning">Warning</option>
+                                <option value="info" selected>Info</option>
+                                <option value="debug">Debug</option>
+                            </select>
+                        </div>
+                        <div class="setting-item" data-setting-keywords="logging history logs retention expiration cleanup days">
+                            <div class="setting-copy">
+                                <label for="prefLogRetention">Log Retention</label>
+                                <span>Number of days to keep entries in History Logs.</span>
+                            </div>
+                            <input id="prefLogRetention" type="number" min="1" step="1" required value="30" data-default-value="30">
+                        </div>
+                    </section>
+
                     <section id="settings-users" class="settings-section" data-settings-name="users" tabindex="-1">
                         <h2>Users</h2>
                         <p class="settings-section-intro">Add accounts and manage access to this application.</p>

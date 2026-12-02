@@ -1,7 +1,7 @@
 # Configure History logging and media diagnostics
 
 **Source:** User request and design discussion  
-**Status:** Proposed  
+**Status:** Implemented in VDL `1.2.0`\
 **Related:** [Feature 0022, Searchable Settings page](feature-0022-move-settings-to-a-searchable-page.md), [Feature 0048, Persistent system logs](feature-0048-upgrade-preview-caches-gradually-and-add-system-logs.md), and [Feature 0074, Browser-demand preview sequences](feature-0074-generate-preview-sequences-from-browser-demand.md)
 
 ## Goal

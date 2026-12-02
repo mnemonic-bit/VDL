@@ -35,6 +35,7 @@ function harness(replies, { onDelay = () => {} } = {}) {
         setTimeout: (callback, delay) => { delays.push(delay); onDelay(); callback(); },
         resetPlayerListening: () => listeningResets.push(true),
         resetTagSession: () => tagResets.push(true),
+        tagCapabilities: null,
         tagSessionEpoch: 0,
         DOMException,
         Date,

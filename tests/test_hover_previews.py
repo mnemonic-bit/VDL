@@ -10,6 +10,71 @@ from tests.support.app_case import AppCase
 
 
 class HoverPreviewTest(AppCase):
+    def test_hover_diagnostics_cover_only_completed_ranges_and_report_readiness_once(self):
+        source = self.finished_file()
+        entry = vdl.db_get_download('test0001')
+        payload = b'0123456789' * 5000
+        path = vdl._preview_path(entry)
+        with open(path, 'wb') as preview:
+            preview.write(payload)
+        previous_version = vdl._PREVIEW_CACHE_VERSION - 1
+        previous_path = vdl._preview_path(entry, version=previous_version)
+        with open(previous_path, 'wb') as preview:
+            preview.write(payload)
+        assets = vdl._get_asset_queue()
+        with vdl._db_lock, vdl.db() as conn:
+            identity = assets.maintenance.add_delivery(
+                conn, entry, assets._identity(source), vdl._PREVIEW_CACHE_VERSION, path,
+            )
+            previous_identity = assets.maintenance.add_delivery(
+                conn, entry, assets._identity(source), previous_version, previous_path,
+            )
+        self.assertEqual(self.client.post('/api/preferences', json={'log_level': 'debug'}).status_code, 200)
+        route = '/api/media-diagnostics/preview/test0001'
+        interaction = 'b' * 32
+        channel = 'hover-tab'
+        diagnostic = {'channel': channel, 'interaction_id': interaction, 'revision': 1}
+        url = f'/api/preview/test0001?asset={identity}&media_channel={channel}'
+
+        def event_types():
+            return [row['event_type'] for row in reversed(
+                self.client.get('/api/system/logs?severity=debug').json['items']
+            ) if row['data']['interaction_id'] == interaction]
+
+        self.assertEqual(self.client.post(route, json=dict(diagnostic, action='start')).status_code, 202)
+        self.assertEqual(self.client.post(route, json=dict(diagnostic, action='start')).status_code, 202)
+        self.assertEqual(event_types(), ['hover_requested_preview'])
+        with self.client.get(url, headers={'Range': 'bytes=30000-49999'}, buffered=False) as aborted:
+            self.assertEqual(aborted.status_code, 206)
+        for start, stop in ((0, 14999), (10000, 29999)):
+            with self.client.get(url, headers={'Range': f'bytes={start}-{stop}'}) as response:
+                self.assertEqual(response.data, payload[start:stop + 1])
+        previous_url = f'/api/preview/test0001?asset={previous_identity}&media_channel={channel}'
+        with self.client.get(previous_url, headers={'Range': 'bytes=30000-49999'}) as previous:
+            self.assertEqual(previous.data, payload[30000:])
+        self.assertEqual(event_types(), ['hover_requested_preview'])
+
+        for _ in range(2):
+            self.assertEqual(self.client.post(route, json=dict(diagnostic, action='ready')).status_code, 202)
+        self.assertEqual(event_types(), ['hover_requested_preview', 'preview_ready_to_play'])
+        with self.client.get(url, headers={'Range': 'bytes=30000-49999'}) as response:
+            self.assertEqual(response.data, payload[30000:])
+            etag = response.headers['ETag']
+        with self.client.get(url) as repeated:
+            self.assertEqual(repeated.data, payload)
+        self.assertEqual(event_types(), ['hover_requested_preview', 'preview_ready_to_play',
+                                         'preview_fully_transmitted'])
+
+        interaction = 'c' * 32
+        cached_diagnostic = dict(diagnostic, interaction_id=interaction, revision=2)
+        self.assertEqual(self.client.post(route, json=dict(cached_diagnostic, action='start')).status_code, 202)
+        self.assertEqual(self.client.post(route, json=dict(diagnostic, action='start')).status_code, 204)
+        with self.client.get(url, headers={'If-None-Match': etag}) as cached:
+            self.assertEqual(cached.status_code, 304)
+            self.assertEqual(cached.data, b'')
+        self.assertEqual(self.client.post(route, json=dict(cached_diagnostic, action='ready')).status_code, 202)
+        self.assertEqual(event_types(), ['hover_requested_preview', 'preview_ready_to_play'])
+
     def test_legacy_row_keeps_preview_beside_stored_media(self):
         media_path = self.finished_file()
         other_directory = os.path.join(self.temp_dir.name, "new-downloads")

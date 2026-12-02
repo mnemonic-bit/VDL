@@ -12,6 +12,37 @@ const makeMontage = colors => execFileSync('ffmpeg', [
     '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1',
 ]);
 
+test('an intentional hover records native readiness and completed preview delivery', async ({ page }) => {
+    test.skip(!hasFfmpeg, 'Native MP4 hover diagnostics require ffmpeg.');
+    const id = 'diagnostic-hover';
+    await reset(page);
+    await seed(page, {
+        id, status: 'finished', thumbnail: 'decodable', montage: true,
+        montage_base64: makeMontage(['lime', 'blue']).toString('base64'),
+    });
+    const saved = await page.request.post('/api/preferences', { data: { log_level: 'debug' } });
+    expect(saved.ok()).toBe(true);
+    await expect.poll(() => page.evaluate(() => mediaDiagnosticsEnabled)).toBe(true);
+    await refresh(page);
+    const preview = page.locator(`[data-row-id="${id}"] .history-preview`);
+    const response = page.waitForResponse(item =>
+        new URL(item.url()).pathname === `/api/preview/${id}` && item.status() === 206);
+    await preview.hover();
+    await expect(preview).toHaveClass(/preview-playing/);
+    expect(new URL((await response).url()).searchParams.get('media_channel')).toBeTruthy();
+
+    let rows;
+    await expect.poll(async () => {
+        const reply = await page.request.get('/api/system/logs?severity=debug');
+        rows = (await reply.json()).items.filter(row => row.data.download_id === id
+            && row.data.interaction_id);
+        return rows.map(row => row.event_type).sort();
+    }).toEqual(['hover_requested_preview', 'preview_fully_transmitted', 'preview_ready_to_play']);
+    expect(new Set(rows.map(row => row.data.interaction_id)).size).toBe(1);
+    expect(rows.filter(row => row.event_type !== 'hover_requested_preview')
+        .every(row => Number.isInteger(row.data.elapsed_ms) && row.data.elapsed_ms >= 0)).toBe(true);
+});
+
 test('native MP4 pins the untrimmed preview until the next hover selects only its inner excerpt', async ({ page }) => {
     test.skip(!hasFfmpeg, 'Native MP4 handoff requires ffmpeg.');
     test.setTimeout(20_000);

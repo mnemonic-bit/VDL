@@ -29,6 +29,72 @@ class PreferenceMutationProtocolTest(AppCase):
     def receipt(self, payload, client=None):
         return (client or self.client).get('/api/mutations/' + payload['client_mutation_id'])
 
+    def test_logging_settings_are_absent_from_member_reads_saves_and_receipts(self):
+        member = vdl.db_create_user('member', 'member-password', 'normal')
+        client = self.authenticated_client('member', 'member-password')
+        before = self.state().json
+        self.assertTrue(vdl.LOGGING_PREFERENCE_FIELDS.isdisjoint(self.state(client).json))
+        self.assertTrue(vdl.LOGGING_PREFERENCE_FIELDS.isdisjoint(self.state(client).json['values']))
+        for field, value in (('log_level', 'debug'), ('log_retention_days', 1)):
+            with self.subTest(field=field):
+                updates = {field: value, 'theme': 'dark'}
+                self.assertEqual(self.mutate(updates, client).status_code, 403)
+                self.assertEqual(self.mutate(self.attempt(updates), client).status_code, 403)
+                payload = dict(self.attempt(), **{field: value})
+                self.assertEqual(self.mutate(payload, client).status_code, 403)
+        self.assertEqual(self.state().json, before)
+
+        ordinary = self.mutate({'theme': 'dark'}, client)
+        self.assertEqual(ordinary.status_code, 200)
+        self.assertTrue(vdl.LOGGING_PREFERENCE_FIELDS.isdisjoint(ordinary.json))
+
+        vdl.db_update_user(member['id'], role_name='admin')
+        for updates in ({'log_level': 'debug'},
+                        {'log_level': 'error', 'download_dir': os.path.join(self.temp_dir.name, 'logs')}):
+            payload = self.attempt(updates)
+            self.assertEqual(self.mutate(payload, client).status_code, 200)
+            vdl.db_update_user(member['id'], role_name='normal')
+            receipt = self.receipt(payload, client)
+            self.assertEqual(receipt.status_code, 200)
+            self.assertTrue(vdl.LOGGING_PREFERENCE_FIELDS.isdisjoint(receipt.json['values']))
+            self.assertEqual(self.mutate(payload, client).status_code, 403)
+            vdl.db_update_user(member['id'], role_name='admin')
+
+    def test_logging_save_rechecks_role_after_queued_preparation(self):
+        admin = vdl.db_create_user('second-admin', 'admin-password', 'admin')
+        client = self.authenticated_client('second-admin', 'admin-password')
+        original = self.state().json
+        payload = self.attempt({
+            'log_level': 'debug', 'download_dir': os.path.join(self.temp_dir.name, 'prepared'),
+        })
+        preparing = threading.Event()
+        release = threading.Event()
+        prepare = vdl._prepare_download_directory
+
+        def held_preparation(directory):
+            preparing.set()
+            release.wait(5)
+            return prepare(directory)
+
+        with mock.patch.object(vdl, '_prepare_download_directory', side_effect=held_preparation):
+            try:
+                accepted = client.post('/api/preferences', json=payload, headers={'X-VDL-Async': '1'})
+                self.assertEqual(accepted.status_code, 202)
+                self.assertTrue(preparing.wait(2))
+                vdl.db_update_user(admin['id'], role_name='normal')
+                pending = self.receipt(payload, client)
+                self.assertEqual(pending.status_code, 202)
+                self.assertTrue(vdl.LOGGING_PREFERENCE_FIELDS.isdisjoint(pending.json['values']))
+            finally:
+                release.set()
+            for _ in range(100):
+                result = self.receipt(payload, client)
+                if result.status_code != 202:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(result.status_code, 403)
+        self.assertEqual(self.state().json, original)
+
     def test_capability_canonical_values_normalization_and_no_store(self):
         self.assertIn('preference.set', self.client.get('/api/client-capabilities').json['actions'])
         payload = self.attempt({'theme': 'dark', 'max_concurrent': '004', 'max_total_download_mbps': '0016.00',

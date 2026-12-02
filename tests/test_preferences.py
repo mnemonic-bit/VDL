@@ -7,6 +7,37 @@ from tests.support.app_case import AppCase
 
 
 class PreferencesTest(AppCase):
+    def test_logging_settings_default_for_fresh_and_upgraded_databases(self):
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade):
+                if upgrade:
+                    with vdl._db_lock, vdl.db() as conn:
+                        conn.execute("DELETE FROM preferences WHERE key IN ('log_level','log_retention_days')")
+                    vdl.init_db()
+                state = self.client.get('/api/preferences').json
+                self.assertEqual((state['log_level'], state['log_retention_days']), ('info', '30'))
+
+        updated = self.client.post('/api/preferences', json={
+            'log_level': 'debug', 'log_retention_days': '0090',
+        })
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json['log_retention_days'], '90')
+        vdl.init_db()
+        state = self.client.get('/api/preferences').json
+        self.assertEqual((state['log_level'], state['log_retention_days']), ('debug', '90'))
+
+    def test_invalid_logging_settings_reject_entire_save(self):
+        before = vdl.db_get_preferences()
+        for field, values in (
+                ('log_level', ('all', '', None, 1, [], {})),
+                ('log_retention_days', (0, -1, 1.5, '1.5', '000', True, None, '', []))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    response = self.client.post('/api/preferences', json={field: value, 'theme': 'dark'})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(field, response.json['field_errors'])
+                    self.assertEqual(vdl.db_get_preferences(), before)
+
     def test_download_limits_default_migrate_and_persist(self):
         prefs = self.client.get('/api/preferences').get_json()
         self.assertEqual(prefs['max_concurrent'], '3')

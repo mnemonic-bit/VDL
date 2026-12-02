@@ -1,7 +1,49 @@
 const { test, expect } = require('@playwright/test');
-const { reset, seed, refresh, openSettings, openCurrent } = require('./support.cjs');
+const { reset, seed, refresh, openSettings, openCurrent, switchAccount } = require('./support.cjs');
 
 test.beforeEach(async ({ page }) => reset(page));
+
+test('Logging is searchable by administrators and saves both controls', async ({ page }) => {
+    await openSettings(page);
+    await page.getByRole('button', { name: 'Logging', exact: true }).click();
+    const level = page.getByLabel('Log Level', { exact: true });
+    const retention = page.getByLabel('Log Retention', { exact: true });
+    await expect(level).toHaveValue('info');
+    await expect(retention).toHaveValue('30');
+    await level.selectOption('debug');
+    await retention.fill('14');
+    await page.locator('#saveBtn').click();
+    await expect(page.locator('#preferenceSaveStatus')).toHaveText('Settings saved.');
+
+    await page.reload();
+    await openSettings(page);
+    await page.getByRole('searchbox', { name: 'Search settings' }).fill('logging');
+    await expect(level).toBeVisible();
+    await expect(level).toHaveValue('debug');
+    await expect(retention).toBeVisible();
+    await expect(retention).toHaveValue('14');
+});
+
+test('members can save shared preferences without Logging controls or values', async ({ page }) => {
+    const username = `logging-member-${Date.now()}`;
+    const password = 'browser-logging-password';
+    const created = await page.request.post('/api/users', { data: { username, password, role: 'normal' } });
+    expect(created.status()).toBe(201);
+    await switchAccount(page, username, password);
+    await openSettings(page);
+    await expect(page.getByRole('button', { name: 'Logging', exact: true })).toHaveCount(0);
+    const search = page.getByRole('searchbox', { name: 'Search settings' });
+    await search.fill('logging');
+    await expect(page.getByText('No settings match your search.')).toBeVisible();
+    await search.clear();
+    await page.locator('#prefTheme').selectOption('dark');
+    await page.locator('#saveBtn').click();
+    await expect(page.locator('#preferenceSaveStatus')).toHaveText('Settings saved.');
+    const saved = await (await page.request.get('/api/preferences')).json();
+    expect(saved.theme).toBe('dark');
+    expect(saved).not.toHaveProperty('log_level');
+    expect(saved).not.toHaveProperty('log_retention_days');
+});
 
 test('light, dark, and system theme choices apply immediately', async ({ page }) => {
     await openSettings(page);

@@ -124,15 +124,16 @@ class PreviewJobs:
             else:
                 priority = 1 if direct else (3 if cache else 2)
                 if job is None:
-                    conn.execute("INSERT INTO preview_jobs (download_id,source,version,state) VALUES (?,?,?,'queued')",
-                                 (download_id, source, self.version))
+                    conn.execute("INSERT INTO preview_jobs (download_id,source,version,state,queued_at) "
+                                 "VALUES (?,?,?,'queued',?)", (download_id, source, self.version, self.q.clock()))
                     job = self._job(conn, download_id, source)
                     self._append(conn, job, priority)
                     accepted = True
                 elif (job['state'] == 'ready'
                       or (job['state'] == 'unavailable' and job['reason'] != 'zero_excerpts')):
                     conn.execute("UPDATE preview_jobs SET state='queued', attempts=0, retry_at=0, "
-                                 "reason='', generation=generation+1 WHERE id=?", (job['id'],))
+                                 "reason='', generation=generation+1, queue_wait=0, queued_at=? WHERE id=?",
+                                 (self.q.clock(), job['id']))
                     job = self._job(conn, download_id, source)
                     self._append(conn, job, priority)
                     accepted = True
@@ -198,17 +199,21 @@ class PreviewJobs:
                 output = self.q.asset_path(entry, 'montage')
                 token = uuid.uuid4().hex
                 temporary = f'{output}.{token}.asset-tmp.mp4'
+                queue_wait = self.q._queue_wait(task)
                 conn.execute("UPDATE preview_jobs SET state='generating',attempts=attempts+1,"
-                             "token=?,temporary_path=? WHERE id=?", (token, temporary, task['id']))
+                             "token=?,temporary_path=?,queued_at=NULL,queue_wait=? WHERE id=?",
+                             (token, temporary, queue_wait, task['id']))
                 self.set_state(conn, download_id, 'generating', cache['version'] if cache else None)
                 task.update(token=token, temporary_path=temporary, entry=entry,
-                            attempts=task['attempts'] + 1)
+                            attempts=task['attempts'] + 1, queue_wait=queue_wait)
         return task, True, []
 
-    def finish(self, conn, task, resolved, state, reason, *, cache, published=False, retry_at=0):
+    def finish(self, conn, task, resolved, state, reason, *, cache, published=False,
+               retry_at=0, queued_at=None):
         """Update ownership, the video summary, and the outcome log together."""
-        conn.execute('UPDATE preview_jobs SET state=?,retry_at=?,reason=?,token=NULL,temporary_path=NULL WHERE id=?',
-                     (state, retry_at, reason, task['id']))
+        conn.execute('UPDATE preview_jobs SET state=?,retry_at=?,reason=?,queued_at=?,token=NULL,'
+                     'temporary_path=NULL WHERE id=?',
+                     (state, retry_at, reason, queued_at, task['id']))
         if resolved is None:
             self.set_state(conn, task['download_id'], 'unavailable', None)
         else:
@@ -228,7 +233,8 @@ class PreviewJobs:
             self.finish(conn, task, resolved, 'failed', 'retries_exhausted', cache=cache)
         else:
             retry_at = failed_at + self.q.RETRY_DELAYS[task['attempts'] - 1]
-            self.finish(conn, task, resolved, 'queued', reason, retry_at=retry_at, cache=cache)
+            self.finish(conn, task, resolved, 'queued', reason, retry_at=retry_at,
+                        queued_at=failed_at, cache=cache)
 
     def owned(self, conn, task):
         return conn.execute("SELECT 1 FROM preview_jobs WHERE id=? AND token=? AND state='generating'",
@@ -247,9 +253,10 @@ class PreviewJobs:
         """).fetchall()
         for row in rows:
             inserted = conn.execute(
-                "INSERT OR IGNORE INTO preview_jobs(download_id,source,version,state,attempts,retry_at) "
-                "VALUES (?,?,?,'queued',?,?)",
-                (row['download_id'], row['source'], row['version'], row['attempts'], row['retry_at']),
+                "INSERT OR IGNORE INTO preview_jobs(download_id,source,version,state,attempts,retry_at,"
+                "queued_at,queue_wait) VALUES (?,?,?,'queued',?,?,?,?)",
+                (row['download_id'], row['source'], row['version'], row['attempts'], row['retry_at'],
+                 row['queued_at'], row['queue_wait']),
             )
             if inserted.rowcount:
                 self._append(conn, {'id': inserted.lastrowid, 'generation': 1}, 1)
@@ -277,6 +284,8 @@ class PreviewJobs:
                     conn.execute('DELETE FROM preview_jobs WHERE id=?', (row['id'],))
             conn.execute("UPDATE preview_jobs SET state='queued',token=NULL,temporary_path=NULL "
                          "WHERE state='generating'")
+            conn.execute("UPDATE preview_jobs SET queued_at=? WHERE state='queued' AND queued_at IS NULL",
+                         (self.q.clock(),))
             conn.execute("UPDATE downloads SET preview_state='queued' WHERE id IN "
                          "(SELECT download_id FROM preview_jobs WHERE state='queued') "
                          "AND preview_state='generating'")

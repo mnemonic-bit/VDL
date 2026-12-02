@@ -47,16 +47,20 @@
         && value.downloaded_bytes <= value.total_bytes
         && (value.phase !== 'published' || value.download_status === 'finished')
         && (value.phase !== 'cancelled' || value.download_status === 'cancelled');
-    const preferenceFields = Object.freeze([
+    const sharedPreferenceFields = [
         'download_dir', 'format', 'history_page_size', 'max_concurrent',
         'max_concurrent_per_host', 'max_total_download_mbps', 'player_mode',
         'start_fullscreen', 'skip_video_edges', 'library_rotation_enabled',
         'library_rotation_hours', 'shuffle_min_height',
         'shuffle_min_duration_minutes', 'theme',
-    ]);
+    ];
+    const loggingPreferenceFields = ['log_level', 'log_retention_days'];
+    const preferenceFields = Object.freeze([...sharedPreferenceFields, ...loggingPreferenceFields]);
     const preferenceValues = value => !!value && typeof value === 'object'
-        && !Array.isArray(value) && Object.keys(value).length === preferenceFields.length
-        && preferenceFields.every(key => typeof value[key] === 'string');
+        && !Array.isArray(value) && sharedPreferenceFields.every(key => typeof value[key] === 'string')
+        && (Object.keys(value).length === sharedPreferenceFields.length
+            || (Object.keys(value).length === preferenceFields.length
+                && loggingPreferenceFields.every(key => typeof value[key] === 'string')));
     const samePreferences = (left, right) => preferenceFields.every(key => left[key] === right[key]);
     function createClientState() {
         const downloads = new Map();
