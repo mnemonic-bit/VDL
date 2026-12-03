@@ -64,11 +64,15 @@ async function prepareSearch(page, view) {
 }
 
 for (const view of searchViews) {
-    test(`${view.name} submits one search after idle or Enter`, async ({ page }) => {
+    test(`${view.name} submits one search after idle or Enter`, async ({ page }, testInfo) => {
         const input = await prepareSearch(page, view);
-        // Freeze elapsed time so the request assertions distinguish input
-        // handlers, canceled timers, and completed submissions.
-        await page.clock.install();
+        // Focus arrives while the input is still expanding from zero width.
+        await input.evaluate(element => Promise.all(
+            element.getAnimations().map(animation => animation.finished.catch(() => {})),
+        ));
+        // Only explicit clock advances should count toward the idle deadline.
+        await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+        await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
         const queries = [];
         page.on('request', request => {
             const url = new URL(request.url());
@@ -87,22 +91,44 @@ for (const view of searchViews) {
                 };
             }
         });
-        for (const character of 'Alpha') {
-            await page.keyboard.insertText(character);
-            await page.clock.runFor(100);
+        await input.evaluate(element => {
+            window.searchInputEvents = [];
+            for (const type of ['beforeinput', 'input']) {
+                element.addEventListener(type, event => {
+                    window.searchInputEvents.push({
+                        type,
+                        data: event.data,
+                        value: element.value,
+                        selection: [element.selectionStart, element.selectionEnd],
+                        focused: document.activeElement === element,
+                    });
+                });
+            }
+        });
+        try {
+            for (const [index, character] of Array.from('Alpha').entries()) {
+                if (index > 0) await page.clock.runFor(100);
+                await page.keyboard.press(character);
+            }
+            await expect(input).toHaveValue('Alpha');
+        } catch (error) {
+            const events = await page.evaluate(() => window.searchInputEvents);
+            await testInfo.attach('search-input-events', {
+                body: JSON.stringify(events, null, 2),
+                contentType: 'application/json',
+            });
+            throw error;
         }
-        await expect(input).toHaveValue('Alpha');
-        await page.clock.runFor(1800);
+        await page.clock.runFor(2499);
         expect(await page.evaluate(() => window.searchWork)).toEqual([]);
         expect(queries).toEqual([]);
         await expect(page.locator(view.row)).toHaveCount(2);
-        await page.clock.runFor(1100);
+        await page.clock.runFor(1);
         await expect.poll(() => queries).toEqual([[view.endpoint, 'Alpha']]);
         await expect(page.locator(view.row)).toHaveCount(1);
         await expect(page.locator(view.row)).toContainText('Alpha match');
 
-        await input.fill('');
-        await page.keyboard.insertText('Bravo');
+        await input.fill('Bravo');
         await expect(input).toHaveValue('Bravo');
         expect(queries).toEqual([[view.endpoint, 'Alpha']]);
         await input.press('Enter');

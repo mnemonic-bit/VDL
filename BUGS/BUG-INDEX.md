@@ -565,6 +565,13 @@ Issue 107 was fixed locally in version `1.2.4`. The Playwright rename gate
 waits for the terminal rename receipt before starting deletion. The test
 holds that receipt to check that the late response leaves the deleted row absent.
 
+Issue 108 tracks a GitHub Actions failure in which Playwright entered
+`lphaA` into Library Search when the test expected `Alpha`. The failure
+occurred before the search submission assertions. Version `1.2.5` waits
+for the input transition, types one key at a time, and checks the idle
+deadline with a paused clock. The hosted cause and fix verification remain
+open.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -674,6 +681,7 @@ holds that receipt to check that the late response leaves the deleted row absent
 - [Bug 0105 — Library Delete restores videos and blocks unrelated playback](bug-0105-library-delete-restores-tiles-and-blocks-playback.md)
 - [Bug 0106 — Playwright checks download queue state before asynchronous dispatch](bug-0106-playwright-checks-download-queue-before-dispatch.md)
 - [Bug 0107 — Playwright removes an entry before its asynchronous rename commits](bug-0107-playwright-removes-entry-before-rename-commits.md)
+- [Bug 0108 — Playwright Library Search reorders typed characters in GitHub Actions](bug-0108-playwright-library-search-reorders-typed-characters.md)
 
 ## Accepted UI decisions
 
