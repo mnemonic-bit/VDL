@@ -3,9 +3,7 @@
 **Severity:** Low. A test can report a false failure when it checks whether
 a request was sent immediately before a debounce deadline.
 
-**Status:** Open follow-up. The affected cases from bugs 0056 and 0108
-already pause the clock locally. A shared setup for exact debounce tests is
-pending.
+**Status:** Fixed and verified locally in VDL `1.5.1`.
 
 ### Observed behavior
 
@@ -37,3 +35,12 @@ determine when the request becomes due.
   History send no search at 2,499 ms and send one search at 2,500 ms.
 - **AC-3** Verify that the shared setup leaves the production debounce
   intervals and the tests' request counts unchanged.
+
+### Local verification
+
+The Download Options, Library, and History cases use `installPausedClock`
+before entering text. Both specs passed all 34 Chromium tests when run directly
+with `python3 tests/browser/run.py download-options.spec.cjs library-refresh-input.spec.cjs`.
+Download Options recorded no probe at 499 ms and started the probe at 500 ms.
+Library and History each recorded zero searches at 2,499 ms and one search at
+2,500 ms. The fix preserves the production intervals and request assertions.

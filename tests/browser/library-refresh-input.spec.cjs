@@ -1,6 +1,6 @@
 const { performance } = require('node:perf_hooks');
 const { test, expect } = require('@playwright/test');
-const { reset, seed, refresh, openCurrent } = require('./support.cjs');
+const { reset, seed, refresh, openCurrent, installPausedClock } = require('./support.cjs');
 
 function deferred() {
     let resolve;
@@ -70,9 +70,7 @@ for (const view of searchViews) {
         await input.evaluate(element => Promise.all(
             element.getAnimations().map(animation => animation.finished.catch(() => {})),
         ));
-        // Only explicit clock advances should count toward the idle deadline.
-        await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
-        await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+        await installPausedClock(page);
         const queries = [];
         page.on('request', request => {
             const url = new URL(request.url());

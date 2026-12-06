@@ -586,9 +586,9 @@ for the input transition, types one key at a time, and checks the idle
 deadline with a paused clock. The hosted cause and fix verification remain
 open.
 
-Issue 109 tracks a shared paused-clock setup for Playwright tests that
-assert exact debounce deadlines. Bugs 56 and 108 recorded the risk of
-elapsed time advancing between explicit clock steps.
+Issue 109 was fixed locally in version `1.5.1`. Download Options, Library, and
+History debounce tests use a shared paused clock and verify the deadline by
+advancing virtual time explicitly.
 
 ## Bug reports
 

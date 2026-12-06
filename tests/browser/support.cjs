@@ -19,6 +19,12 @@ async function refresh(page) {
     await page.evaluate(() => fetchHistory());
 }
 
+async function installPausedClock(page) {
+    // Installing alone leaves virtual time running during browser actions.
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+}
+
 async function holdNativeMedia(page) {
     // Synthetic media harnesses own their events. Decoding the dummy fixture
     // bytes alongside them would introduce unrelated native source errors.
@@ -85,6 +91,7 @@ module.exports = {
     reset,
     seed,
     refresh,
+    installPausedClock,
     holdNativeMedia,
     switchAccount,
     openCurrent,
