@@ -1551,7 +1551,59 @@ function restoreDownloadSubmissionInput(fields) {
     updateUrlClear();
 }
 
-document.getElementById('activeList').addEventListener('click', async event => {
+const currentDownloadList = document.getElementById('activeList');
+const slowDownloadWarningSelector = '.current-download-warning:not([hidden])';
+
+function hideSlowDownloadHint(warning) {
+    warning.querySelector('.current-download-speed-hint').hidden = true;
+    delete warning.dataset.pinned;
+}
+
+function closeSlowDownloadHints(except = null) {
+    const hints = currentDownloadList.querySelectorAll('.current-download-speed-hint:not([hidden])');
+    for (const hint of hints) {
+        if (hint.parentElement !== except) hideSlowDownloadHint(hint.parentElement);
+    }
+    return hints.length > 0;
+}
+
+function showSlowDownloadHint(warning) {
+    closeSlowDownloadHints(warning);
+    const hint = warning.querySelector('.current-download-speed-hint');
+    hint.hidden = false;
+    hint.classList.remove('above');
+    const body = warning.closest('.current-drawer-body');
+    hint.classList.toggle('above', hint.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom);
+}
+
+currentDownloadList.addEventListener('pointerover', event => {
+    const warning = event.target.closest(slowDownloadWarningSelector);
+    if (warning && event.pointerType !== 'touch' && !warning.contains(event.relatedTarget)) showSlowDownloadHint(warning);
+});
+currentDownloadList.addEventListener('pointerout', event => {
+    const warning = event.target.closest(slowDownloadWarningSelector);
+    if (warning && event.pointerType !== 'touch' && !warning.contains(event.relatedTarget)
+            && !warning.dataset.pinned && !warning.querySelector(':focus-visible')) hideSlowDownloadHint(warning);
+});
+currentDownloadList.addEventListener('focusin', event => {
+    const warning = event.target.closest(slowDownloadWarningSelector);
+    if (warning && event.target.matches(':focus-visible')) showSlowDownloadHint(warning);
+});
+currentDownloadList.addEventListener('focusout', event => {
+    const warning = event.target.closest(slowDownloadWarningSelector);
+    if (warning && !warning.dataset.pinned && !warning.matches(':hover')) hideSlowDownloadHint(warning);
+});
+currentDownloadList.addEventListener('click', async event => {
+    const speedButton = event.target.closest('.current-download-speed-button');
+    if (speedButton) {
+        const warning = speedButton.parentElement;
+        if (warning.dataset.pinned) hideSlowDownloadHint(warning);
+        else {
+            warning.dataset.pinned = 'true';
+            showSlowDownloadHint(warning);
+        }
+        return;
+    }
     const disclosure = event.target.closest('.current-download-disclosure');
     if (disclosure) {
         const row = disclosure.closest('[data-row-id]');
@@ -2209,6 +2261,7 @@ function projectTagEntry(info) {
     const workerState = info.current_attempt_id !== projected.current_attempt_id && typeof projected.command_revision === 'string'
         ? {
             status: projected.status, progress: projected.progress, speed: projected.speed, eta: projected.eta,
+            measured_speed: projected.measured_speed, slow_download: projected.slow_download,
             downloaded_bytes: projected.downloaded_bytes, total_bytes: projected.total_bytes, finished_at: projected.finished_at,
             can_start: projected.can_start, can_pause: projected.can_pause, start_pending: projected.start_pending,
             pause_pending: projected.pause_pending, pause_releases_slot: projected.pause_releases_slot,
@@ -6132,8 +6185,16 @@ function renderCurrentDownload(info) {
                     <div id="menu-${id}" class="kebab-menu">${menuItems.join('')}</div>
                 </div>` : '';
 
+    const measuredSpeed = isRunning && !isUpload && !waiting && Number.isFinite(info.measured_speed) && info.measured_speed >= 0
+        ? formatSpeed(info.measured_speed).replace('.0 ', ' ') : null;
+    const hintId = escapeAttr(`current-download-speed-hint-${id}`);
+    // Keep the action nodes at the same positions while the warning appears and clears.
+    const speedWarning = `<span class="current-download-warning"${measuredSpeed && info.slow_download === true ? '' : ' hidden'}>
+        <button type="button" class="current-download-speed-button" aria-label="Slow download" aria-describedby="${hintId}"><svg aria-hidden="true"><use href="#i-warning"/></svg></button>
+        <span class="current-download-speed-hint" id="${hintId}" role="tooltip" hidden>Average download speed over the past 5 minutes — ${measuredSpeed || ''}</span>
+    </span>`;
     const actions = (primary || menuItems.length)
-        ? `<div class="action-group">${primary}${kebabInner}</div>`
+        ? `<div class="action-group">${speedWarning}${primary}${kebabInner}</div>`
         : '';
 
     const etaStr = isRunning ? formatEta(info.eta) : '';
@@ -6152,6 +6213,7 @@ function renderCurrentDownload(info) {
     else downloadSummaryParts.push(`<strong>Bytes downloaded:</strong> ${formatBytes(info.downloaded_bytes) || '0 B'}`);
     if (info.resolution) downloadSummaryParts.push(`<strong>Quality:</strong> ${escapeHtml(info.resolution)}`);
     downloadSummaryParts.push(`<strong>${isUpload ? 'Uploaded' : 'Downloaded'}:</strong> ${downloadedPercent === null ? '&mdash;' : `${downloadedPercent}%`}`);
+    if (measuredSpeed) downloadSummaryParts.push(`<strong>Speed:</strong> ${measuredSpeed}`);
     const requestedFormat = formatRequestedFormat(info);
     const filename = displayFilename(info);
     const meta = [];
@@ -7329,7 +7391,14 @@ function renderCurrentDownloadRows(active = null) {
         if (!ids.has(id)) currentDownloadStartClicks.delete(id);
     }
     reconcileCards(list, rows, row => row.submission ? renderDownloadSubmissionRow(row.submission) : renderCurrentDownload(row), 'data-row-id');
-    for (const row of list.children) updateCurrentDownloadFeedback(row);
+    for (const row of list.children) {
+        updateCurrentDownloadFeedback(row);
+        const clearedWarning = row.querySelector('.current-download-warning[hidden]');
+        if (clearedWarning) {
+            hideSlowDownloadHint(clearedWarning);
+            if (clearedWarning.contains(focused)) row.querySelector('.current-download-disclosure').focus();
+        }
+    }
     // A refresh can replace a newly inserted node before its animation starts.
     pendingActiveAnimations.forEach(id => {
         if (!ids.has(id)) pendingActiveAnimations.delete(id);
@@ -10324,9 +10393,13 @@ function closeCurrentDownloads() {
 }
 
 const currentDownloadsDrawer = document.getElementById('currentDownloadsDrawer');
+currentDownloadsDrawer.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && closeSlowDownloadHints()) event.preventDefault();
+});
 currentDownloadsDrawer.addEventListener('close', () => {
     hideActionError();
     closeAllMenus();
+    closeSlowDownloadHints();
     for (const button of currentDownloadsDrawer.querySelectorAll('.current-download-feedback-toggle[aria-expanded="true"]')) {
         button.setAttribute('aria-expanded', 'false');
     }
@@ -10334,6 +10407,9 @@ currentDownloadsDrawer.addEventListener('close', () => {
     if (!newDownloadDialog.open) restoreDownloadFocus(currentDrawerReturnFocus);
     currentDrawerReturnFocus = null;
 });
+currentDownloadsDrawer.addEventListener('click', ev => {
+    if (!ev.target.closest(slowDownloadWarningSelector)) closeSlowDownloadHints();
+}, true);
 currentDownloadsDrawer.addEventListener('click', ev => {
     if (ev.target !== currentDownloadsDrawer) return;
     const bounds = currentDownloadsDrawer.getBoundingClientRect();

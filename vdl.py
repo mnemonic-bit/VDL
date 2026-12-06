@@ -52,6 +52,7 @@ from asset_generation import AssetQueue, PreviewUnavailable
 from preview_maintenance import DEFAULT_LOG_LEVEL, LOG_PRIORITIES
 
 from download_bandwidth import SharedBandwidth, govern_download, canonical_mbps
+from download_watchdog import DownloadSpeedWindow
 
 
 SEMVER_PATTERN = re.compile(
@@ -7352,7 +7353,91 @@ class DownloadCancelled(Exception):
 # the underlying HTTP/HLS reader without tearing the connection down.
 _cancel_flags = {}
 _pause_flags  = {}
-_cancel_lock  = threading.Lock()  # guards both maps
+_cancel_lock  = threading.Lock()
+_download_speed_monitors = {}
+
+
+def _schedule_download_speed_check(delay, callback, window):
+    timer = threading.Timer(delay, callback, args=(window,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+class _MediaTransferWatchdog:
+    """Keep live samples scoped to the current measurable transfer."""
+
+    def __init__(self, download_id):
+        self.download_id = download_id
+        self.closed = False
+        self.window = None
+        self.timer = None
+        self.sample = (None, False)
+
+    def start(self):
+        with _cancel_lock:
+            if not self.closed and self.download_id not in _download_speed_monitors:
+                _download_speed_monitors[self.download_id] = self
+                self.refresh_locked()
+
+    def stop(self, *, final=False):
+        with _cancel_lock:
+            if final:
+                self.closed = True
+            if _download_speed_monitors.get(self.download_id) is self:
+                del _download_speed_monitors[self.download_id]
+                self.reset_locked()
+
+    def record_bytes(self, count):
+        # A concurrent pause or stop can retire this window. Bytes observed by
+        # a retired window cannot affect the current sample or its next check.
+        window = self.window
+        if window is not None:
+            window.record_bytes(count)
+
+    def refresh_locked(self):
+        if _pause_flags.get(self.download_id) or _cancel_flags.get(self.download_id):
+            self.reset_locked()
+        elif self.window is None:
+            self.window = DownloadSpeedWindow(clock=time.monotonic)
+            self.schedule_locked()
+
+    def reset_locked(self):
+        self.window = None
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.publish_locked((None, False))
+
+    def schedule_locked(self):
+        self.timer = _schedule_download_speed_check(
+            self.window.seconds_until_check(), self.check, self.window,
+        )
+
+    def check(self, window):
+        with _cancel_lock:
+            if self.window is window and _download_speed_monitors.get(self.download_id) is self:
+                self.publish_locked(window.sample())
+                self.schedule_locked()
+
+    def publish_locked(self, sample):
+        if self.sample != sample:
+            self.sample = sample
+            # Use authorized current-state reconciliation even when yt-dlp
+            # never invokes a progress hook during this interval.
+            event_bus.publish('change', {'reason': 'update', 'id': self.download_id})
+
+
+def _refresh_download_speed_locked(download_id):
+    monitor = _download_speed_monitors.get(download_id)
+    if monitor is not None:
+        monitor.refresh_locked()
+
+
+def _current_download_speed(download_id):
+    with _cancel_lock:
+        monitor = _download_speed_monitors.get(download_id)
+        return monitor.sample if monitor is not None else (None, False)
 
 # HLS totals are extrapolated from the fragments received so far. Preserve a
 # responsive internal average, but only publish it after a material movement;
@@ -7384,6 +7469,7 @@ def request_cancel(download_id):
             _cancel_flags[download_id] = True
             # Stop supersedes either pause mode and wakes a paused worker.
             _pause_flags.pop(download_id, None)
+            _refresh_download_speed_locked(download_id)
         for job in list(_worker_queue):
             if job['id'] == download_id:
                 _worker_queue.remove(job)
@@ -7415,6 +7501,7 @@ def _request_slot_pause(download_id):
     with _cancel_lock:
         _cancel_flags[download_id] = 'suspend'
         _pause_flags.pop(download_id, None)
+        _refresh_download_speed_locked(download_id)
     _bandwidth.wake()
 
 
@@ -7426,6 +7513,7 @@ def clear_cancel(download_id):
 def request_pause(download_id):
     with _cancel_lock:
         _pause_flags[download_id] = True
+        _refresh_download_speed_locked(download_id)
     _bandwidth.wake()
 
 
@@ -7437,6 +7525,7 @@ def is_pause_requested(download_id):
 def clear_pause(download_id):
     with _cancel_lock:
         _pause_flags.pop(download_id, None)
+        _refresh_download_speed_locked(download_id)
     _bandwidth.wake()
 
 
@@ -7784,6 +7873,14 @@ def progress_hook(d, download_id):
             download_id,
             time.monotonic() - pause_started,
         )
+        if d['status'] is None:
+            # A resumed media read can block before producing a progress hook.
+            # Return the row to an active state so that its samples are visible.
+            with _cancel_lock:
+                monitor = _download_speed_monitors.get(download_id)
+                resumed = monitor is not None and monitor.window is not None
+            if resumed:
+                db_update_download(download_id, status='downloading')
 
     if d['status'] == 'downloading':
         total_bytes = d.get('total_bytes') or 0
@@ -8208,6 +8305,7 @@ def _background_download(url, download_id, cookie_bundle=None):
     )
     cookie_buffer = None
     output_dir = work_dir = None
+    watchdog = _MediaTransferWatchdog(download_id)
 
     def diagnostic(error):
         hidden = list(sensitive_values)
@@ -8356,7 +8454,7 @@ def _background_download(url, download_id, cookie_bundle=None):
         db_update_download(download_id, progress='Waiting for media')
         try:
             with yt_dlp.YoutubeDL(build_opts(fmt)) as ydl, _guard_download_network(ydl, download_id):
-                govern_download(ydl, _bandwidth, download_id)
+                govern_download(ydl, _bandwidth, download_id, watchdog=watchdog)
                 ydl.download([url])
         except yt_dlp.utils.DownloadError as e:
             # Auto-fallback only for yt-dlp's canonical unavailable-format
@@ -8372,7 +8470,7 @@ def _background_download(url, download_id, cookie_bundle=None):
                 raise
             db_update_download(download_id, requested_format=best_id)
             with yt_dlp.YoutubeDL(build_opts(best_id)) as ydl, _guard_download_network(ydl, download_id):
-                govern_download(ydl, _bandwidth, download_id)
+                govern_download(ydl, _bandwidth, download_id, watchdog=watchdog)
                 ydl.download([url])
         if is_cancel_requested(download_id):
             raise DownloadCancelled()
@@ -8443,6 +8541,7 @@ def _background_download(url, download_id, cookie_bundle=None):
                 finished_at=time.time(),
             )
     finally:
+        watchdog.stop(final=True)
         _remove_empty_download_work_dir(work_dir, download_id)
         if cookie_buffer is not None:
             cookie_buffer.close()
@@ -11311,7 +11410,14 @@ def get_current_downloads():
         pending = queued.get(target, False) and target not in _worker_hosts
         manual_pause = entry['status'] == 'paused' and bool(entry['manual_pause'])
         public = _public_download_entry(entry)
+        measured_speed, slow_download = (
+            _current_download_speed(target)
+            if entry['source_type'] == 'download' and entry['status'] in ('starting', 'downloading')
+            else (None, False)
+        )
         public.update(
+            measured_speed=measured_speed,
+            slow_download=slow_download,
             start_pending=pending,
             pause_pending=target in _worker_hosts and _slot_pause_requested(target),
             pause_releases_slot=manual_pause,

@@ -3,6 +3,7 @@
 from collections import deque
 from decimal import Decimal, InvalidOperation
 import functools
+from http.client import IncompleteRead as HttpIncompleteRead
 import re
 import subprocess
 import threading
@@ -15,11 +16,13 @@ from yt_dlp.downloader.hls import HlsFD
 from yt_dlp.downloader.dash import DashSegmentsFD
 from yt_dlp.downloader.ism import IsmFD
 from yt_dlp.downloader.external import ExternalFD
+from yt_dlp.networking.exceptions import IncompleteRead
 from yt_dlp.utils import DownloadError
 
 
 _RATE_ERROR = 'Maximum total download speed must be a nonnegative Mbps value with at most two decimal places'
 _UNSUPPORTED = 'Unsupported media transfer under the total download bandwidth limit; select a native HTTP, HLS, DASH, or ISM format or set the limit to Unlimited'
+_MEASURED_READ_BYTES = 8 * 1024
 
 
 def canonical_mbps(value):
@@ -119,10 +122,12 @@ class SharedBandwidth:
 
 
 class _MediaResponse:
-    def __init__(self, response, controller, download_id):
+    def __init__(self, response, controller, download_id, record_bytes=None):
         self.response = response
         self.controller = controller
         self.download_id = download_id
+        self.record_bytes = record_bytes
+        self.observed_bytes = 0
 
     def __getattr__(self, name):
         return getattr(self.response, name)
@@ -132,6 +137,19 @@ class _MediaResponse:
 
     def __exit__(self, *args):
         self.response.close()
+
+    def _record_partial_read(self, exc):
+        source = exc.cause or exc.__cause__
+        # urllib can report bytes from this read. Curl-cffi and urllib3
+        # report cumulative counts that include previously observed bytes.
+        if any(isinstance(error, HttpIncompleteRead) and isinstance(error.partial, bytes)
+               for error in (source, *getattr(source, 'args', ()))):
+            count = exc.partial
+        else:
+            count = max(0, exc.partial - self.observed_bytes)
+        if count:
+            self.observed_bytes += count
+            self.record_bytes(count)
 
     def read(self, size=-1):
         if size == 0:
@@ -147,10 +165,22 @@ class _MediaResponse:
         remaining = size
         deadline = self.controller.clock() + 0.1
         while remaining:
-            allowance, generation = self.controller.take(self.download_id, remaining)
+            # Unlimited yt-dlp reads can otherwise buffer multiple MiB. Keep
+            # an observation small enough to finish in a sampling interval
+            # at the warning threshold, even if progress reporting is quiet.
+            requested = min(remaining, _MEASURED_READ_BYTES) if self.record_bytes else remaining
+            allowance, generation = self.controller.take(self.download_id, requested)
             # If a network read raises, retain its reservation: partial bytes
             # may have arrived before the error and must still count.
-            data = self.response.read(allowance)
+            try:
+                data = self.response.read(allowance)
+            except IncompleteRead as exc:
+                if self.record_bytes:
+                    self._record_partial_read(exc)
+                raise
+            if self.record_bytes and data:
+                self.observed_bytes += len(data)
+                self.record_bytes(len(data))
             self.controller.refund(allowance - len(data), generation)
             parts.append(data)
             remaining -= len(data)
@@ -253,10 +283,10 @@ _original_external = ExternalFD.real_download
 
 
 @functools.wraps(_original_download)
-def _download(self, *args, **kwargs):
+def _download(self, filename, info_dict, subtitle=False):
     state = getattr(self.ydl, '_vdl_bandwidth', None)
     if state is None:
-        return _original_download(self, *args, **kwargs)
+        return _original_download(self, filename, info_dict, subtitle)
     controller, download_id = state
     # Unknown transports keep their existing Unlimited behavior. Under a cap,
     # trust only readers whose payload boundary we explicitly account for.
@@ -273,11 +303,26 @@ def _download(self, *args, **kwargs):
                 raise DownloadError(_UNSUPPORTED)
         self.add_progress_hook(check_unsupported)
     controller.check(download_id)
+    scope = self.ydl._vdl_watchdog_scope
+    previous_transport = getattr(scope, 'transport', None)
+    if not subtitle and not self.params.get('test'):
+        scope.transport = self
+        if not native:
+            _disable_measurement(self.ydl)
     self.ydl._vdl_media_depth += 1
     try:
-        return _original_download(self, *args, **kwargs)
+        return _original_download(self, filename, info_dict, subtitle)
     finally:
         self.ydl._vdl_media_depth -= 1
+        scope.transport = previous_transport
+
+
+def _disable_measurement(ydl):
+    if ydl._vdl_watchdog is not None:
+        # A mixed transfer has no complete rate if one of its components
+        # uses a transport whose payload bytes are unavailable.
+        ydl._vdl_watchdog_unavailable = True
+        ydl._vdl_watchdog.stop()
 
 
 @functools.wraps(_original_external)
@@ -288,6 +333,8 @@ def _external_download(self, *args, **kwargs):
         controller.check(download_id)
         if controller.rate:
             raise DownloadError(_UNSUPPORTED)
+        if getattr(self.ydl._vdl_watchdog_scope, 'transport', None) is not None:
+            _disable_measurement(self.ydl)
         # HLS can delegate directly to real_download after reading its manifest.
         # Guard the external entry itself as well as FileDownloader.download.
         self._call_downloader = _guard_external(self._call_downloader, controller, download_id)
@@ -299,18 +346,30 @@ FileDownloader.download = _download
 ExternalFD.real_download = _external_download
 
 
-def govern_download(ydl, controller, download_id):
+def govern_download(ydl, controller, download_id, *, watchdog=None):
     # Test doubles that never open sockets do not implement the transport API.
     if not hasattr(ydl, 'urlopen'):
         return
     ydl._vdl_bandwidth = (controller, download_id)
     ydl._vdl_media_depth = 0
+    scope = ydl._vdl_watchdog_scope = threading.local()
+    ydl._vdl_watchdog = watchdog
+    ydl._vdl_watchdog_unavailable = False
     original_urlopen = ydl.urlopen
 
     def urlopen(*args, **kwargs):
+        record_bytes = None
+        transport = getattr(scope, 'transport', None)
+        if watchdog is not None and transport is not None and not ydl._vdl_watchdog_unavailable:
+            # Start before the request can block. Native fragmented formats
+            # fetch their actual fragment payloads through HttpFD. Their
+            # manifest and key requests affect the transfer time only.
+            watchdog.start()
+            if isinstance(transport, HttpFD):
+                record_bytes = watchdog.record_bytes
         response = original_urlopen(*args, **kwargs)
         if ydl._vdl_media_depth:
-            return _MediaResponse(response, controller, download_id)
+            return _MediaResponse(response, controller, download_id, record_bytes)
         return response
 
     ydl.urlopen = urlopen
@@ -342,3 +401,39 @@ def govern_download(ydl, controller, download_id):
     select_transport()
     ydl.process_info = with_transport_selection(ydl.process_info)
     ydl.dl = with_transport_selection(ydl.dl)
+    if watchdog is not None:
+        in_process_info = False
+        process_info, dl, run_pp = ydl.process_info, ydl.dl, ydl.run_pp
+
+        def finish_transfer():
+            watchdog.stop()
+            ydl._vdl_watchdog_unavailable = False
+
+        @functools.wraps(process_info)
+        def process_with_measurement(*args, **kwargs):
+            nonlocal in_process_info
+            in_process_info = True
+            try:
+                return process_info(*args, **kwargs)
+            finally:
+                in_process_info = False
+                finish_transfer()
+
+        @functools.wraps(dl)
+        def download_with_measurement(*args, **kwargs):
+            try:
+                return dl(*args, **kwargs)
+            finally:
+                if not in_process_info:
+                    finish_transfer()
+
+        @functools.wraps(run_pp)
+        def stop_before_postprocessing(*args, **kwargs):
+            watchdog.stop()
+            return run_pp(*args, **kwargs)
+
+        # A single process_info can download separate audio and video streams
+        # before running any postprocessor. Keep their media samples together.
+        ydl.process_info = process_with_measurement
+        ydl.dl = download_with_measurement
+        ydl.run_pp = stop_before_postprocessing

@@ -99,6 +99,18 @@ timing-sensitive tests their normal execution budget. If a browser latency
 check fails during concurrent local runs, rerun that check by itself with the
 same thresholds.
 
+If slow temporary storage delays the SQLite-heavy asset-queue tests, rerun
+the native unit gate with `TMPDIR` on tmpfs. On Linux, use `/dev/shm` if
+it is writable and has enough free space. Select the Python 3.12 interpreter
+with the project dependencies installed.
+
+```bash
+TMPDIR=/dev/shm VDL_PYTHON="$PWD/.venv/bin/python" ./tests/run-all.sh --unit
+```
+
+The [Bug 0108 verification](../BUGS/bug-0108-playwright-library-search-reorders-typed-characters.md#test-fix)
+used tmpfs and passed the same 90% coverage gate.
+
 ## Commands
 
 The existing fast command remains supported:

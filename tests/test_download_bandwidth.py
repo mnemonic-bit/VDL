@@ -1,4 +1,5 @@
 import io
+from http.client import IncompleteRead as HttpIncompleteRead
 import os
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from yt_dlp.downloader.external import FFmpegFD
 from yt_dlp.downloader import get_suitable_downloader
 from yt_dlp.downloader.hls import HlsFD
 from yt_dlp.networking import Response
+from yt_dlp.networking.exceptions import IncompleteRead
 from yt_dlp.utils import DownloadError, Popen
 
 import vdl
@@ -47,6 +49,41 @@ class SharedBandwidthTest(unittest.TestCase):
         retry = _MediaResponse(io.BytesIO(b'x' * 100), controller, 'one')
         retry.read(1000)
         self.assertLess(controller.tokens, 124950)
+
+    def test_watchdog_counts_partial_read_and_bytes_received_again_on_retry(self):
+        controller = SharedBandwidth()
+        for error in (IncompleteRead(partial=14),
+                      IncompleteRead(partial=6, cause=HttpIncompleteRead(b'abcdef'))):
+            with self.subTest(error=error):
+                response = mock.Mock()
+                response.read.side_effect = [b'abcdefgh', error]
+                received = mock.Mock()
+                reader = _MediaResponse(response, controller, 'one', received)
+                self.assertEqual(reader.read(8), b'abcdefgh')
+                with self.assertRaises(IncompleteRead):
+                    reader.read(8)
+                retry = _MediaResponse(io.BytesIO(b'abcdefgh'), controller, 'one', received)
+                self.assertEqual(retry.read(8), b'abcdefgh')
+                self.assertEqual(received.call_args_list, [mock.call(8), mock.call(6), mock.call(8)])
+
+    def test_watchdog_observes_bytes_before_a_large_unlimited_read_returns(self):
+        received = []
+        requests = []
+
+        def read(size):
+            # The next low-level read begins after its predecessor's bytes
+            # have been observed, while the overall request is still in flight.
+            self.assertEqual(received, requests)
+            self.assertLessEqual(size, 10 * 1024)
+            if len(requests) == 2:
+                return b''
+            requests.append(size)
+            return b'x' * size
+
+        controller = SharedBandwidth(clock=lambda: 0)
+        reader = _MediaResponse(mock.Mock(read=read), controller, 'one', received.append)
+        self.assertEqual(reader.read(1024 * 1024), b'x' * sum(received))
+        self.assertEqual(len(received), 2)
 
     def test_waiting_readers_get_fifo_turns_and_can_use_idle_capacity(self):
         now = [0.0]
@@ -251,6 +288,28 @@ class SharedBandwidthTest(unittest.TestCase):
 
 
 class NativeMediaBandwidthTest(AppCase):
+    def test_watchdog_counts_fragment_payloads_without_counting_manifest(self):
+        payload = b'fragment-data'
+        with open(os.path.join(self.temp_dir.name, 'fragment.ts'), 'wb') as output:
+            output.write(payload)
+        with open(os.path.join(self.temp_dir.name, 'fixture.m3u8'), 'w') as output:
+            output.write('#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfragment.ts\n#EXT-X-ENDLIST\n')
+        controller = SharedBandwidth()
+        with fixture_server(self.temp_dir.name) as server:
+            for rate in ('0', '1'):
+                with self.subTest(rate=rate), yt_dlp.YoutubeDL({'quiet': True, 'noprogress': True}) as ydl:
+                    watchdog = mock.Mock()
+                    controller.configure(rate)
+                    govern_download(ydl, controller, rate, watchdog=watchdog)
+                    destination = os.path.join(self.download_dir, rate + '.mp4')
+                    success, _ = ydl.dl(destination, {
+                        'url': server.base_url + '/fixture.m3u8', 'protocol': 'm3u8_native',
+                        'ext': 'mp4', 'id': rate, 'title': 'fixture',
+                    })
+                    self.assertTrue(success)
+                    watchdog.record_bytes.assert_called_once_with(len(payload))
+                    watchdog.stop.assert_called_once()
+
     def test_reported_rates_transfer_with_slow_application_progress(self):
         payload = b'x' * (8 * 1024 * 1024)
         with open(os.path.join(self.temp_dir.name, 'rates.mp4'), 'wb') as output:
@@ -386,6 +445,7 @@ class NativeMediaBandwidthTest(AppCase):
         controller = SharedBandwidth()
         controller.configure('0.8')  # 100 kB/s across both clients
         delivered = []
+        watchdogs = {}
         original_read = _MediaResponse.read
         lock = threading.Lock()
         errors = []
@@ -401,7 +461,8 @@ class NativeMediaBandwidthTest(AppCase):
         def download(name, protocol, output):
             try:
                 with yt_dlp.YoutubeDL({'quiet': True, 'noprogress': True}) as ydl:
-                    govern_download(ydl, controller, output)
+                    watchdog = watchdogs[output] = mock.Mock()
+                    govern_download(ydl, controller, output, watchdog=watchdog)
                     info = {
                         'url': server.base_url + '/' + name, 'protocol': protocol,
                         'ext': 'mp4', 'id': output, 'title': output,
@@ -435,6 +496,11 @@ class NativeMediaBandwidthTest(AppCase):
         self.assertEqual(os.path.getsize(os.path.join(self.download_dir, 'http.mp4')), 90000)
         self.assertEqual(os.path.getsize(os.path.join(self.download_dir, 'hls.mp4')), 180000)
         self.assertEqual(os.path.getsize(os.path.join(self.download_dir, 'dash.mp4')), 180000)
+        for output, expected in (('http.mp4', 90000), ('hls.mp4', 180000), ('dash.mp4', 180000)):
+            self.assertEqual(
+                sum(call.args[0] for call in watchdogs[output].record_bytes.call_args_list),
+                expected,
+            )
 
     def test_resumed_http_counts_only_new_bytes_and_a_retry_spends_again(self):
         payload = b'x' * 90000
@@ -445,6 +511,7 @@ class NativeMediaBandwidthTest(AppCase):
             partial.write(payload[:30000])
         controller = SharedBandwidth()
         controller.configure('1')
+        watchdog = mock.Mock()
         received = []
         original_read = _MediaResponse.read
 
@@ -457,7 +524,7 @@ class NativeMediaBandwidthTest(AppCase):
         with fixture_server(self.temp_dir.name) as server, mock.patch.object(_MediaResponse, 'read', count_read):
             for attempt in range(2):
                 with yt_dlp.YoutubeDL({'quiet': True, 'noprogress': True}) as ydl:
-                    govern_download(ydl, controller, 'resumed-job')
+                    govern_download(ydl, controller, 'resumed-job', watchdog=watchdog)
                     success, _ = ydl.dl(destination, {
                         'url': server.base_url + '/resume.mp4', 'protocol': 'http',
                         'ext': 'mp4', 'id': 'resumed-job', 'title': 'fixture',
@@ -465,8 +532,10 @@ class NativeMediaBandwidthTest(AppCase):
                     self.assertTrue(success)
                 if attempt == 0:
                     self.assertEqual(sum(received), 60000)
+                    self.assertEqual(sum(call.args[0] for call in watchdog.record_bytes.call_args_list), 60000)
                     os.remove(destination)
             self.assertEqual(sum(received), 150000)
+            self.assertEqual(sum(call.args[0] for call in watchdog.record_bytes.call_args_list), 150000)
             self.assertTrue(any(start == 30000 for _path, start, _end in
                                 FixtureHandler.range_requests))
         with open(destination, 'rb') as output:

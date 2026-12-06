@@ -23,6 +23,18 @@ async function submitUrl(page, url, options = {}) {
     return (await response.json()).id;
 }
 
+async function serveMeasuredSpeeds(page, measurements) {
+    await page.route('**/api/current-downloads', async route => {
+        const response = await route.fetch();
+        const rows = await response.json();
+        for (const row of rows) {
+            const measurement = measurements.get(row.id);
+            if (measurement) Object.assign(row, measurement);
+        }
+        await route.fulfill({ response, json: rows });
+    });
+}
+
 test.beforeEach(async ({ page }) => reset(page));
 test.setTimeout(20_000);
 
@@ -162,6 +174,122 @@ test('independent pointer and keyboard toggles keep long titles and actions on o
     await expect(firstButton).toHaveAttribute('aria-expanded', 'true');
     await expect(details).toBeVisible();
     await expect(secondButton).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('slow download hint follows live measured speed through disclosure and reload', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await holdDownloads(page);
+    const id = await submitUrl(page, 'https://fixture.invalid/slow', { title: 'A slow download with a long title' });
+    await expect.poll(async () => (await currentDownload(page, id))?.progress).toBe('Waiting for media');
+    const healthyId = 'healthy-download';
+    const measurements = new Map([
+        [id, { measured_speed: null, slow_download: false }],
+        [healthyId, { measured_speed: 2048, slow_download: false }],
+    ]);
+    await serveMeasuredSpeeds(page, measurements);
+    await seed(page, { id, status: 'downloading', speed: 512000 });
+    await seed(page, { id: healthyId, status: 'downloading', speed: 1024000 });
+    await openCurrent(page);
+    const drawer = page.locator('#currentDownloadsDrawer');
+    const row = rowFor(page, id);
+    const healthy = rowFor(page, healthyId);
+    const warning = row.getByRole('button', { name: 'Slow download', exact: true });
+    const hint = row.getByRole('tooltip');
+    const summary = row.locator('.download-summary-row');
+    const healthySummary = healthy.locator('.download-summary-row');
+    const more = row.getByRole('button', { name: 'More actions' });
+    await expect(summary).not.toContainText('Speed:');
+    await expect(healthySummary).toContainText('Speed: 2 KB/s');
+    await expect(healthy.getByRole('button', { name: 'Slow download' })).toHaveCount(0);
+
+    await pauseButton(row).evaluate(button => { window.currentPrimary = button; });
+    measurements.set(id, { measured_speed: 24, slow_download: true });
+    // The fixture sends the usual SSE invalidation while transfer progress stays unchanged.
+    await seed(page, { id, status: 'downloading' });
+    await expect(summary).toContainText('Speed: 24 B/s');
+    expect(await pauseButton(row).evaluate(button => button === window.currentPrimary)).toBe(true);
+
+    for (const expanded of [true, false]) {
+        await expect(disclosure(row)).toHaveAttribute('aria-expanded', String(expanded));
+        const [warningBox, pauseBox, menuBox] = await Promise.all([
+            warning.boundingBox(), pauseButton(row).boundingBox(), more.boundingBox(),
+        ]);
+        expect(warningBox.x + warningBox.width).toBeLessThanOrEqual(pauseBox.x);
+        expect(pauseBox.x + pauseBox.width).toBeLessThanOrEqual(menuBox.x);
+        expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(320);
+        await expect(warning.locator('use')).toHaveAttribute('href', '#i-warning');
+        if (expanded) await disclosure(row).click();
+    }
+
+    await warning.hover();
+    await expect(hint).toHaveText('Average download speed over the past 5 minutes — 24 B/s');
+    await expect(warning).toHaveAccessibleDescription('Average download speed over the past 5 minutes — 24 B/s');
+    await drawer.getByRole('heading', { name: 'Current Downloads' }).hover();
+    await expect(hint).toBeHidden();
+    await disclosure(row).focus();
+    await page.keyboard.press('Tab');
+    await expect(warning).toBeFocused();
+    await expect(hint).toBeVisible();
+    await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
+    await page.keyboard.press('Escape');
+    await expect(hint).toBeHidden();
+    await expect(warning).toBeFocused();
+    await expect(drawer).toBeVisible();
+
+    await page.keyboard.press('Enter');
+    await expect(hint).toBeVisible();
+    measurements.set(id, { measured_speed: 0, slow_download: true });
+    await seed(page, { id, status: 'downloading' });
+    await expect(hint).toHaveText('Average download speed over the past 5 minutes — 0 B/s');
+    await expect(summary).toContainText('Speed: 0 B/s');
+    await expect(warning).toBeFocused();
+    await more.click();
+    await expect(row.getByRole('button', { name: 'Open URL' })).toBeVisible();
+    await more.click();
+
+    await closeCurrent(page);
+    await openCurrent(page);
+    await expect(warning).toBeVisible();
+    await expect(hint).toBeHidden();
+    await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
+    await page.reload();
+    await openCurrent(page);
+    await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'true');
+    await expect(summary).toContainText('Speed: 0 B/s');
+
+    await disclosure(row).focus();
+    await page.keyboard.press('Tab');
+    await expect(hint).toBeVisible();
+    measurements.set(id, { measured_speed: 1024, slow_download: false });
+    measurements.set(healthyId, { measured_speed: 4096, slow_download: false });
+    await seed(page, { id, status: 'downloading' });
+    await expect(warning).toHaveCount(0);
+    await expect(hint).toBeHidden();
+    await expect(disclosure(row)).toBeFocused();
+    await expect(summary).toContainText('Speed: 1 KB/s');
+    await expect(healthySummary).toContainText('Speed: 4 KB/s');
+});
+
+test.describe('touch input', () => {
+    test.use({ hasTouch: true, viewport: { width: 320, height: 720 } });
+
+    test('tapping the slow download warning toggles its hint only', async ({ page }) => {
+        const id = 'slow-touch-download';
+        await serveMeasuredSpeeds(page, new Map([[id, { measured_speed: 0, slow_download: true }]]));
+        await seed(page, { id, status: 'starting', progress: 'Waiting for media' });
+        await openCurrent(page);
+        const row = rowFor(page, id);
+        const warning = row.getByRole('button', { name: 'Slow download' });
+        const hint = row.getByRole('tooltip');
+        await disclosure(row).tap();
+        await warning.tap();
+        await expect(hint).toHaveText('Average download speed over the past 5 minutes — 0 B/s');
+        await warning.tap();
+        await expect(hint).toBeHidden();
+        await expect(disclosure(row)).toHaveAttribute('aria-expanded', 'false');
+        await row.getByRole('button', { name: 'More actions' }).tap();
+        await expect(row.getByRole('button', { name: 'Copy URL' })).toBeVisible();
+    });
 });
 
 test('Current rows omit favorite and tag controls while Library retains their saved values', async ({ page }) => {

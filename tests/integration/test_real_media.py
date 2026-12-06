@@ -1,4 +1,5 @@
 import os
+import queue
 import resource
 import shutil
 import subprocess
@@ -10,7 +11,8 @@ from unittest import mock
 import yt_dlp
 
 import vdl
-from download_bandwidth import govern_download
+from download_bandwidth import _MediaResponse, govern_download
+from download_watchdog import DownloadSpeedWindow
 from tests.support.app_case import AppCase
 from tests.support.fixture_server import FixtureHandler, fixture_server
 from tests.support.media_factory import generate_media, require_media_tools, run, streams
@@ -305,6 +307,79 @@ class RealMediaIntegrationTest(AppCase):
             vdl.background_download(url, download_id)
             self.assertEqual(vdl.db_get_download(download_id)["status"], "finished")
         self.assertTrue(any(start > 0 for _path, start, _end in FixtureHandler.range_requests))
+
+    def test_native_download_speed_updates_while_normal_progress_is_silent(self):
+        # Hold a real HTTP transfer on either side of its first payload read so
+        # the watchdog can publish before yt-dlp emits any transfer progress.
+        with fixture_server(self.temp_dir.name) as server:
+            for rate in ('0', '10'):
+                with self.subTest(rate=rate):
+                    download_id = self.insert('watchdog-' + rate, server.base_url + '/combined.mp4')
+                    vdl.db_set_preferences({'max_total_download_mbps': rate})
+                    ticks = queue.Queue()
+                    received = queue.Queue()
+                    reading = threading.Event()
+                    allow_read = threading.Event()
+                    allow_progress = threading.Event()
+                    now = 0
+                    original_read = _MediaResponse.read
+
+                    def hold_first_read(response, size=-1):
+                        if reading.is_set():
+                            return original_read(response, size)
+                        reading.set()
+                        if not allow_read.wait(10):
+                            raise TimeoutError('First media read was not released')
+                        data = original_read(response, size)
+                        received.put(len(data))
+                        if not allow_progress.wait(10):
+                            raise TimeoutError('Media progress was not released')
+                        return data
+
+                    def schedule(_delay, callback, window):
+                        ticks.put((callback, window))
+                        return mock.Mock()
+
+                    def sample_at(seconds):
+                        nonlocal now
+                        now = seconds
+                        callback, window = ticks.get(timeout=5)
+                        callback(window)
+                        rows = self.client.get('/api/current-downloads').get_json()
+                        return next(row for row in rows if row['id'] == download_id)
+
+                    with (mock.patch.object(_MediaResponse, 'read', hold_first_read),
+                          mock.patch.object(vdl, 'DownloadSpeedWindow',
+                                            side_effect=lambda *args, **kwargs: DownloadSpeedWindow(clock=lambda: now)),
+                          mock.patch.object(vdl, '_schedule_download_speed_check', schedule)):
+                        worker = threading.Thread(target=vdl.background_download,
+                                                  args=(server.base_url + '/combined.mp4', download_id))
+                        worker.start()
+                        try:
+                            self.assertTrue(reading.wait(5))
+                            stream = self.authenticated_client().get('/api/events', buffered=False)
+                            with stream:
+                                messages = iter(stream.response)
+                                self.assertEqual(next(messages), b'event: ready\ndata: {}\n\n')
+                                row = sample_at(300)
+                                self.assertEqual(row['measured_speed'], 0)
+                                self.assertTrue(row['slow_download'])
+                                self.assertEqual(
+                                    next(messages).decode(),
+                                    f'event: change\ndata: {{"reason": "update", "id": "{download_id}"}}\n\n',
+                                )
+                                allow_read.set()
+                                count = received.get(timeout=5)
+                                self.assertGreater(count, 0)
+                                row = sample_at(310)
+                                self.assertAlmostEqual(row['measured_speed'], count / 300)
+                                self.assertTrue(row['slow_download'])
+                        finally:
+                            allow_read.set()
+                            allow_progress.set()
+                            worker.join(10)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(vdl.db_get_download(download_id)['status'], 'finished')
 
     def test_pause_and_start_resume_partial_http_transfer_in_the_same_attempt(self):
         slow_dir = os.path.join(self.temp_dir.name, 'slow')

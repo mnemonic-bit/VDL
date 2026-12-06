@@ -628,11 +628,15 @@
             ]
         },
         "download-bandwidth": {
-            "summary": "Aggregate native transport budget, external process guards, live settings, and resumed bytes.",
+            "summary": "Aggregate native transport budget, rolling download speed, external process guards, live settings, and resumed bytes.",
             "source_hints": [
                 {
                     "path": "download_bandwidth.py",
                     "scope": "SharedBandwidth and govern_download transport adapters"
+                },
+                {
+                    "path": "download_watchdog.py",
+                    "scope": "DownloadSpeedWindow rolling transfer speed and slow-download warning"
                 },
                 {
                     "path": "vdl.py",
@@ -641,7 +645,8 @@
             ],
             "tests": {
                 "python": [
-                    "tests/test_download_bandwidth.py"
+                    "tests/test_download_bandwidth.py",
+                    "tests/test_download_watchdog.py"
                 ],
                 "node": [],
                 "browser": [

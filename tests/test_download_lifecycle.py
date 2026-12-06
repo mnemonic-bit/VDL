@@ -5,11 +5,72 @@ from pathlib import Path
 from unittest import mock
 
 import vdl
+from download_watchdog import DownloadSpeedWindow
 from tests.support.app_case import AppCase
 from tests.support.fake_ytdlp import FakeYoutubeDL
 
 
 class DownloadLifecycleTest(AppCase):
+    def test_current_download_speed_is_per_transfer_and_resets_after_pause(self):
+        first_id = self.insert('watchdog-1')
+        second_id = self.insert('watchdog-2')
+        first = vdl._MediaTransferWatchdog(first_id)
+        second = vdl._MediaTransferWatchdog(second_id)
+        self.addCleanup(first.stop)
+        self.addCleanup(second.stop)
+        now = 0
+
+        def speed(download_id):
+            rows = {row['id']: row for row in self.client.get('/api/current-downloads').json}
+            entry = rows[download_id]
+            return entry['measured_speed'], entry['slow_download']
+
+        def progress(download_id, instantaneous):
+            vdl.progress_hook({
+                'status': 'downloading', 'downloaded_bytes': 40000, 'speed': instantaneous,
+            }, download_id)
+
+        with (
+            mock.patch.object(vdl, 'DownloadSpeedWindow', side_effect=lambda **_: DownloadSpeedWindow(clock=lambda: now)),
+            mock.patch.object(vdl, '_schedule_download_speed_check') as schedule,
+        ):
+            self.assertEqual(speed(first_id), (None, False))
+            first.start()
+            second.start()
+            self.assertEqual(schedule.call_args.args[0], 10)
+            former_window = first.window
+            first.record_bytes(240)
+            second.record_bytes(20480)
+            progress(first_id, 200000)
+            progress(second_id, 3)
+            now = 10
+            first.check(former_window)
+            second.check(second.window)
+            self.assertEqual(speed(first_id), (24, False))
+            self.assertEqual(speed(second_id), (2048, False))
+
+            now = 300
+            first.check(former_window)
+            self.assertEqual(speed(first_id), (0.8, True))
+            vdl.request_pause(first_id)
+            self.addCleanup(vdl.clear_pause, first_id)
+            self.assertEqual(speed(first_id), (None, False))
+            schedule.return_value.cancel.assert_called()
+            vdl.clear_pause(first_id)
+            resumed_window = first.window
+            self.assertIsNot(resumed_window, former_window)
+
+            now = 310
+            first.check(former_window)
+            self.assertEqual(speed(first_id), (None, False))
+            first.check(resumed_window)
+            self.assertEqual(speed(first_id), (0, False))
+            first.stop(final=True)
+            first.start()
+            self.assertEqual(speed(first_id), (None, False))
+            first.check(resumed_window)
+            self.assertEqual(speed(first_id), (None, False))
+
     def test_resume_adopts_legacy_partial_from_original_directory(self):
         download_id = self.insert('legacy-resume')
         part = Path(self.download_dir, f'fixture_{download_id}.mp4.part')

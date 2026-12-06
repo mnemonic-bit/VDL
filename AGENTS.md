@@ -19,7 +19,7 @@ search.
 
 | Task | Start here |
 |---|---|
-| Bug reports | [Bug index](BUGS/BUG-INDEX.md) |
+| Find or write a bug report | [Bug index](BUGS/BUG-INDEX.md) and [CI evidence for bug reports](BUGS/BUG-INDEX.md#ci-evidence-for-bug-reports) |
 | HTTP routes | Search for the route path in [vdl.py](vdl.py). |
 | Current Downloads layout, disclosure, or temporary submissions | Read [Feature 0071](FEATURES/feature-0071-collapsible-current-downloads.md). Find `renderCurrentDownloadRows`, `renderCurrentDownloadRow`, `renderDownloadSubmissionRow`, and `finishDownloadSubmission` in [static/app.js](static/app.js). |
 | Pending feedback, mutation responses, or collection reconciliation | Read the affected adapter and shared contracts in the [immediate-feedback architecture](ARCHITECTURE/immediate-feedback-for-server-backed-interactions.md) and [Feature 0051](FEATURES/feature-0051-immediate-feedback-for-server-backed-interactions.md). For download rows, start with [Download command acceptance and worker ownership](ARCHITECTURE/immediate-feedback-for-server-backed-interactions.md#download-command-acceptance-and-worker-ownership) or [New-download acceptance](ARCHITECTURE/immediate-feedback-for-server-backed-interactions.md#new-download-acceptance), then follow the sections for upload or removal if affected. |

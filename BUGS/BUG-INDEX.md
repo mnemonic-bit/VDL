@@ -1,5 +1,19 @@
 # Known Bugs
 
+## CI evidence for bug reports
+
+When reporting a GitHub Actions failure, link the run and failing job.
+Record the run ID, attempt number, tested commit SHA, job name, and shard
+if applicable. Include the failing command, the test name or failing step,
+and the expected and observed results.
+
+Link the diagnostics artifact. For Playwright failures, preserve the trace
+and error context. If investigators lack artifact access, attach a redacted
+excerpt that shows the failing assertion and the relevant events. Record
+which identifiers or artifacts are unavailable.
+
+## Issue summaries
+
 Issues 1-8 were found during a container review on 2026-09-06 and rechecked on
 2026-09-07. Issues 9-13 were found during that recheck. Their valuable
 reproductions now live in the permanent deterministic suite under `tests/`;
@@ -572,6 +586,10 @@ for the input transition, types one key at a time, and checks the idle
 deadline with a paused clock. The hosted cause and fix verification remain
 open.
 
+Issue 109 tracks a shared paused-clock setup for Playwright tests that
+assert exact debounce deadlines. Bugs 56 and 108 recorded the risk of
+elapsed time advancing between explicit clock steps.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -682,6 +700,7 @@ open.
 - [Bug 0106 — Playwright checks download queue state before asynchronous dispatch](bug-0106-playwright-checks-download-queue-before-dispatch.md)
 - [Bug 0107 — Playwright removes an entry before its asynchronous rename commits](bug-0107-playwright-removes-entry-before-rename-commits.md)
 - [Bug 0108 — Playwright Library Search reorders typed characters in GitHub Actions](bug-0108-playwright-library-search-reorders-typed-characters.md)
+- [Bug 0109 — Playwright debounce tests can cross exact deadlines while the clock runs](bug-0109-playwright-debounce-tests-can-cross-exact-deadlines.md)
 
 ## Accepted UI decisions
 
