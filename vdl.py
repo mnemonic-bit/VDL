@@ -334,11 +334,21 @@ def require_authenticated_user():
             and user['password_hash'] is not None
             and session.get('session_version') == user['session_version']):
         g.current_user = user
+        if request.path.startswith('/api/'):
+            page_session = request.headers.get('X-VDL-Page-Session')
+            if page_session is not None and page_session != _page_session():
+                response = jsonify(error='The browser session changed.')
+                response.headers['X-VDL-Session-Changed'] = '1'
+                response.headers['Cache-Control'] = 'no-store'
+                return response, 409
         return None
 
-    session.clear()
     if request.path.startswith('/api/'):
+        # A late response from an old page must not expire a newer login cookie.
+        if request.headers.get('X-VDL-Page-Session') is None:
+            session.clear()
         return jsonify({"error": "Authentication required"}), 401
+    session.clear()
     return redirect(url_for('login'))
 
 
@@ -361,6 +371,16 @@ def companion_response_headers(response):
     return response
 
 
+@app.after_request
+def render_logout_failure(response):
+    if (request.endpoint == 'logout' and response.status_code >= 400
+            and request.accept_mimetypes['text/html'] > request.accept_mimetypes['application/json']):
+        response.set_data(render_template('login.html', ui_version=APP_VERSION, session_check=True))
+        response.content_type = 'text/html; charset=utf-8'
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 def admin_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -375,6 +395,13 @@ def _start_user_session(user):
     session['user_id'] = user['id']
     session['session_version'] = user['session_version']
     session['asset_session_id'] = secrets.token_hex(16)
+
+
+def _page_session():
+    # Bind an open page to the cookie session that rendered it. The digest
+    # conveys no authority and keeps the underlying session identifier private.
+    owner = session.get('asset_session_id')
+    return hashlib.sha256(f'vdl page:{owner}'.encode()).hexdigest() if owner else None
 
 # ---------------------------------------------------------------------------
 # Event bus (server -> browser push)
@@ -9367,6 +9394,9 @@ def login():
 
 @app.route('/logout', methods=['POST'])
 def logout():
+    page_session = request.form.get('page_session')
+    if page_session is not None and page_session != _page_session():
+        return redirect(url_for('index'), code=303)
     _get_asset_queue().clear_owner(_asset_demand_owner())
     _release_playback_sessions_for_user(session.get('user_id'))
     session.clear()
@@ -9375,10 +9405,12 @@ def logout():
 
 @app.route('/')
 def index():
+    _asset_demand_owner()
     response = app.make_response(render_template(
         'index.html',
         ui_version=APP_VERSION,
         current_user=_public_user(g.current_user),
+        page_session=_page_session(),
         is_admin='admin' in g.current_user['roles'],
     ))
     response.headers['Cache-Control'] = 'no-store'

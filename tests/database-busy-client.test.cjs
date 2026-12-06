@@ -33,10 +33,18 @@ function harness(replies, { onDelay = () => {} } = {}) {
             return reply;
         },
         setTimeout: (callback, delay) => { delays.push(delay); onDelay(); callback(); },
-        resetPlayerListening: () => listeningResets.push(true),
-        resetTagSession: () => tagResets.push(true),
+        reconcileChangedSession: url => {
+            tagResets.push(true);
+            listeningResets.push(true);
+            redirects.push(url);
+        },
         tagCapabilities: null,
         tagSessionEpoch: 0,
+        pageSession: 'test-page-session',
+        pageSessionClosed: false,
+        sessionRequests: new AbortController(),
+        Headers,
+        AbortSignal,
         DOMException,
         Date,
     });
@@ -82,7 +90,8 @@ test('mutation requests are never replayed after a database busy response', asyn
         const client = harness([busy()]);
         assert.equal((await client.apiFetch('/api/action', options)).status, 503);
         assert.equal(client.requests.length, 1);
-        assert.equal(client.requests[0].options, options);
+        assert.equal(client.requests[0].options.method, method);
+        assert.equal(client.requests[0].options.body, options.body);
         assert.deepEqual(client.delays, []);
     }
 });

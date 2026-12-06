@@ -1,7 +1,7 @@
 # Authentication epoch and form lifecycle
 
 **Source:** Remaining Feature 0051 rollout item\
-**Status:** Proposed; not implemented for the remaining action adapters\
+**Status:** Implemented in VDL `1.5.0`\
 **Last refined:** 2026-11-08\
 **Extends:** [Feature 0051](feature-0051-immediate-feedback-for-server-backed-interactions.md), [Feature 0023, Authentication and users](feature-0023-require-authentication-and-manage-users.md)\
 **Rollout:** [Shared requirements and inventory](../ARCHITECTURE/feature-0051-rollout.md#shared-requirements-for-the-remaining-specs)
@@ -67,6 +67,14 @@ Use existing release/cleanup semantics; local abort is not confirmed release.
 Companion extension requests remain a separate authenticated client. The page
 epoch does not revoke an extension credential or make extension commands
 receipt-capable; explicit connection revocation has its own feature spec.
+
+## Implementation
+
+The rendered page binds its requests and sign-out form to the cookie session
+that served it. The server checks the binding in addition to authenticating and
+authorizing the request. A mismatch fences the old page and opens a fresh page
+under the current session. A tab notification prompts a server check without
+carrying account state. The signed cookie continues to carry authentication.
 
 ## Acceptance criteria
 

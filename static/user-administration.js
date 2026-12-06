@@ -42,7 +42,7 @@
                 }
                 const reply = await options.transport(request);
                 if (capturedEpoch !== epoch) return { status: 401, body: null };
-                if ([401, 403].includes(reply?.status)) { reset(); options.onAuthLoss?.(); return { status: 403, body: null }; }
+                if ([401, 403].includes(reply?.status)) { reset(); options.onAuthLoss?.(reply.status === 403); return { status: 403, body: null }; }
                 const body = reply?.body;
                 if (reply?.status === 404 && body?.error === 'Unknown user' && /^\/api\/users\/\d+$/.test(request.url)) {
                     const id = Number(request.url.split('/').pop()), target = `user:${id}`;
@@ -167,7 +167,7 @@
                         method: kind === 'user.create' ? 'POST' : kind === 'user.remove' ? 'DELETE' : 'PATCH',
                         ...(kind === 'user.remove' ? {} : { body: { ...nonsecret, ...(operation.password === undefined ? {} : { password: operation.password }) } }) });
                     if (!current()) return;
-                    if ([401, 403].includes(reply?.status)) { reset(); options.onAuthLoss?.(); return; }
+                    if ([401, 403].includes(reply?.status)) { reset(); options.onAuthLoss?.(reply.status === 403); return; }
                     if (kind !== 'user.create' && reply?.status === 404 && reply.body?.error === 'Unknown user') {
                         clear(); delete operation.password; operations.delete(target); rows.delete(Number(id)); removed.add(Number(id)); ++sequence;
                         options.onTargetUnavailable?.(Number(id)); notify(); return;

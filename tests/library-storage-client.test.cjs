@@ -19,6 +19,8 @@ function harness(fetch) {
         },
         apiFetch: fetch,
         collectionRefreshes: new Map(),
+        pageSessionClosed: false,
+        tagSessionEpoch: 0,
         setTimeout: callback => callback(),
         Date,
     });

@@ -1,7 +1,7 @@
 # Parallelize GitHub Actions validation
 
 **Source:** User request to shorten full-suite CI feedback\
-**Status:** Proposed\
+**Status:** Implemented in VDL `0.70.0` (commit `d2d24a6`)\
 **Baseline:** Commit `af05886`, application version `0.69.10`\
 **Related:** [Feature 0068, focused test selection](feature-0068-focused-test-selection-by-functional-area.md)
 

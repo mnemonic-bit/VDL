@@ -100,6 +100,10 @@
                 {
                     "path": "static/app.js",
                     "scope": "Authentication epoch reset and private callback fencing"
+                },
+                {
+                    "path": "static/auth-forms.js",
+                    "scope": "Native sign-in and sign-out form submission feedback"
                 }
             ],
             "tests": {

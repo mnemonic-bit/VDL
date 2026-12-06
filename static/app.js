@@ -24,6 +24,10 @@ let librarySnapshotVersion = 0;
 let allLibraryEntries = [];
 let tagSessionEpoch = 0;
 let tagCapabilities = null;
+const pageSession = document.querySelector('meta[name="vdl-page-session"]').content;
+let pageSessionClosed = false;
+let sessionRequests = new AbortController();
+let eventStream = null;
 
 function invalidateLibraryOrder() {
     // A hint or save supersedes reads that started before the new server state.
@@ -44,6 +48,8 @@ let currentLoaded = false;
 let requestedFavoriteSort = false;
 
 function coordinateRefresh(key, load, { cancellable = false } = {}) {
+    if (pageSessionClosed) return Promise.resolve();
+    const epoch = tagSessionEpoch;
     let state = collectionRefreshes.get(key);
     if (!state) {
         state = { dirty: false, promise: null, controller: cancellable ? new AbortController() : null };
@@ -56,10 +62,10 @@ function coordinateRefresh(key, load, { cancellable = false } = {}) {
         do {
             state.dirty = false;
             await load(signal);
-            if (state.dirty && !signal?.aborted) {
+            if (state.dirty && !signal?.aborted && epoch === tagSessionEpoch) {
                 await new Promise(resolve => setTimeout(resolve, 150));
             }
-        } while (state.dirty && !signal?.aborted);
+        } while (state.dirty && !signal?.aborted && epoch === tagSessionEpoch);
     })().finally(() => { state.promise = null; });
     return state.promise;
 }
@@ -86,7 +92,9 @@ function updateCollectionError(key, message = '') {
 }
 
 async function readCollection(url, { ordered = false, signal } = {}) {
+    const epoch = tagSessionEpoch;
     for (let retry = 0; ; retry++) {
+        if (epoch !== tagSessionEpoch) throw new DOMException('Session changed', 'AbortError');
         try {
             const response = await apiFetch(url, { signal });
             if (!response.ok) {
@@ -288,6 +296,7 @@ function updateAssetViewport() {
 }
 
 function scheduleAssetDemand({ reconcile = false, interaction = true } = {}) {
+    if (pageSessionClosed) return;
     const ids = visibleAssetIds();
     const hoverId = intentionalHoverPreview?.dataset.downloadId;
     const hovered = ids.includes(hoverId) ? hoverId : null;
@@ -304,7 +313,8 @@ function scheduleAssetDemand({ reconcile = false, interaction = true } = {}) {
 }
 
 async function flushAssetDemand() {
-    if (assetDemand.inFlight || !assetDemand.latest) return;
+    if (pageSessionClosed || assetDemand.inFlight || !assetDemand.latest) return;
+    const epoch = tagSessionEpoch;
     const demand = assetDemand.latest;
     assetDemand.latest = null;
     assetDemand.inFlight = true;
@@ -315,12 +325,12 @@ async function flushAssetDemand() {
         });
         if (response.ok) {
             const data = await response.json();
-            if (demand.revision === assetDemand.revision) applyAssetReadiness(data.assets || {});
+            if (epoch === tagSessionEpoch && demand.revision === assetDemand.revision) applyAssetReadiness(data.assets || {});
         }
     } catch (_) { /* Focus, navigation and SSE reconnect reconcile transport failures. */ }
     finally {
-        assetDemand.inFlight = false;
-        if (assetDemand.latest && assetDemand.timer === null) {
+        if (epoch === tagSessionEpoch) assetDemand.inFlight = false;
+        if (epoch === tagSessionEpoch && assetDemand.latest && assetDemand.timer === null) {
             assetDemand.timer = setTimeout(() => {
                 assetDemand.timer = null;
                 flushAssetDemand();
@@ -379,11 +389,14 @@ window.addEventListener('scroll', renewAssetDemand, { passive: true });
 window.addEventListener('focus', () => scheduleAssetDemand({ reconcile: true }));
 document.addEventListener('visibilitychange', () => scheduleAssetDemand({ reconcile: true }));
 window.addEventListener('pagehide', () => {
-    // This also clears demand for form-based logout and ordinary navigation.
-    assetDemand.latest = { tab_id: assetDemand.tab, revision: ++assetDemand.revision, ids: [], hovered_id: null };
-    if (assetDemand.timer !== null) clearTimeout(assetDemand.timer);
-    assetDemand.timer = null;
-    flushAssetDemand();
+    // Logout releases the cookie session's asset demand on the server.
+    if (pageSessionClosed) return;
+    // Keep this release independent of the requests cancelled on pagehide.
+    fetch('/api/assets/demand', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'X-VDL-Page-Session': pageSession },
+        body: JSON.stringify({ tab_id: assetDemand.tab, revision: ++assetDemand.revision, ids: [], hovered_id: null }),
+    }).catch(() => {});
 });
 
 function thumbnailLoaded(image) {
@@ -521,23 +534,32 @@ function hideServerStatus(source = 'events') {
 }
 
 async function apiFetch(url, options) {
-    if (tagCapabilities?.async_operations === 1 && /^\/api\/(library(?:-catalog)?|playback-sessions)(?:[/?]|$)/.test(url)) {
-        const headers = new Headers(options?.headers);
+    const asynchronous = tagCapabilities?.async_operations === 1 && /^\/api\/(library(?:-catalog)?|playback-sessions)(?:[/?]|$)/.test(url);
+    const headers = new Headers(options?.headers);
+    if (asynchronous) {
         headers.set('X-VDL-Async', '1');
-        options = { ...options, headers };
     }
+    headers.set('X-VDL-Page-Session', pageSession);
     const authEpoch = tagSessionEpoch;
     const safeRead = (options?.method || 'GET').toUpperCase() === 'GET';
+    let signal = options?.signal;
+    if (safeRead) {
+        signal = signal ? AbortSignal.any([signal, sessionRequests.signal]) : sessionRequests.signal;
+    }
+    // Let submitted writes settle on their own lifecycle. The epoch prevents
+    // their late acknowledgements from reaching the old page state.
     try {
         for (let retry = 0; ; retry++) {
+            if (pageSessionClosed || authEpoch !== tagSessionEpoch) throw new DOMException('Session changed', 'AbortError');
+            signal?.throwIfAborted();
+            const res = await fetch(url, { ...options, headers, signal });
             if (authEpoch !== tagSessionEpoch) throw new DOMException('Session changed', 'AbortError');
-            options?.signal?.throwIfAborted();
-            const res = await fetch(url, options);
-            if (authEpoch !== tagSessionEpoch) throw new DOMException('Session changed', 'AbortError');
+            if (res.headers.get('X-VDL-Session-Changed') === '1') {
+                reconcileChangedSession('/');
+                throw new DOMException('Session changed', 'AbortError');
+            }
             if (res.status === 401) {
-                resetTagSession();
-                resetPlayerListening();
-                window.location.assign('/login');
+                reconcileChangedSession('/login');
                 throw Object.assign(new Error('Your session has ended. Sign in again.'), { retryable: false, status: 401 });
             }
             if (safeRead && res.status === 503) {
@@ -560,11 +582,12 @@ async function apiFetch(url, options) {
                     throw Object.assign(new Error(data.error || 'Database is busy. Try again shortly.'), { retryable: false });
                 }
             }
+            signal?.throwIfAborted();
             hideServerStatus(url);
             return res;
         }
     } catch (err) {
-        if (err.name === 'AbortError') throw err;
+        if (err.name === 'AbortError' || authEpoch !== tagSessionEpoch) throw err;
         showServerStatus(url);
         throw err;
     }
@@ -826,6 +849,7 @@ function transferDroppedVideo(id, file) {
         const current = () => uploadIsCurrent(upload) && activeUploadRequests.get(String(id)) === request;
         request.open('PUT', '/api/upload/' + encodeURIComponent(id));
         request.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+        request.setRequestHeader('X-VDL-Page-Session', pageSession);
         if (upload.protocol && tagCapabilities?.async_operations === 1) request.setRequestHeader('X-VDL-Async', '1');
         request.upload.onprogress = event => {
             if (!current() || upload.stopRequested) return;
@@ -847,7 +871,8 @@ function transferDroppedVideo(id, file) {
             if (!current()) { resolve(null); return; }
             let data = null;
             try { data = JSON.parse(request.responseText || '{}'); } catch (_) { /* A malformed acknowledgement leaves publication unknown. */ }
-            if (request.status === 401) { resetTagSession(); resolve(null); return; }
+            if (request.getResponseHeader('X-VDL-Session-Changed') === '1') { reconcileChangedSession('/'); resolve(null); return; }
+            if (request.status === 401) { reconcileChangedSession('/login'); resolve(null); return; }
             if (request.status === 403 || request.status === 404) { tagMutations.fence(String(id)); resolve(null); return; }
             if ([429, 503].includes(request.status) && data?.code === 'upload_transfer_capacity') {
                 // Capacity rejection happens before the transfer claim, so the file can be sent again.
@@ -1303,21 +1328,10 @@ function fetchLibraryStorage() {
 
 const storageAccountChannel = typeof BroadcastChannel === 'function'
     ? new BroadcastChannel('vdl-account') : null;
-if (storageAccountChannel) storageAccountChannel.onmessage = () => {
-    clearLibraryStorage();
-    resetTagSession();
-};
-document.querySelector('form.logout-form')?.addEventListener('submit', () => {
-    clearLibraryStorage();
-    storageAccountChannel?.postMessage('signed-out');
-});
+if (storageAccountChannel) storageAccountChannel.onmessage = () => checkPageSession();
 window.addEventListener('pagehide', clearLibraryStorage);
 window.addEventListener('pageshow', event => {
-    if (event.persisted) {
-        fetchLibraryStorage();
-        fetchHistory();
-        loadTagCapabilities();
-    }
+    if (event.persisted) reconcileChangedSession('/');
 });
 
 setInterval(() => {
@@ -2132,12 +2146,24 @@ const tagMutations = VDL.createMutations({
 
 function resetTagSession() {
     tagSessionEpoch += 1;
+    sessionRequests.abort();
+    sessionRequests = new AbortController();
+    for (const wake of operationStatusWaiters) wake();
+    for (const key of collectionRefreshes.keys()) supersedeCollectionRefresh(key);
+    invalidateLibraryOrder();
+    clearLibraryStorage();
+    stopHoverPreview();
+    clearTimeout(assetDemand.timer);
+    assetDemand.timer = null;
+    assetDemand.inFlight = false;
+    assetDemand.latest = null;
+    assetDemand.signature = null;
+    duplicatesRequest += 1;
+    document.getElementById('duplicatesList').replaceChildren();
+    document.getElementById('duplicatesStatus').textContent = '';
+    document.getElementById('duplicatesRefresh').disabled = false;
     librarySearchSubmission.reset();
     historySearchSubmission.reset();
-    supersedeCollectionRefresh('library');
-    supersedeCollectionRefresh('attempts');
-    supersedeCollectionRefresh('systemLogs');
-    supersedeCollectionRefresh('previewMaintenance');
     librarySubmittedFilter = libraryAppliedFilter = attemptSubmittedFilter = '';
     librarySearchMatches = null;
     searchTerms = [];
@@ -2194,9 +2220,51 @@ function resetTagSession() {
     collectionSnapshots.library = [];
     collectionSnapshots.current = [];
     allLibraryEntries = [];
+    libraryEntries = [];
+    historyPageItems = [];
+    historyOrderIds = [];
+    currentDownloadRows = [];
     availableTags = [];
+    for (const id of ['historyList', 'activeList', 'systemLogsList', 'playlistQueueItems']) {
+        document.getElementById(id).replaceChildren();
+    }
     refreshDownloadSubmissions([]);
     closeHistoryInfo();
+}
+
+function closePageSession(message, { preserveProgress = false } = {}) {
+    if (pageSessionClosed) return;
+    pageSessionClosed = true;
+    // Hide the old page while the native navigation or session check settles.
+    eventStream?.close?.();
+    const notice = document.getElementById('sessionNotice');
+    document.body.classList.add('session-closed');
+    notice.hidden = false;
+    document.getElementById('sessionNoticeStatus').textContent = message;
+    for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+    resetTagSession();
+    resetPlayerListening({ preserveProgress });
+    if (!document.hidden) notice.focus({ preventScroll: true });
+}
+
+function offerSessionCheck() {
+    document.getElementById('sessionNoticeStatus').textContent = 'Check the current session to continue.';
+    document.getElementById('sessionNoticeCheck').hidden = false;
+}
+
+function reconcileChangedSession(destination) {
+    closePageSession('Checking session…');
+    offerSessionCheck();
+    window.location.assign(destination);
+}
+
+let pageSessionCheck = null;
+function checkPageSession() {
+    if (pageSessionClosed) return Promise.resolve(false);
+    pageSessionCheck ??= apiFetch('/api/client-capabilities', { cache: 'no-store' })
+        .then(response => response.ok, () => false)
+        .finally(() => { pageSessionCheck = null; });
+    return pageSessionCheck;
 }
 
 function announceTagStatus(message) {
@@ -2412,12 +2480,22 @@ tagState.subscribe(ids => {
 });
 
 window.addEventListener('beforeunload', event => {
+    if (pageSessionClosed) return;
     if (![...droppedUploads.values()].some(upload => !upload.settled || upload.unknown || uploadIntent(upload)) && !playlistActions.size && !playlistSubmissions.size && !playlistRetainedDrafts.size && !(playlistEditorDraft && playlistEditorSnapshot() !== playlistEditorBaseline) && !preferenceDirty && !preferenceSubmission && !tagMutations.hasPending() && !extensionPairing.hasPending() && !extensionConnections.hasPending() && !userAdministration.hasPending() && !managedUserDraft && ![...tagDrafts.values()].some(value => value.trim()) && !renameDrafts.size && !compatibilityVisibility.size && !compatibilityRenames.size && !compatibilityCommands.size && !compatibilityRemovals.size && ![...bulkClears.values()].some(entry => !['confirmed', 'rejected'].includes(bulkClearEntry(entry).status)) && !compatibilityDownloadSubmissions().length && !urlInput.value.trim()) return;
     event.preventDefault();
     event.returnValue = '';
 });
-document.querySelector('form.logout-form')?.addEventListener('submit', resetTagSession);
-window.addEventListener('pagehide', resetTagSession);
+const logoutForm = document.querySelector('form.logout-form');
+logoutForm?.addEventListener('submit', event => {
+    if (event.defaultPrevented) return;
+    if (pageSessionClosed) {
+        event.preventDefault();
+        return;
+    }
+    closePageSession(logoutForm.dataset.authSubmit, { preserveProgress: true });
+    setTimeout(offerSessionCheck, 5000);
+});
+window.addEventListener('pagehide', () => closePageSession('Checking session…', { preserveProgress: true }));
 
 function tagSearchKey(value) {
     try { return VDL.tagIdentity.normalize(String(value || '')).key; }
@@ -4612,10 +4690,11 @@ function mediaInteractionId() {
 }
 
 function sendMediaDiagnostic(diagnostic, action) {
+    if (pageSessionClosed || diagnostic.epoch !== tagSessionEpoch) return Promise.resolve(false);
     const { kind, id, channel, interactionId, revision } = diagnostic;
     return fetch('/api/media-diagnostics/' + kind + '/' + encodeURIComponent(id), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-VDL-Page-Session': pageSession },
         body: JSON.stringify({ action, channel, interaction_id: interactionId, revision }),
         keepalive: true,
         signal: AbortSignal.timeout(1000),
@@ -4623,10 +4702,10 @@ function sendMediaDiagnostic(diagnostic, action) {
 }
 
 function startMediaDiagnostic(kind, id) {
-    if (!mediaDiagnosticsEnabled) return null;
+    if (pageSessionClosed || !mediaDiagnosticsEnabled) return null;
     const diagnostic = {
         kind, id, channel: assetDemand.tab, interactionId: mediaInteractionId(),
-        revision: ++mediaDiagnosticRevision,
+        revision: ++mediaDiagnosticRevision, epoch: tagSessionEpoch,
     };
     diagnostic.registration = sendMediaDiagnostic(diagnostic, 'start');
     return diagnostic;
@@ -6779,17 +6858,20 @@ document.getElementById('duplicatesList').addEventListener('click', event => {
 });
 document.getElementById('duplicatesRefresh').addEventListener('click', async event => {
     const button = event.currentTarget;
+    const epoch = tagSessionEpoch;
     button.disabled = true;
     try {
         const response = await apiFetch('/api/duplicates/refresh', { method: 'POST' });
+        if (epoch !== tagSessionEpoch) return;
         if (!response.ok) throw new Error('Could not start the duplicate index refresh.');
         document.getElementById('duplicatesStatus').textContent = 'Refreshing duplicate index…';
         await fetchDuplicates();
     } catch (_error) {
+        if (epoch !== tagSessionEpoch) return;
         document.getElementById('duplicatesStatus').textContent =
             'Could not start the duplicate index refresh. Try again.';
     } finally {
-        button.disabled = false;
+        if (epoch === tagSessionEpoch) button.disabled = false;
     }
 });
 
@@ -7726,8 +7808,8 @@ function togglePlayerFullscreen() {
         try { Promise.resolve(document.exitFullscreen()).catch(() => {}); } catch (_error) { /* Browser owns exit. */ }
     } else playerControl('playerVideo').webkitExitFullscreen?.();
 }
-function resetPlayerListening() {
-    closePlayer();
+function resetPlayerListening({ preserveProgress = false } = {}) {
+    closePlayer({ preserveProgress, release: preserveProgress });
     Object.assign(playerListening, { volume: 1, muted: false, rate: 1 });
     for (const video of playerControl('playerMediaStage').querySelectorAll('video')) applyPlayerListening(video);
 }
@@ -7903,8 +7985,6 @@ function initializePlayerControls() {
                 showPlayerControls();
             }
         });
-        const logout = document.querySelector('form.logout-form');
-        if (logout) listen(logout, 'submit', resetPlayerListening);
         playerControlsReady = true;
         controls.hidden = false;
         container.classList.add('custom-controls-ready');
@@ -9369,6 +9449,7 @@ function releasePlaybackLease(sessionId) {
     if (!sessionId) return;
     fetch('/api/playback-sessions/' + encodeURIComponent(sessionId), {
         method: 'DELETE',
+        headers: { 'X-VDL-Page-Session': pageSession },
         keepalive: true,
     }).catch(() => {});
 }
@@ -9436,7 +9517,7 @@ function recordView(id) {
         .catch(() => {});
 }
 
-function closePlayer() {
+function closePlayer({ preserveProgress = true, release = true } = {}) {
     const backdrop = document.getElementById('playerBackdrop');
     const video = document.getElementById('playerVideo');
     const closeButton = backdrop.querySelector('.player-close');
@@ -9445,13 +9526,13 @@ function closePlayer() {
         endlessPlayback.presentation = 'original';
         try { video.webkitExitFullscreen?.(); } catch (_error) { /* Cleanup still closes the overlay. */ }
     }
-    if (endlessPlayback.active && endlessPlayback.mode === 'playlist') {
+    if (preserveProgress && endlessPlayback.active && endlessPlayback.mode === 'playlist') {
         savePlaylistProgress({ force: true, keepalive: true });
     }
     endlessPlayback.epoch += 1;
     endlessPlayback.loadGeneration += 1;
     playerFullscreenRequest += 1;
-    deactivateEndlessPlayback();
+    deactivateEndlessPlayback({ release });
     clearPlayerMediaCallbacks();
     endlessPlayback.phase = 'idle';
     endlessPlayback.currentDownloadId = null;
@@ -9568,7 +9649,9 @@ function renderPlaylistQueue() {
             <span><strong>${escapeHtml(item.title || 'Untitled video')}</strong>${duration ? `<small>${duration}</small>` : ''}</span>
         </button>`;
     }).join('');
+    const epoch = tagSessionEpoch;
     requestAnimationFrame(() => {
+        if (epoch !== tagSessionEpoch) return;
         const active = queue.querySelector('[aria-current="true"]');
         if (active) active.scrollIntoView({ block: 'nearest' });
     });
@@ -9586,12 +9669,14 @@ function savePlaylistProgress({ force = false, keepalive = false } = {}) {
     }
     endlessPlayback.progressSequence += 1;
     const sequence = endlessPlayback.progressSequence;
+    const epoch = tagSessionEpoch;
+    const playbackEpoch = endlessPlayback.epoch;
     endlessPlayback.lastSavedPosition = position;
     return fetch(
         '/api/playlists/' + encodeURIComponent(endlessPlayback.playlistId) + '/progress',
         {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-VDL-Page-Session': pageSession },
             body: JSON.stringify({
                 download_id: endlessPlayback.currentDownloadId,
                 position_seconds: position,
@@ -9606,7 +9691,7 @@ function savePlaylistProgress({ force = false, keepalive = false } = {}) {
         }
         return response.ok;
     }).catch(error => {
-        if (!keepalive) showPlayerTransition(
+        if (!keepalive && epoch === tagSessionEpoch && playbackEpoch === endlessPlayback.epoch) showPlayerTransition(
             error.message || 'Playlist progress could not be saved.',
             ['retry', 'close'],
         );
@@ -10204,12 +10289,6 @@ for (const video of document.querySelectorAll('#playerMediaStage video')) {
     });
     video.addEventListener('volumechange', () => playerVolumeChanged(video));
 }
-window.addEventListener('pagehide', () => {
-    if (endlessPlayback.active && endlessPlayback.mode === 'playlist') {
-        savePlaylistProgress({ force: true, keepalive: true });
-    }
-});
-
 document.addEventListener('visibilitychange', () => {
     if (!endlessPlayback.active) return;
     if (document.hidden) clearPlaybackWatchdog();
@@ -10660,7 +10739,6 @@ const extensionPairing = VDL.createExtensionPairing({
         });
         return { status: response.status, body: await response.json().catch(() => null) };
     },
-    onAuthLoss: resetTagSession,
     onClearSecret: clearExtensionPairingPresentation,
     onSecret: ({ code, expires_at }) => {
         const dialog = document.getElementById('extensionPairingDialog');
@@ -11080,7 +11158,10 @@ const userAdministration = VDL.createUserAdministration({
         }) });
         return { status: response.status, body: await response.json().catch(() => null) };
     },
-    onAuthLoss: () => { resetTagSession(); window.location.reload(); },
+    onAuthLoss: permissionDenied => {
+        if (permissionDenied) resetManagedUserSession();
+        else reconcileChangedSession('/');
+    },
     refresh: loadUsers,
     onChange: () => { renderUsers(); renderUserAdministrationSummary(); },
     onTargetUnavailable: clearUnavailableManagedUser,
@@ -11375,13 +11456,15 @@ function loadUsers() {
     const epoch = tagSessionEpoch, read = ++managedUserRead;
     return apiFetch('/api/users').then(async response => ({ response, data: await response.json() })).then(({ response, data }) => {
         if (epoch !== tagSessionEpoch || read !== managedUserRead) return;
-        if (response.status === 403) { resetTagSession(); window.location.reload(); return; }
+        if (response.status === 403) { resetManagedUserSession(); return; }
         if (response.ok) userAdministration.acceptList(token, data);
     }).catch(() => {});
 }
 
 function focusManagedUserField(rowId, field) {
+    const epoch = tagSessionEpoch;
     requestAnimationFrame(() => {
+        if (epoch !== tagSessionEpoch) return;
         const row = document.querySelector(`[data-user-id="${rowId}"]`);
         const control = row && row.querySelector(`.user-${field === 'username' ? 'login' : field}-input`);
         if (!control) return;
@@ -11952,10 +12035,12 @@ let pendingFetch = false;
 let pendingFavoriteSort = false;
 let pendingFullRefresh = false;
 function scheduleFetch({ sortFavorites = false, currentOnly = false } = {}) {
+    if (pageSessionClosed) return;
     pendingFavoriteSort ||= sortFavorites;
     pendingFullRefresh ||= !currentOnly;
     if (pendingFetch) return;
     pendingFetch = true;
+    const epoch = tagSessionEpoch;
     // Firefox pauses animation frames in background tabs, which is exactly
     // where VDL sits while its toolbar companion starts a download.
     setTimeout(() => {
@@ -11964,6 +12049,7 @@ function scheduleFetch({ sortFavorites = false, currentOnly = false } = {}) {
         pendingFavoriteSort = false;
         const fullRefresh = pendingFullRefresh;
         pendingFullRefresh = false;
+        if (epoch !== tagSessionEpoch) return;
         if (fullRefresh) {
             fetchHistory({ sortFavorites: applyFavoriteSort });
             fetchPlaylists();
@@ -11981,7 +12067,20 @@ function scheduleFetch({ sortFavorites = false, currentOnly = false } = {}) {
 
 function connectEventStream() {
     const es = new EventSource('/api/events');
-    es.addEventListener('ready', event => {
+    const epoch = tagSessionEpoch;
+    const current = () => !pageSessionClosed && epoch === tagSessionEpoch;
+    let reconciling = false;
+    let checkedDisconnect = false;
+    const on = (kind, callback) => es.addEventListener(kind, event => {
+        if (current() && !reconciling) callback(event);
+    });
+    es.addEventListener('ready', async event => {
+        if (!current()) return;
+        checkedDisconnect = false;
+        reconciling = true;
+        const valid = await checkPageSession();
+        if (!current() || !valid) return;
+        reconciling = false;
         try { setMediaDiagnosticsEnabled(JSON.parse(event.data).media_diagnostics === true); } catch (_) { }
         invalidateLibraryOrder();
         hideServerStatus('events');
@@ -11989,17 +12088,17 @@ function connectEventStream() {
         recoverUnconfirmedTags();
         scheduleAssetDemand({ reconcile: true, interaction: false });
     });
-    es.addEventListener('probe', event => {
+    on('probe', event => {
         try {
             const { id } = JSON.parse(event.data);
             if (probeStatusWait?.id === id) probeStatusWait.wake();
         } catch (_) { /* The next status request reconciles a missed hint. */ }
     });
-    es.addEventListener('assets', event => {
+    on('assets', event => {
         try { applyAssetReadiness(JSON.parse(event.data).assets || {}); } catch (_) { }
         scheduleAssetDemand({ reconcile: true, interaction: false });
     });
-    es.addEventListener('change', event => {
+    on('change', event => {
         let change;
         try { change = JSON.parse(event.data); } catch (_) { /* Reconcile unknown events fully. */ }
         if (typeof change?.media_diagnostics === 'boolean') setMediaDiagnosticsEnabled(change.media_diagnostics);
@@ -12011,11 +12110,16 @@ function connectEventStream() {
             && collectionSnapshots.current.some(info => String(info.id) === String(change.id));
         scheduleFetch({ currentOnly });
     });
-    es.addEventListener('maintenance', fetchSystemLogs);
-    es.addEventListener('library_storage', fetchLibraryStorage);
-    es.addEventListener('playlist-progress', fetchPlaylists);
+    on('maintenance', fetchSystemLogs);
+    on('library_storage', fetchLibraryStorage);
+    on('playlist-progress', fetchPlaylists);
     es.addEventListener('error', () => {
+        if (!current()) return;
         showServerStatus();
+        if (!checkedDisconnect) {
+            checkedDisconnect = true;
+            checkPageSession();
+        }
     });
     return es;
 }
@@ -12026,7 +12130,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 loadTagCapabilities();
-connectEventStream();
+eventStream = connectEventStream();
 // A fresh page has no visual order to preserve, so establish favorite-first
 // ordering once. Later reconciliations keep that order until a filter runs.
 fetchHistory({ sortFavorites: true });

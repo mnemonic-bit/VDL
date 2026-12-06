@@ -388,24 +388,18 @@ self-password changes and self-demotion invalidate the current session.
 
 ## Remaining action adapters
 
-The rows below are explicit migration work, not claims that the app-wide
-objective is complete. Existing permission checks and specialized sequencing
-remain in force. They need their own behavior and regression evidence before
-adopting automatic recovery.
-
-Each remaining row now has a proposed feature spec. These links allocate work;
-they do not mark any remaining adapter implemented. Features 0066–0067 inherit Feature
-0051 and the shared requirements below.
+[Feature 0067](../FEATURES/feature-0067-authentication-epoch-and-form-lifecycle.md)
+implemented authentication-epoch fencing and sign-in and sign-out form feedback
+in VDL `1.5.0`. Feature 0066 remains in the rollout and inherits the shared
+requirements below.
 
 | Controls / production entry points in `static/app.js` | Existing mechanism | Required migration / recovery boundary | Feature spec |
 | --- | --- | --- | --- |
 | Duplicate-index refresh button | Disabled initiating button, server acceptance, background status | Keep acceptance separate from indexing completion; no automatic replay of an unknown job request. | [0066: Duplicate-index refresh](../FEATURES/feature-0066-immediate-feedback-for-duplicate-index-refresh.md) |
-| Login/logout forms | Normal browser form navigation and server session guards | Logout clears the client authentication epoch and private drafts; old callbacks cannot revive them. | [0067: Authentication lifecycle](../FEATURES/feature-0067-authentication-epoch-and-form-lifecycle.md) |
 
 ## Shared requirements for the remaining specs
 
-The linked specs define proposed behavior and completion criteria, not observed
-implementation. Feature 0051 remains the source for shared lifecycle, wire,
+Feature 0051 remains the source for shared lifecycle, wire,
 security, quota, and replay-window requirements; the
 [architecture](immediate-feedback-for-server-backed-interactions.md) owns module
 responsibilities. Each adapter must declare its action names, affected views,

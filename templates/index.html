@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="vdl-page-session" content="{{ page_session }}">
     <title>Video Downloader</title>
     <!-- The client replaces this idle icon with aggregate progress while
          downloads run. Keeping the fallback inline avoids a dedicated route. -->
@@ -21,6 +22,11 @@
     </script>
 </head>
 <body>
+    <main id="sessionNotice" class="auth-card" tabindex="-1" aria-labelledby="sessionNoticeTitle" aria-describedby="sessionNoticeStatus" hidden>
+        <h1 id="sessionNoticeTitle">Account session</h1>
+        <p id="sessionNoticeStatus" role="status"></p>
+        <a id="sessionNoticeCheck" href="{{ url_for('index') }}" hidden>Check session</a>
+    </main>
     <div id="actionError" class="action-error" role="alert" aria-live="assertive" hidden>
         <span id="actionErrorMessage"></span>
         <button type="button" class="action-error-close" onclick="hideActionError()" aria-label="Dismiss error"><svg width="14" height="14"><use href="#i-x"/></svg></button>
@@ -324,13 +330,20 @@
                     <button id="attemptHistoryButton" class="account-menu-item" type="button" onclick="openAttemptHistory()" role="menuitem" aria-controls="attemptHistoryPage">
                         <svg aria-hidden="true"><use href="#i-download"/></svg><span>History</span>
                     </button>
-                    <form method="post" action="{{ url_for('logout') }}" class="logout-form" role="none">
+                    <form method="post" action="{{ url_for('logout') }}" class="logout-form" role="none" data-auth-submit="Signing out…">
+                        <input type="hidden" name="page_session" value="{{ page_session }}">
                         <button class="account-menu-item logout-button" type="submit" role="menuitem">
                             <svg aria-hidden="true"><use href="#i-sign-out"/></svg>
                             <span>Sign out</span>
                         </button>
                     </form>
                 </div>
+                <noscript>
+                    <form method="post" action="{{ url_for('logout') }}">
+                        <input type="hidden" name="page_session" value="{{ page_session }}">
+                        <button type="submit">Sign out</button>
+                    </form>
+                </noscript>
             </div>
         </div>
     </header>
@@ -1111,6 +1124,7 @@
     <script src="{{ url_for('static', filename='extension-pairing.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='extension-connections.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='user-administration.js', v=ui_version) }}"></script>
+    <script src="{{ url_for('static', filename='auth-forms.js', v=ui_version) }}"></script>
     <script src="{{ url_for('static', filename='app.js', v=ui_version) }}"></script>
 </body>
 </html>

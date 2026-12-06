@@ -1,4 +1,7 @@
+import re
+import sqlite3
 import unittest
+from unittest.mock import patch
 
 from werkzeug.security import check_password_hash
 
@@ -73,6 +76,34 @@ class AuthenticationTest(AppCase):
             'username': 'viewer', 'password': 'viewer-password',
         })
         self.assertIn('account is suspended', suspended.get_data(as_text=True))
+
+    def test_stale_page_cannot_make_requests_under_a_replacement_session(self):
+        client = self.authenticated_client()
+        page = client.get('/').get_data(as_text=True)
+        binding = re.search(r'name="vdl-page-session" content="([0-9a-f]{64})"', page)[1]
+        headers = {'X-VDL-Page-Session': binding}
+        self.assertEqual(client.get('/api/client-capabilities', headers=headers).status_code, 200)
+        self.assertEqual(client.post('/logout', data={'page_session': binding}).status_code, 302)
+        self.assertEqual(client.get('/api/client-capabilities', headers=headers).status_code, 401)
+
+        vdl.db_create_user('viewer', 'viewer-password', 'normal')
+        client.post('/login', data={'username': 'viewer', 'password': 'viewer-password'})
+        read = client.get('/api/client-capabilities', headers=headers)
+        mutation = client.post('/api/duplicates/refresh', headers=headers)
+        self.assertEqual(read.status_code, 409)
+        self.assertEqual(read.headers['X-VDL-Session-Changed'], '1')
+        self.assertEqual(mutation.status_code, 409)
+        self.assertEqual(client.post('/logout', data={'page_session': binding}).status_code, 303)
+        self.assertEqual(client.get('/api/client-capabilities').status_code, 200)
+
+    def test_logout_error_shows_browser_a_neutral_session_check(self):
+        client = self.authenticated_client()
+        with patch.object(vdl, 'db_get_user_by_id', side_effect=sqlite3.OperationalError('database is locked')):
+            response = client.post('/logout', headers={'Accept': 'text/html'})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertIn('href="/">Check session</a>', response.get_data(as_text=True))
+        self.assertEqual(client.get('/api/client-capabilities').status_code, 200)
 
     def test_normal_users_cannot_access_user_administration(self):
         vdl.db_create_user('viewer', 'viewer-password', 'normal')

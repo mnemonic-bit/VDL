@@ -23,6 +23,83 @@ test('account menu signs the current user out', async ({ page }) => {
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
 });
 
+test('sign-in announces a pending keyboard submit and sends the fields once', async ({ page }) => {
+    const submissions = [];
+    await page.route('**/login', async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        submissions.push(new URLSearchParams(route.request().postData()));
+        // A no-content navigation leaves the submitting document available.
+        await route.fulfill({ status: 204 });
+    });
+    await page.goto('/login');
+    await page.getByLabel('Username').fill('admin');
+    const password = page.getByLabel('Password');
+    await password.fill('browser-test-password');
+    await password.press('Enter');
+    await expect(page.getByRole('status')).toHaveText('Signing in…');
+    const repeatAdmitted = await page.locator('.auth-form').evaluate(form =>
+        form.dispatchEvent(new Event('submit', { cancelable: true })));
+    expect(repeatAdmitted).toBe(false);
+    await expect.poll(() => submissions.length).toBe(1);
+    expect(submissions[0].get('username')).toBe('admin');
+    expect(submissions[0].get('password')).toBe('browser-test-password');
+});
+
+test.describe('native form fallback', () => {
+    test.use({ javaScriptEnabled: false });
+
+    test('keyboard sign-in and sign-out work with scripts disabled', async ({ page }) => {
+        await page.goto('/login');
+        await page.getByLabel('Username').fill('admin');
+        const password = page.getByLabel('Password');
+        await password.fill('browser-test-password');
+        await password.press('Enter');
+        await expect(page).toHaveURL(/\/$/);
+        await page.getByRole('button', { name: 'Sign out' }).press('Enter');
+        await expect(page).toHaveURL(/\/login$/);
+    });
+});
+
+test('unconfirmed sign-out clears the page and offers a session check', async ({ page }) => {
+    await reset(page);
+    let logoutRequests = 0;
+    await page.route('**/logout', async route => {
+        logoutRequests++;
+        await route.fulfill({ status: 204 });
+    });
+    await page.locator('#accountMenuButton').click();
+    await page.getByRole('menuitem', { name: 'Sign out' }).click();
+    await expect(page.locator('#sessionNoticeStatus')).toHaveText('Signing out…');
+    await page.locator('.logout-form').evaluate(form => form.requestSubmit());
+    await expect(page.locator('#accountMenuButton')).toBeHidden();
+    const check = page.getByRole('link', { name: 'Check session' });
+    await expect(check).toBeVisible({ timeout: 8000 });
+    expect(logoutRequests).toBe(1);
+    await check.click();
+    await expect(page.locator('#accountMenuButton')).toBeVisible();
+});
+
+test('session replacement reloads an older page under the current account', async ({ page, browser }) => {
+    await reset(page);
+    const context = page.context();
+    const created = await context.request.post('/api/users', { data: {
+        username: 'replacement-user', password: 'replacement-password', role: 'normal',
+    } });
+    expect(created.ok()).toBe(true);
+    const replacement = await browser.newContext({ baseURL: new URL(page.url()).origin });
+    try {
+        const signedIn = await replacement.request.post('/login', { form: {
+            username: 'replacement-user', password: 'replacement-password',
+        }, maxRedirects: 0 });
+        expect(signedIn.status()).toBe(302);
+        await context.addCookies(await replacement.cookies());
+    } finally {
+        await replacement.close();
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.locator('#currentUsername')).toHaveText('replacement-user');
+});
+
 test('the last administrator cannot be changed to a normal user', async ({ page }) => {
     await reset(page);
     await openSettings(page);
