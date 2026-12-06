@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
         const states = new WeakMap();
         window.__media = video => {
             if (!states.has(video)) states.set(video, {
-                duration: 30, currentTime: 0, paused: true, ended: false, readyState: 4,
+                duration: 30, currentTime: 0, paused: true, ended: false, readyState: 4, buffered: [],
             });
             return states.get(video);
         };
@@ -19,12 +19,20 @@ test.beforeEach(async ({ page }) => {
                 set(value) { window.__media(this)[key] = value; },
             });
         }
+        Object.defineProperty(HTMLMediaElement.prototype, 'buffered', {
+            configurable: true,
+            get() {
+                const ranges = window.__media(this).buffered;
+                return { length: ranges.length, start: index => ranges[index][0], end: index => ranges[index][1] };
+            },
+        });
         window.__loads = [];
         HTMLMediaElement.prototype.load = function load() {
             const state = window.__media(this);
             state.currentTime = 0;
             state.paused = true;
             state.ended = false;
+            state.buffered = [];
             state.readyState = window.__standbyNotReady && this.id === 'playerStandby' ? 1 : 4;
             window.__loads.push(this.querySelector('source')?.getAttribute('src') || null);
             if (this.querySelector('source')) queueMicrotask(() => {
@@ -85,6 +93,43 @@ async function fade(page) {
     await clock(page, 27);
     await expect.poll(() => page.evaluate(() => Boolean(playerPreparation?.fade))).toBe(true);
 }
+
+test('buffered ranges follow the active media through preload, handoff, retirement, and reopen', async ({ page }) => {
+    await start(page);
+    const seek = page.locator('#playerSeek');
+    const ranges = () => seek.evaluate(input => input.style.getPropertyValue('--player-seek-ranges'));
+    await page.evaluate(() => {
+        const video = document.getElementById('playerVideo');
+        window.__media(video).buffered = [[0, 6]];
+        video.dispatchEvent(new Event('progress'));
+    });
+    expect(await ranges()).toContain('var(--player-seek-buffered) 0% 20%');
+    await prepare(page);
+    await page.evaluate(() => {
+        const standby = document.getElementById('playerStandby');
+        window.__media(standby).buffered = [[18, 24]];
+        standby.dispatchEvent(new Event('progress'));
+    });
+    expect(await ranges()).toContain('var(--player-seek-buffered) 0% 20%');
+    await clock(page, 27, 2);
+    await expect.poll(() => page.evaluate(() => Boolean(playerPreparation?.fade))).toBe(true);
+    expect(await ranges()).toContain('var(--player-seek-buffered) 60% 80%');
+    expect(await ranges()).not.toContain('var(--player-seek-buffered) 0% 20%');
+    await expect(page.locator('#playerTitle')).toHaveText('fade-old');
+    await expect(page.locator('#playerTime')).toContainText('0:02 / 0:30');
+    await clock(page, 30, 5);
+    await expect.poll(() => page.evaluate(() => playerPreparation)).toBeNull();
+    await page.evaluate(() => {
+        const retired = document.getElementById('playerStandby');
+        window.__media(retired).buffered = [[0, 30]];
+        retired.dispatchEvent(new Event('progress'));
+    });
+    expect(await ranges()).toContain('var(--player-seek-buffered) 60% 80%');
+    await page.evaluate(() => closePlayer());
+    expect(await ranges()).toBe('');
+    await start(page);
+    expect(await ranges()).toBe('');
+});
 
 for (const mode of ['sequential', 'shuffle']) {
     test(`${mode} prepares at ten seconds and blends the final three seconds without restarting`, async ({ page }) => {
@@ -463,6 +508,14 @@ test('a moving current clock remains eligible with current data, while waiting d
 test('Shuffle Clips uses excerpt time for a half-length fade and retains volume, rate, and pause controls', async ({ page }) => {
     await page.evaluate(() => { Math.random = () => 0; });
     await start(page, 'shuffle_clips');
+    await page.locator('#playerVideo').evaluate(video => {
+        window.__media(video).buffered = [[0, 6], [18, 24]];
+        video.dispatchEvent(new Event('progress'));
+    });
+    const seek = page.locator('#playerSeek');
+    await expect(seek).toHaveAttribute('max', '30');
+    expect(await seek.evaluate(input => input.style.getPropertyValue('--player-seek-ranges')))
+        .toContain('var(--player-seek-buffered) 0% 20%, transparent 20% 60%, var(--player-seek-buffered) 60% 80%');
     await expect(page.locator('#playerStandby source')).toHaveCount(1);
     await clock(page, 12.5);
     await expect.poll(() => page.evaluate(() => Boolean(playerPreparation?.fade))).toBe(true);

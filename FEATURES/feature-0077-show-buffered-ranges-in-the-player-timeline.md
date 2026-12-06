@@ -1,7 +1,7 @@
 # Show buffered ranges in the player timeline
 
 **Source:** User request to show how much video has buffered in the bottom timeline  
-**Status:** Proposed  
+**Status:** Implemented in VDL `1.4.0`\
 **Extends:** [Feature 0047, Custom player controls](feature-0047-add-custom-player-controls.md)
 
 ## Goal

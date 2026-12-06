@@ -7558,6 +7558,26 @@ function playerCanSeek(video) {
     return Number.isFinite(video.duration) && video.duration > 0
         && video.readyState >= HTMLMediaElement.HAVE_METADATA && video.seekable.length > 0;
 }
+function syncPlayerSeekBuffer(seek, video, duration) {
+    const stops = [];
+    if (video.firstElementChild && Number.isFinite(duration) && duration > 0) {
+        const buffered = video.buffered;
+        let previousEnd = 0;
+        for (let index = 0; index < buffered.length; index += 1) {
+            const start = Math.max(0, buffered.start(index) / duration * 100);
+            const end = Math.min(100, buffered.end(index) / duration * 100);
+            if (end <= start) continue;
+            stops.push(`transparent ${previousEnd}% ${start}%`, `var(--player-seek-buffered) ${start}% ${end}%`);
+            previousEnd = end;
+        }
+        if (stops.length) stops.push(`transparent ${previousEnd}% 100%`);
+    }
+    if (stops.length) {
+        seek.style.setProperty('--player-seek-ranges', `linear-gradient(to right, ${stops.join(', ')})`);
+    } else {
+        seek.style.removeProperty('--player-seek-ranges');
+    }
+}
 function syncPlayerControls() {
     if (!playerControlsReady || !playerIsOpen()) return;
     const video = playerControl('playerVideo');
@@ -7585,10 +7605,12 @@ function syncPlayerControls() {
     for (const id of ['playerRewind', 'playerForward']) {
         playerControl(id).disabled = seek.disabled || play.disabled || playerNavigationBusy();
     }
-    seek.max = Number.isFinite(video.duration) && video.duration > 0 ? String(video.duration) : '0';
+    const duration = video.duration;
+    seek.max = Number.isFinite(duration) && duration > 0 ? String(duration) : '0';
+    syncPlayerSeekBuffer(seek, video, duration);
     if (!playerSeekDrag) seek.value = Number.isFinite(position) ? String(position) : '0';
-    seek.setAttribute('aria-valuetext', `${playerSpokenTime(position)} of ${playerSpokenTime(video.duration)}`);
-    playerControl('playerTime').textContent = `${playerClock(position)} / ${playerClock(video.duration)}`;
+    seek.setAttribute('aria-valuetext', `${playerSpokenTime(position)} of ${playerSpokenTime(duration)}`);
+    playerControl('playerTime').textContent = `${playerClock(position)} / ${playerClock(duration)}`;
     playerControl('playerVolume').value = String(Math.round(playerListening.volume * 100));
     playerControl('playerVolume').setAttribute('aria-valuetext', `${Math.round(playerListening.volume * 100)}%`);
     playerControl('playerVolume').disabled = !playerVolumeSupported;
@@ -9146,6 +9168,9 @@ function loadPlaybackItem(item, {
     if (!adopt) clearPlayerPreparation();
     const video = document.getElementById('playerVideo');
     if (!adopt) {
+        // Clear the old source before control sync, including while diagnostics register the new load.
+        video.removeAttribute('src');
+        video.replaceChildren();
         playerMediaProgressing.delete(video);
         playerMediaTimes.delete(video);
         playerMediaWaiting.delete(video);
@@ -9242,9 +9267,6 @@ function loadPlaybackItem(item, {
         return generation;
     }
 
-    // Clear any previous <source> children and src attribute before reloading.
-    video.removeAttribute('src');
-    video.innerHTML = '';
     const source = document.createElement('source');
     // With <source> children, an unsupported response can fail on the child
     // without a video error event. It must replace buffering with recovery too.
@@ -9460,6 +9482,7 @@ function closePlayer() {
     video.innerHTML = '';
     video.load();
     backdrop.classList.remove('open');
+    playerControl('playerSeek')?.style.removeProperty('--player-seek-ranges');
     clearTimeout(playerControlsTimer);
     playerControlsTimer = null;
     const restoreFocus = [playerReturnFocus, document.getElementById('historySearchToggle'),

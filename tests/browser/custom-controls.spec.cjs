@@ -1,4 +1,6 @@
 const { test, expect } = require('@playwright/test');
+const { readFile } = require('node:fs/promises');
+const { join } = require('node:path');
 const { reset, seed, refresh, switchAccount } = require('./support.cjs');
 
 test.beforeEach(async ({ page }) => reset(page));
@@ -33,6 +35,93 @@ async function pause(page) {
     await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.paused)).toBe(true);
     await expect(page.locator('#playerPlayPause')).toHaveAccessibleName('Play');
 }
+
+test('real media extends the seek shading while playback stays paused', async ({ page }) => {
+    test.setTimeout(20_000);
+    await realVideo(page);
+    const bytes = await readFile(join(__dirname, 'fixtures', 'crossfade.webm'));
+    const initialBytes = 10_000;
+    let requestedRemainder;
+    const remainderRequested = new Promise(resolve => { requestedRemainder = resolve; });
+    let release;
+    const remaining = new Promise(resolve => { release = resolve; });
+    // Complete the first range and hold the next request while playback is paused.
+    await page.route('**/api/file/controls-one*', async route => {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || 'bytes=0-');
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]) + 1, bytes.length) : bytes.length;
+        const limit = start < initialBytes ? Math.min(end, initialBytes) : end;
+        if (start >= initialBytes) {
+            requestedRemainder();
+            await remaining;
+        }
+        await route.fulfill({
+            status: 206,
+            headers: {
+                'Content-Type': 'video/webm',
+                'Content-Range': `bytes ${start}-${limit - 1}/${bytes.length}`,
+                'Accept-Ranges': 'bytes',
+            },
+            body: bytes.subarray(start, limit),
+        });
+    });
+    try {
+        await page.locator('[data-row-id="controls-one"]').getByRole('button', { name: 'Play', exact: true }).click();
+        await remainderRequested;
+        const video = page.locator('#playerVideo');
+        await video.evaluate(media => {
+            media.autoplay = false;
+            media.pause();
+        });
+        const seek = page.locator('#playerSeek');
+        const shading = () => seek.evaluate(input => input.style.getPropertyValue('--player-seek-ranges'));
+        const initial = await shading();
+        const bufferEnd = () => video.evaluate(media => {
+            const ranges = media.buffered;
+            return ranges.length ? ranges.end(ranges.length - 1) : 0;
+        });
+        const initialEnd = await bufferEnd();
+        expect(initialEnd).toBeLessThan(14);
+        release();
+        await expect.poll(bufferEnd).toBeGreaterThan(initialEnd);
+        await expect.poll(shading).not.toBe(initial);
+        expect(await shading()).toContain('var(--player-seek-buffered)');
+        expect(await video.evaluate(media => media.paused)).toBe(true);
+    } finally {
+        release();
+    }
+});
+
+test('seek shading reflects gaps, shrinking ranges, and invalid duration', async ({ page }) => {
+    await realVideo(page);
+    await openDirect(page);
+    await pause(page);
+    const video = page.locator('#playerVideo');
+    const seek = page.locator('#playerSeek');
+    const setBuffer = (duration, ranges, event) => video.evaluate((media, state) => {
+        Object.defineProperty(media, 'duration', { configurable: true, value: state.duration });
+        Object.defineProperty(media, 'buffered', { configurable: true, value: {
+            length: state.ranges.length,
+            start: index => state.ranges[index][0],
+            end: index => state.ranges[index][1],
+        } });
+        media.dispatchEvent(new Event(state.event));
+    }, { duration, ranges, event });
+    const shading = () => seek.evaluate(input => input.style.getPropertyValue('--player-seek-ranges'));
+    await setBuffer(100, [[0, 20], [60, 80]], 'progress');
+    expect(await shading()).toContain('var(--player-seek-buffered) 0% 20%, transparent 20% 60%, var(--player-seek-buffered) 60% 80%');
+    await expect(seek).toHaveAttribute('max', '100');
+    await setBuffer(100, [[5, 15]], 'progress');
+    expect(await shading()).toContain('var(--player-seek-buffered) 5% 15%');
+    expect(await shading()).not.toContain('60%');
+    await setBuffer(100, [], 'progress');
+    expect(await shading()).toBe('');
+    for (const duration of [0, NaN, Infinity]) {
+        await setBuffer(duration, [[0, 20]], 'durationchange');
+        expect(await shading()).toBe('');
+        await expect(seek).toBeDisabled();
+    }
+});
 
 test('direct controls follow real media, preserve paused keyboard seeks, and retain native range keys', async ({ page }) => {
     await realVideo(page);
@@ -85,6 +174,10 @@ test('pointer dragging previews once and pointer cancellation leaves the real cl
         const seeked = new Promise(resolve => video.addEventListener('seeked', resolve, { once: true }));
         video.currentTime = 0.03502;
         await seeked;
+        Object.defineProperty(video, 'buffered', {
+            configurable: true, value: { length: 1, start: () => 0, end: () => 2 },
+        });
+        video.dispatchEvent(new Event('progress'));
         const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
         window.__controlSeekWrites = 0;
         Object.defineProperty(video, 'currentTime', {
@@ -277,8 +370,29 @@ for (const colorScheme of ['light', 'dark']) {
             expect(box.x + box.width).toBeLessThanOrEqual(390);
             expect(box.y + box.height).toBeLessThanOrEqual(844);
         }
-        await expect(page.locator('#playerSeek')).toBeVisible();
+        const seek = page.getByRole('slider', { name: 'Seek' });
+        await expect(seek).toBeVisible();
         await expect(page.locator('#playerTime')).toBeVisible();
+        await page.locator('#playerVideo').evaluate(video => {
+            Object.defineProperty(video, 'buffered', { configurable: true, value: {
+                length: 1, start: () => 0, end: () => video.duration / 2,
+            } });
+            video.dispatchEvent(new Event('progress'));
+        });
+        const shading = () => seek.evaluate(input => input.style.getPropertyValue('--player-seek-ranges'));
+        expect(await shading()).toContain('var(--player-seek-buffered) 0% 50%');
+        await page.locator('.player-close').focus();
+        await page.keyboard.press('Tab');
+        await expect(seek).toBeFocused();
+        await expect(seek).toHaveCSS('outline-width', '2px');
+        await page.getByRole('button', { name: 'Enter fullscreen', exact: true }).click();
+        await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+        await expect(seek).toBeVisible();
+        await page.evaluate(() => hidePlayerControls({ force: true }));
+        await expect(page.locator('#playerSeek')).toBeHidden();
+        await page.mouse.move(150, 250);
+        await expect(seek).toBeVisible();
+        expect(await shading()).toContain('var(--player-seek-buffered) 0% 50%');
     });
 }
 
@@ -380,17 +494,19 @@ test('real overlapping media follow incoming controls, preserve intended volume,
 test('missing control markup retains native controls and a usable close action', async ({ page }) => {
     await page.route('**/', async route => {
         const response = await route.fetch();
-        const body = (await response.text()).replace('id="playerSpeed"', 'id="missingPlayerSpeed"');
+        const body = (await response.text()).replace('id="playerSeek"', 'id="missingPlayerSeek"');
         await route.fulfill({ response, body });
     });
     await page.reload();
     await realVideo(page);
-    await page.locator('[data-row-id="controls-one"]').getByRole('button', { name: 'Play', exact: true }).click();
+    const launcher = page.locator('[data-row-id="controls-one"]').getByRole('button', { name: 'Play', exact: true });
+    await launcher.click();
     await expect.poll(() => page.locator('#playerVideo').evaluate(video => video.readyState)).toBeGreaterThanOrEqual(2);
     expect(await page.locator('#playerVideo').evaluate(video => video.controls)).toBe(true);
     await expect(page.locator('#playerControls')).toBeHidden();
     await page.locator('.player-close').click();
     await expect(page.locator('#playerBackdrop')).not.toHaveClass(/open/);
+    await expect(launcher).toBeFocused();
 });
 
 test('seek targets clamp to real file bounds and nearest available seekable range', async ({ page }) => {

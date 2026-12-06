@@ -1443,6 +1443,10 @@
                     "scope": "Player lifecycle, controls, seek, fullscreen, session handoff, and Library preview view counts"
                 },
                 {
+                    "path": "static/styles.css",
+                    "scope": "Player controls, including seek track shading and fullscreen visibility"
+                },
+                {
                     "path": "templates/video-tab.html",
                     "scope": "New-tab playback and delivery correlation at Debug level"
                 }

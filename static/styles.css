@@ -41,6 +41,8 @@
     --drop-panel:   rgba(31,138,59,0.10);
     --player-bg:    #000000;
     --player-backdrop: rgba(0,0,0,0.85);
+    --player-seek-track: #d3d9df;
+    --player-seek-buffered: #647d94;
 }
 html[data-theme="dark"] {
     color-scheme: dark;
@@ -84,6 +86,8 @@ html[data-theme="dark"] {
     --drop-panel:   rgba(31,138,59,0.18);
     --player-bg:    #000000;
     --player-backdrop: rgba(0,0,0,0.90);
+    --player-seek-track: #444c56;
+    --player-seek-buffered: #94aec7;
 }
 html, body { background: var(--bg); color: var(--fg); }
 body {
@@ -1354,7 +1358,41 @@ input[type="text"].tag-entry-input {
     accent-color: var(--brand); cursor: pointer;
 }
 .player-controls input[type="range"]:disabled { cursor: default; opacity: 0.6; }
-.player-seek { display: block; width: 100%; touch-action: none; }
+.player-seek {
+    appearance: none; display: block; width: 100%; touch-action: none;
+    background: transparent;
+    --player-seek-thumb-size: 16px;
+    --player-seek-track-size: 6px;
+}
+.player-seek::-webkit-slider-runnable-track {
+    height: var(--player-seek-track-size); border-radius: 999px;
+    background: var(--player-seek-ranges, none) var(--player-seek-track);
+}
+.player-seek::-moz-range-track {
+    height: var(--player-seek-track-size); border-radius: 999px;
+    background: var(--player-seek-ranges, none) var(--player-seek-track);
+}
+.player-seek::-webkit-slider-thumb {
+    appearance: none; box-sizing: border-box;
+    width: var(--player-seek-thumb-size); height: var(--player-seek-thumb-size);
+    margin-top: calc((var(--player-seek-track-size) - var(--player-seek-thumb-size)) / 2);
+    border: 2px solid var(--surface); border-radius: 50%; background: var(--fg);
+}
+.player-seek::-moz-range-thumb {
+    box-sizing: border-box;
+    width: var(--player-seek-thumb-size); height: var(--player-seek-thumb-size);
+    border: 2px solid var(--surface); border-radius: 50%; background: var(--fg);
+}
+@media (forced-colors: active) {
+    .player-seek {
+        forced-color-adjust: none;
+        --player-seek-track: GrayText;
+        --player-seek-buffered: Highlight;
+        --surface: Canvas;
+        --fg: CanvasText;
+        --link: Highlight;
+    }
+}
 .player-time { padding: 0 6px; font-size: 0.85em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .player-volume-control {
     display: flex; align-items: center; flex: none;
