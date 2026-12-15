@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
+import threading
 import unittest
 from unittest import mock
 
@@ -212,22 +214,107 @@ class DuplicateMediaTest(AppCase):
                 "SELECT COUNT(*) FROM tags WHERE name='valid'"
             ).fetchone()[0], 0)
 
-    def test_refresh_marks_finished_rows_pending_without_scanning_inbox(self):
+    def test_refresh_keeps_confirmed_groups_and_admits_one_scan(self):
         self.finished_file('first001', 'a.mp4', b'data')
+        self.finished_file('second02', 'b.mp4', b'data')
         vdl._hash_backfill_once()
-        with (mock.patch.object(vdl, 'start_duplicate_backfill') as start,
-              mock.patch.object(vdl.os, 'scandir') as scan):
-            response = self.client.post('/api/duplicates/refresh')
-        self.assertEqual(response.status_code, 202)
-        start.assert_called_once()
+        other_tab = self.authenticated_client()
+        barrier = threading.Barrier(2)
+
+        def refresh(client):
+            barrier.wait(timeout=5)
+            return client.post('/api/duplicates/refresh')
+
+        with (mock.patch.object(vdl, 'start_duplicate_backfill'),
+              mock.patch.object(vdl.os, 'scandir') as scan,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            responses = list(pool.map(refresh, (self.client, other_tab)))
+        self.assertEqual([response.status_code for response in responses], [202, 202])
+        self.assertCountEqual(
+            [response.json['disposition'] for response in responses],
+            ['accepted', 'already_running'],
+        )
+        running = {'generation': '1', 'state': 'running'}
+        self.assertEqual([response.json['refresh'] for response in responses], [running, running])
         scan.assert_not_called()
-        self.assertEqual(
-            self.client.get('/api/duplicates').get_json()['pending_count'], 1
-        )
+        result = self.client.get('/api/duplicates').json
+        self.assertEqual(result['refresh'], running)
+        self.assertEqual(result['pending_count'], 0)
+        self.assertEqual(len(result['groups']), 1)
+
+        # Startup must pick up the admitted generation with the existing index intact.
+        vdl.init_db()
+        self.assertEqual(self.client.get('/api/duplicates/refresh').json['refresh'], running)
+        hash_once = vdl._hash_backfill_once
+
+        def finish_pass(generation, stop):
+            hash_once(generation, stop)
+            stop.set()
+
+        with mock.patch.object(vdl, '_hash_backfill_once', side_effect=finish_pass):
+            worker = vdl.start_duplicate_backfill()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        vdl.stop_duplicate_backfill()
+        result = self.client.get('/api/duplicates').json
+        self.assertEqual(result['refresh'], {'generation': '1', 'state': 'completed'})
+        self.assertEqual(len(result['groups']), 1)
+        with mock.patch.object(vdl, 'start_duplicate_backfill'):
+            again = self.client.post('/api/duplicates/refresh')
+        self.assertEqual(again.json['refresh'], {'generation': '2', 'state': 'running'})
+
+    def test_scan_failure_is_visible_and_preserves_confirmed_groups(self):
+        self.finished_file('first001', 'a.mp4', b'data')
+        self.finished_file('second02', 'b.mp4', b'data')
+        self.finished_file('third003', 'c.mp4', b'other')
         vdl._hash_backfill_once()
-        self.assertEqual(
-            self.client.get('/api/duplicates').get_json()['pending_count'], 0
-        )
+        vdl._mark_hash_state('third003', 'unavailable')
+        with mock.patch.object(vdl, 'start_duplicate_backfill'):
+            self.client.post('/api/duplicates/refresh')
+        with (mock.patch.object(vdl, '_duplicate_wake_event') as wake,
+              mock.patch.object(vdl, '_store_indexed_hash', side_effect=RuntimeError('test scan failure'))):
+            wake.wait.side_effect = lambda **_kwargs: vdl._duplicate_stop_event.set()
+            worker = vdl.start_duplicate_backfill()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        vdl.stop_duplicate_backfill()
+        result = self.client.get('/api/duplicates').json
+        self.assertEqual(result['refresh'], {'generation': '1', 'state': 'failed'})
+        self.assertEqual(len(result['groups']), 1)
+        self.assertEqual(result['unavailable_count'], 1)
+
+    def test_file_restored_during_refresh_is_requeued(self):
+        first = self.finished_file('first001', 'a.mp4', b'data')
+        second = self.finished_file('second02', 'b.mp4', b'data')
+        vdl._hash_backfill_once()
+        displaced = os.path.join(self.temp_dir.name, 'displaced')
+        os.rename(first, displaced)
+        with mock.patch.object(vdl, 'start_duplicate_backfill'):
+            self.client.post('/api/duplicates/refresh')
+        hash_file = vdl._hash_final_file
+
+        def restore_first_while_hashing_second(filename, allowed_bases):
+            if filename == second:
+                os.rename(displaced, first)
+            return hash_file(filename, allowed_bases)
+
+        with mock.patch.object(vdl, '_hash_final_file', side_effect=restore_first_while_hashing_second):
+            vdl._hash_backfill_once('1')
+        result = self.client.get('/api/duplicates').json
+        self.assertEqual(result['pending_count'], 1)
+        self.assertEqual(result['unavailable_count'], 0)
+        vdl._hash_backfill_once()
+        self.assertEqual(len(self.client.get('/api/duplicates').json['groups']), 1)
+
+    def test_refresh_status_is_authenticated_and_read_only(self):
+        anonymous = vdl.app.test_client()
+        self.assertEqual(anonymous.get('/api/duplicates/refresh').status_code, 401)
+        with mock.patch.object(vdl, 'start_duplicate_backfill') as start:
+            self.assertEqual(self.client.head('/api/duplicates/refresh').status_code, 200)
+            status = self.client.get('/api/duplicates/refresh')
+        self.assertEqual(status.json['refresh'], {'generation': '0', 'state': 'idle'})
+        self.assertEqual(status.headers['Cache-Control'], 'no-store')
+        start.assert_not_called()
 
     def test_uuid_candidate_collision_retries_without_overwrite(self):
         one = mock.Mock(hex='a' * 32)

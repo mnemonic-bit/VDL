@@ -26,7 +26,7 @@ The implementation adds the shared modules, tag protocol, and independent
 `connection.revoke`, and `user.*` adapters described below. Other actions still use handlers and collection snapshots in
 `static/app.js`, server routes and persistence in `vdl.py`, and SSE hints that
 trigger collection reads. The [rollout inventory](feature-0051-rollout.md) records
-which adapters remain staged. Existing
+the delivered adapters, including the specialized duplicate-index refresh. Existing
 download statuses, worker lifecycle, playlist sequencing, rotation membership,
 and authorization rules remain authoritative during migration.
 
@@ -61,8 +61,7 @@ reconciliation may still use the existing batching delays.
 
 ## Module responsibilities and proposed placement
 
-The client modules below host tags, favorites, rename, preferences, playlist actions, download commands, new-download submissions, discrete upload requests, and entry removal. Additional action adapters
-remain staged. The client remains raw browser JavaScript;
+The client modules below host tags, favorites, rename, preferences, playlist actions, download commands, new-download submissions, discrete upload requests, and entry removal. The client uses raw browser JavaScript;
 new scripts expose factory functions through one `window.VDL` namespace and load
 in dependency order before `app.js`. No bundler or runtime package is required.
 

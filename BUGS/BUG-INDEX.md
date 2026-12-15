@@ -441,13 +441,11 @@ Decoded native-media checks and Chromium/Firefox handoff checks pass.
 The Python 3.12 unit gate passes 462 tests (9 skipped), with 92.1% `vdl.py`
 line coverage; all 9 native-media tests and 12 selected checks per browser pass.
 
-Issue 80 has a repair in version `0.52.1`, pending native verification. Escape
-closed overlay playback but also exited Firefox's macOS application fullscreen,
-according to the reporter. Chromium and Firefox probes on Linux confirmed that
-the player closed and unloaded its media while leaving Escape uncanceled. The
-player branch now calls `preventDefault()` before closing, preserving the
-existing guard for controls that already handled Escape. Native Firefox/macOS
-window verification remains outstanding before the issue can be closed.
+Issue 80 was resolved in version `0.52.1`. Chromium and Firefox probes on
+Linux confirmed that the player closed and unloaded its media while leaving
+Escape uncanceled. The player branch now calls `preventDefault()` before
+closing. The reporter verified in Firefox on macOS that Escape closes the
+overlay while the browser window stays in application fullscreen.
 
 Issue 81 is fixed in version `0.53.1`. A browser regression reproduced retained
 playback-button focus preventing F from entering fullscreen. F now works after
@@ -458,15 +456,15 @@ browser and operating system were not supplied. All 11 new regressions pass
 in Chromium and Firefox on Linux; the Python 3.12 unit gate passes 525 tests
 (9 skipped) with 92.7% `vdl.py` line coverage.
 
-Issue 82 has a repair in version `0.64.1`, pending hosted validation. The
+Issue 82 was resolved in version `0.64.1` and verified in GitHub Actions. The
 JavaScript suite now runs after Python dependency installation and explicitly
 selects the interpreter that received those dependencies. The actual-server
 tag identity parity test remains intact. A workflow regression checks the
 dependency order and interpreter selection; all 247 JavaScript tests pass
 with Python 3.12 and Node.js 24.8.0. The Python 3.12 unit gate passes with
-851 tests run, 9 skipped, and 92.6% `vdl.py` line coverage. The corrected hosted
-deterministic gate must pass and its workflow URL and commit SHA must be
-recorded before closure.
+851 tests run, 9 skipped, and 92.6% `vdl.py` line coverage. The hosted
+deterministic gate passed on commit `c12612b5b6eb9120d6516a7d4e235100c13e66f9`.
+[GitHub Actions run 42893643382](https://github.com/mnemonic-bit/VDL/actions/runs/42893643382/job/130100928703)
 
 Issue 83 was fixed locally in version `0.69.1`. Current Downloads now displays
 active and resumable downloads oldest first. The browser regression passed in

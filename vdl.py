@@ -357,6 +357,7 @@ def companion_response_headers(response):
     """Apply the narrow CORS and cache boundary to companion responses."""
     if request.endpoint in ('library_storage', 'client_capabilities',
                             'editable_download_state', 'mutation_receipt', 'download_tags',
+                            'get_duplicates', 'get_duplicate_refresh', 'refresh_duplicates',
                             'set_download_favorite', 'set_download_visibility', 'users', 'user', 'preferences', 'probe_url', 'probe_status', 'start_video_upload', 'upload_status', 'cancel_video_upload', 'receive_video_upload'):
         response.headers['Cache-Control'] = 'no-store'
     if request.endpoint not in EXTENSION_NO_STORE_ENDPOINTS:
@@ -994,6 +995,12 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS media_hashes_match
                 ON media_hashes(byte_size, digest);
+            CREATE TABLE IF NOT EXISTS duplicate_index_refresh (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                generation INTEGER NOT NULL,
+                state TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO duplicate_index_refresh VALUES (1, 0, 'idle');
             CREATE TABLE IF NOT EXISTS extension_tokens (
                 id                     TEXT PRIMARY KEY,
                 user_id                INTEGER NOT NULL
@@ -4291,7 +4298,38 @@ def _public_download_entry(entry):
     return public
 
 
-def _hash_backfill_once():
+def _store_indexed_hash(conn, download_id, filename, state, digest, hashed_identity):
+    current = conn.execute(
+        "SELECT filename FROM downloads "
+        "WHERE id = ? AND status = 'finished'", (download_id,)
+    ).fetchone()
+    if current is None or current['filename'] != filename:
+        return False
+    if state == 'ready':
+        conn.execute(
+            "INSERT INTO media_hashes(download_id, algorithm, digest, "
+            "byte_size, device, inode, mtime_ns, state) "
+            "VALUES (?, 'sha256', ?, ?, ?, ?, ?, 'ready') "
+            "ON CONFLICT(download_id) DO UPDATE SET "
+            "algorithm='sha256', digest=excluded.digest, "
+            "byte_size=excluded.byte_size, device=excluded.device, "
+            "inode=excluded.inode, mtime_ns=excluded.mtime_ns, "
+            "state='ready'",
+            (download_id, digest, hashed_identity[2],
+             hashed_identity[0], hashed_identity[1], hashed_identity[3]),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO media_hashes(download_id, state) "
+            "VALUES (?, ?) "
+            "ON CONFLICT(download_id) DO UPDATE SET "
+            "state=excluded.state, digest=NULL, byte_size=NULL",
+            (download_id, state),
+        )
+    return True
+
+
+def _hash_backfill_once(refresh_generation=None, stop_event=None):
     """Index finished library rows serially, including legacy unindexed rows."""
     with db() as conn:
         candidates = [dict(row) for row in conn.execute(
@@ -4301,6 +4339,7 @@ def _hash_backfill_once():
             "LEFT JOIN media_hashes ON media_hashes.download_id = downloads.id "
             "WHERE downloads.status = 'finished' ORDER BY downloads.created_at"
         )]
+    results = []
     changed = False
     allowed_bases = _trusted_download_directories()
     for candidate in candidates:
@@ -4310,10 +4349,14 @@ def _hash_backfill_once():
             candidate['device'], candidate['inode'],
             candidate['byte_size'], candidate['mtime_ns'],
         )
-        if candidate['state'] == 'ready' and identity == recorded:
-            continue
-        if candidate['state'] == 'unavailable':
-            continue
+        if stop_event is not None and stop_event.is_set():
+            return
+        if refresh_generation is None:
+            if candidate['state'] == 'ready' and identity == recorded:
+                continue
+            if candidate['state'] == 'unavailable':
+                continue
+        digest = hashed_identity = None
         try:
             if identity is None:
                 raise OSError('Media is missing or outside the library')
@@ -4324,35 +4367,35 @@ def _hash_backfill_once():
             state = 'unavailable'
         else:
             state = 'ready'
+        result = (download_id, filename, state, digest, hashed_identity)
+        if refresh_generation is not None:
+            results.append((result, hashed_identity if state == 'ready' else identity))
+        else:
+            with _db_lock, db() as conn:
+                changed |= _store_indexed_hash(conn, *result)
+    if refresh_generation is not None:
+        replacement = []
+        needs_backfill = False
+        for (download_id, filename, state, digest, hashed_identity), observed_identity in results:
+            if stop_event is not None and stop_event.is_set():
+                return
+            if _current_file_identity(filename, allowed_bases) != observed_identity:
+                # A file may change while the rest of the replacement index is built.
+                # Let ordinary backfill process it again with its current identity.
+                state, digest, hashed_identity = 'pending', None, None
+                needs_backfill = True
+            replacement.append((download_id, filename, state, digest, hashed_identity))
+        if stop_event is not None and stop_event.is_set():
+            return
+        # Keep the confirmed index available until the replacement scan commits.
         with _db_lock, db() as conn:
-            current = conn.execute(
-                "SELECT filename FROM downloads "
-                "WHERE id = ? AND status = 'finished'", (download_id,)
-            ).fetchone()
-            if current is None or current['filename'] != filename:
-                continue
-            if state == 'ready':
-                conn.execute(
-                    "INSERT INTO media_hashes(download_id, algorithm, digest, "
-                    "byte_size, device, inode, mtime_ns, state) "
-                    "VALUES (?, 'sha256', ?, ?, ?, ?, ?, 'ready') "
-                    "ON CONFLICT(download_id) DO UPDATE SET "
-                    "algorithm='sha256', digest=excluded.digest, "
-                    "byte_size=excluded.byte_size, device=excluded.device, "
-                    "inode=excluded.inode, mtime_ns=excluded.mtime_ns, "
-                    "state='ready'",
-                    (download_id, digest, hashed_identity[2],
-                     hashed_identity[0], hashed_identity[1], hashed_identity[3]),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO media_hashes(download_id, state) "
-                    "VALUES (?, 'unavailable') "
-                    "ON CONFLICT(download_id) DO UPDATE SET "
-                    "state='unavailable', digest=NULL, byte_size=NULL",
-                    (download_id,),
-                )
-            changed = True
+            if not _finish_duplicate_refresh(conn, refresh_generation, 'completed'):
+                return
+            for result in replacement:
+                _store_indexed_hash(conn, *result)
+        if needs_backfill:
+            _wake_duplicate_backfill()
+        changed = True
     if changed:
         event_bus.publish('change', {'reason': 'duplicates'})
 
@@ -4410,6 +4453,9 @@ def _duplicate_groups(user_id, is_admin):
     entries = [entry for entry in db_list_downloads(user_id, is_admin)
                if entry['status'] == 'finished']
     with db() as conn:
+        # Capture the result index and its scan status in the same SQLite snapshot.
+        conn.execute('BEGIN')
+        refresh = _duplicate_refresh_snapshot(conn)
         hashes = {row['download_id']: dict(row)
                   for row in conn.execute("SELECT * FROM media_hashes")}
     candidates = {}
@@ -4493,6 +4539,7 @@ def _duplicate_groups(user_id, is_admin):
         'groups': groups,
         'pending_count': pending_count,
         'unavailable_count': unavailable_count,
+        'refresh': refresh,
     }
 
 
@@ -11579,29 +11626,51 @@ def retry_download(download_id, actor_identity, payload):
     return {'id': download_id}, 200
 
 
+def _duplicate_refresh_snapshot(conn):
+    row = conn.execute(
+        'SELECT generation, state FROM duplicate_index_refresh WHERE singleton = 1'
+    ).fetchone()
+    return {'generation': str(row['generation']), 'state': row['state']}
+
+
+def _finish_duplicate_refresh(conn, generation, state):
+    return conn.execute(
+        "UPDATE duplicate_index_refresh SET state = ? "
+        "WHERE singleton = 1 AND generation = ? AND state = 'running'",
+        (state, generation),
+    ).rowcount == 1
+
+
 @app.route('/api/duplicates', methods=['GET'])
 def get_duplicates():
-    return jsonify(_duplicate_groups(
-        g.current_user['id'], 'admin' in g.current_user['roles']
-    ))
+    return jsonify(_duplicate_groups(g.current_user['id'], 'admin' in g.current_user['roles']))
+
+
+@app.route('/api/duplicates/refresh', methods=['GET'])
+def get_duplicate_refresh():
+    with db() as conn:
+        return jsonify(refresh=_duplicate_refresh_snapshot(conn))
 
 
 @app.route('/api/duplicates/refresh', methods=['POST'])
 def refresh_duplicates():
-    with _db_lock, db() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO media_hashes(download_id, state) "
-            "SELECT id, 'pending' FROM downloads WHERE status = 'finished'"
-        )
-        conn.execute(
-            "UPDATE media_hashes SET state = 'pending', digest = NULL, "
-            "byte_size = NULL WHERE download_id IN "
-            "(SELECT id FROM downloads WHERE status = 'finished')"
-        )
+    # Make the worker available before admitting a generation. A failed
+    # startup cannot invalidate work another request has already accepted.
     start_duplicate_backfill()
+    with _db_lock, db() as conn:
+        admitted = conn.execute(
+            "UPDATE duplicate_index_refresh SET state = 'running', generation = generation + 1 "
+            "WHERE singleton = 1 AND state != 'running'"
+        ).rowcount == 1
+        refresh = _duplicate_refresh_snapshot(conn)
     _wake_duplicate_backfill()
-    event_bus.publish('change', {'reason': 'duplicates'})
-    return jsonify({'message': 'Duplicate index refresh started'}), 202
+    if admitted:
+        event_bus.publish('change', {'reason': 'duplicates'})
+    return jsonify(
+        message='Duplicate index refresh started' if admitted else 'Duplicate index refresh is already running',
+        disposition='accepted' if admitted else 'already_running',
+        refresh=refresh,
+    ), 202
 
 
 def _playlist_error_response(exc):
@@ -13824,12 +13893,29 @@ def _wake_duplicate_backfill():
 
 def _duplicate_backfill(stop_event):
     while not stop_event.is_set():
+        # Clear the signal before reading admission state so a refresh admitted
+        # during this pass can wake the next one.
+        _duplicate_wake_event.clear()
+        generation = None
         try:
-            _hash_backfill_once()
+            with db() as conn:
+                refresh = _duplicate_refresh_snapshot(conn)
+            if refresh['state'] == 'running':
+                generation = refresh['generation']
+            _hash_backfill_once(generation, stop_event)
         except Exception as exc:
             print(f'VDL duplicate index: backfill failed: {exc}', flush=True)
-        _duplicate_wake_event.wait(timeout=30)
-        _duplicate_wake_event.clear()
+            if generation is not None and not stop_event.is_set():
+                try:
+                    with _db_lock, db() as conn:
+                        changed = _finish_duplicate_refresh(conn, generation, 'failed')
+                except sqlite3.Error:
+                    app.logger.exception('Could not record duplicate index refresh failure')
+                else:
+                    if changed:
+                        event_bus.publish('change', {'reason': 'duplicates'})
+        if not stop_event.is_set():
+            _duplicate_wake_event.wait(timeout=30)
 
 
 def _requeue_unavailable_hashes():
@@ -13838,7 +13924,8 @@ def _requeue_unavailable_hashes():
         conn.execute(
             "UPDATE media_hashes SET state = 'pending' "
             "WHERE state = 'unavailable' AND download_id IN "
-            "(SELECT id FROM downloads WHERE status = 'finished')"
+            "(SELECT id FROM downloads WHERE status = 'finished') "
+            "AND NOT EXISTS (SELECT 1 FROM duplicate_index_refresh WHERE state = 'running')"
         )
 
 

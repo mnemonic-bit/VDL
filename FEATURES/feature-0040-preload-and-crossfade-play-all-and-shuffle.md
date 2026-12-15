@@ -1,7 +1,7 @@
 # Preload and crossfade Play All and Shuffle videos
 
 **Source:** User-requested feature  
-**Status:** Implemented; Safari desktop validation pending\
+**Status:** Implemented and verified in Safari\
 **Last refined:** 2026-10-20  
 **Extends:** Feature 0027, Endless library playback; Feature 0030, Shuffle playback
 
@@ -259,8 +259,7 @@ failed overlaps retain the committed response for same-element recovery.
 Deterministic session tests cover concurrent retries, live authorization and
 selection changes, and reservation cleanup. Browser tests combine simulated
 media clocks with a generated WebM fixture for real buffering and fullscreen.
-Safari on macOS still requires the desktop validation described above;
-Playwright WebKit coverage does not establish native Safari fullscreen behavior.
+Manual Safari validation passed, as reported by the user.
 
 ## Non-goals
 

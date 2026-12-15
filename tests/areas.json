@@ -849,6 +849,10 @@
                 {
                     "path": "vdl.py",
                     "scope": "_hash_final_file, get_duplicates, refresh_duplicates, _duplicate_backfill"
+                },
+                {
+                    "path": "static/app.js",
+                    "scope": "loadDuplicates and duplicate-index refresh request and status"
                 }
             ],
             "tests": {

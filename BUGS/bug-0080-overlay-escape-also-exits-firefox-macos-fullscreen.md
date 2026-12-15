@@ -1,13 +1,12 @@
-## 80. [Pending native verification] Overlay Escape also exits Firefox macOS application fullscreen
+## 80. [Resolved] Overlay Escape also exits Firefox macOS application fullscreen
 
 **Severity:** Medium — dismissing playback unexpectedly changes the browser
 window's presentation and interrupts the user's fullscreen workflow.
 
-**Status:** Repair implemented in version `0.52.1`; native Firefox/macOS
-verification remains pending. Reported on 2026-11-06; originally analyzed
-against commit `a5cb65a`, version `0.51.4`. The uncanceled Escape event was
-reproduced in Chromium and Firefox on Linux. The reported macOS window
-transition still requires native verification before this issue is closed.
+**Status:** Resolved in version `0.52.1` and verified by the reporter in
+Firefox on macOS. Reported on 2026-11-06 and originally analyzed against
+commit `a5cb65a`, version `0.51.4`. The uncanceled Escape event was
+reproduced in Chromium and Firefox on Linux.
 
 **Affected environment:** Firefox on macOS, with the browser window in
 application fullscreen and video playing in VDL's overlay. The reporter's
@@ -136,8 +135,7 @@ The full unit/coverage gate was not run for this documentation-only change.
 The player branch now cancels its handled Escape event with
 `ev.preventDefault()` before `closePlayer()`. Cancellation stays scoped to an
 open player, and the existing `defaultPrevented` guard preserves controls
-that consume the key themselves. Confirm this change against the original
-native reproduction before calling the bug fixed.
+that consume the key themselves.
 
 1. In Firefox on macOS, with the browser window fullscreen and video in the
    overlay, one Escape press closes the overlay, pauses/unloads playback, and
@@ -170,9 +168,9 @@ native reproduction before calling the bug fixed.
 - `VDL_PYTHON="$PWD/.venv/bin/python" ./tests/run-all.sh --unit` passed
   494 tests (9 skipped) on Python 3.11.2. `vdl.py` line coverage was **92.5%**
   (5489/5937), above the enforced 90% minimum.
-- Native Firefox/macOS application fullscreen is unavailable in this Linux
-  workspace. Acceptance criterion 1 remains pending; the Fullscreen API
-  harness does not verify the native window transition.
+- Native Firefox/macOS verification passed according to the reporter.
+  Escape closes the overlay and leaves the Firefox window in application
+  fullscreen. The reporter did not provide the tested versions.
 
 Run the focused checks with `VDL_TEST_BROWSER=chromium`, then `firefox`:
 

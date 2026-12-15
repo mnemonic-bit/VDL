@@ -386,18 +386,21 @@ Older servers keep pending feedback without replay. Authentication reset clears
 private account state, drafts, credentials, and obsolete callbacks. Protocol
 self-password changes and self-demotion invalidate the current session.
 
-## Remaining action adapters
+## Duplicate-index refresh and authentication lifecycle
 
 [Feature 0067](../FEATURES/feature-0067-authentication-epoch-and-form-lifecycle.md)
 implemented authentication-epoch fencing and sign-in and sign-out form feedback
-in VDL `1.5.0`. Feature 0066 remains in the rollout and inherits the shared
-requirements below.
+in VDL `1.5.0`.
 
-| Controls / production entry points in `static/app.js` | Existing mechanism | Required migration / recovery boundary | Feature spec |
-| --- | --- | --- | --- |
-| Duplicate-index refresh button | Disabled initiating button, server acceptance, background status | Keep acceptance separate from indexing completion; no automatic replay of an unknown job request. | [0066: Duplicate-index refresh](../FEATURES/feature-0066-immediate-feedback-for-duplicate-index-refresh.md) |
+[Feature 0066](../FEATURES/feature-0066-immediate-feedback-for-duplicate-index-refresh.md)
+was implemented in VDL `1.6.0`. The Duplicates tab decodes canonical acceptance
+and reconciles scan status through authorized reads. The duplicate worker owns
+the scan, and the browser retains uncertain acceptance when a status check
+cannot correlate the scan to the request.
 
-## Shared requirements for the remaining specs
+<a id="shared-requirements-for-the-remaining-specs"></a>
+
+## Shared requirements for action adapters
 
 Feature 0051 remains the source for shared lifecycle, wire,
 security, quota, and replay-window requirements; the
@@ -521,8 +524,8 @@ Verified on 2026-11-08 for version `0.54.0`:
 - Python 3.14: 14 transactional tag protocol tests and the identity parity checks
   passed, exercising the interpreter family used by the container.
 
-The controlled browser checks cover the initial tag delivery. They do not
-establish completion of the remaining action adapters listed above.
+The controlled browser checks in this record cover the initial tag delivery.
+See the later verification records for other adapters.
 
 Feature 0052 verified on 2026-11-08 for version `0.55.0`:
 

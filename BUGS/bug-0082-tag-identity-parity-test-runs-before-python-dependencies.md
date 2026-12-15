@@ -1,12 +1,11 @@
-## 82. Tag identity parity test runs before Python dependencies in GitHub Actions
+## 82. [Resolved] Tag identity parity test runs before Python dependencies in GitHub Actions
 
 **Severity:** Medium — blocks the deterministic validation gate and dependent
 publication jobs.
 
-**Status:** Open, pending hosted validation; repair implemented in version `0.64.1`.
-Reported on 2026-11-10; the missing-dependency failure was reproduced locally
-on the same date. The bug remains open until the corrected hosted
-deterministic validation gate passes (AC-4).
+**Status:** Resolved in version `0.64.1` and verified in GitHub Actions.
+The missing-dependency failure was reported and reproduced locally on
+2026-11-10.
 
 Source reviewed at local commit `0285001`, version `0.64.0`. The reporter
 described a GitHub Actions run containing the accumulated changes since
@@ -142,11 +141,10 @@ installed and Node.js 24.8.0. The working tree is based on commit
   subprocess-exit assertion remain intact.
 - **AC-3: passed locally.** `node scripts/check-codeql-pins.cjs` exited with
   code 0. `node --test tests/*.test.cjs` exited with code 0; all 247 tests passed.
-- **AC-4: hosted gate not_run; local unit gate passed.**
+- **AC-4: passed.** The JavaScript step and complete deterministic validation
+  gate passed on commit `c12612b5b6eb9120d6516a7d4e235100c13e66f9` in
+  [GitHub Actions run 42893643382](https://github.com/mnemonic-bit/VDL/actions/runs/42893643382/job/130100928703).
   `VDL_PYTHON=/tmp/vdl-bug-0082-WHk88Z/python/bin/python ./tests/run-all.sh --unit`
   exited with code 0 under Python 3.12.14: 851 tests ran, 9 were skipped, and
   `vdl.py` line coverage was 92.6% (7788/8412; minimum 90.0%). `VERSION` is
-  incremented from `0.64.0` to `0.64.1`. The corrected hosted deterministic
-  validation gate is `not_run`: the working-tree changes have not been pushed,
-  so no hosted workflow URL or tested commit SHA is available. Record that
-  evidence before marking the bug resolved.
+  incremented from `0.64.0` to `0.64.1`.

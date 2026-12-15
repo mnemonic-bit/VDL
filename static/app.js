@@ -1980,6 +1980,8 @@ const downloadCommandMetrics = { ...tagMutationMetrics };
 const downloadSubmissionMetrics = { ...tagMutationMetrics };
 const uploadMutationMetrics = { ...tagMutationMetrics };
 const removalMutationMetrics = { ...tagMutationMetrics };
+const duplicateRefreshMetrics = { ...tagMutationMetrics };
+VDL.duplicateRefreshMetrics = () => Object.freeze({ ...duplicateRefreshMetrics });
 const bulkClearMetrics = { ...tagMutationMetrics };
 const bulkClears = new Map();
 const bulkRemovedAttemptIds = new Set();
@@ -2159,9 +2161,13 @@ function resetTagSession() {
     assetDemand.latest = null;
     assetDemand.signature = null;
     duplicatesRequest += 1;
-    document.getElementById('duplicatesList').replaceChildren();
-    document.getElementById('duplicatesStatus').textContent = '';
-    document.getElementById('duplicatesRefresh').disabled = false;
+    duplicateRefreshAttempt = null;
+    duplicateRefreshJob = null;
+    duplicateRefreshDenial = '';
+    duplicateRefreshMetrics.pending = 0;
+    duplicateRefreshMetrics.unconfirmed = 0;
+    clearDuplicateResults();
+    renderDuplicateRefresh();
     librarySearchSubmission.reset();
     historySearchSubmission.reset();
     librarySubmittedFilter = libraryAppliedFilter = attemptSubmittedFilter = '';
@@ -6344,6 +6350,9 @@ const pendingActiveAnimations = new Set();
 const pendingHistoryAnimations = new Set();
 let libraryView = 'history';
 let duplicatesRequest = 0;
+let duplicateRefreshAttempt = null;
+let duplicateRefreshJob = null;
+let duplicateRefreshDenial = '';
 
 let attemptHistoryOpen = false;
 let attemptPage = 1;
@@ -6376,6 +6385,7 @@ function closeAttemptHistory() {
     attemptScrollPosition = window.scrollY;
     attemptHistoryOpen = false;
     ++attemptRequest;
+    ++duplicatesRequest;
     document.getElementById('attemptHistoryPage').hidden = true;
     document.getElementById('tab-history').hidden = false;
     scheduleAssetDemand({ reconcile: true });
@@ -6587,6 +6597,7 @@ document.querySelector('#attemptHistoryPage [role="tablist"]').addEventListener(
 
 function setLibraryView(view) {
     if (view === 'logs' && !document.getElementById('logsViewButton')) view = 'history';
+    if (libraryView !== view) ++duplicatesRequest;
     libraryView = view;
     for (const [name, buttonId, panelId] of [
         ['history', 'historyViewButton', 'attemptHistoryMain'],
@@ -6814,18 +6825,131 @@ function fetchDuplicates() {
     return coordinateRefresh('duplicates', loadDuplicates);
 }
 
+function clearDuplicateResults() {
+    document.getElementById('duplicatesList').replaceChildren();
+    document.getElementById('duplicatesStatus').textContent = '';
+}
+
+function denyDuplicateRefresh(message) {
+    ++duplicatesRequest;
+    duplicateRefreshAttempt = null;
+    duplicateRefreshJob = null;
+    duplicateRefreshDenial = message;
+    duplicateRefreshMetrics.pending = 0;
+    duplicateRefreshMetrics.unconfirmed = 0;
+    clearDuplicateResults();
+    renderDuplicateRefresh();
+}
+
+function decodeDuplicateRefresh(value) {
+    if (typeof value?.generation !== 'string' || !/^(?:0|[1-9]\d{0,18})$/.test(value.generation)
+        || !['idle', 'running', 'completed', 'failed'].includes(value.state)) return null;
+    return { generation: BigInt(value.generation), state: value.state };
+}
+
+function applyDuplicateRefresh(job) {
+    if (!job) return;
+    if (duplicateRefreshJob) {
+        if (job.generation < duplicateRefreshJob.generation) return;
+        // An acknowledgement can arrive after a read observes the scan finish.
+        if (job.generation === duplicateRefreshJob.generation
+            && duplicateRefreshJob.state !== 'running') return;
+    }
+    duplicateRefreshJob = job;
+}
+
+function renderDuplicateRefresh() {
+    const attempt = duplicateRefreshAttempt;
+    const job = duplicateRefreshJob;
+    const sending = attempt?.phase === 'sending';
+    const checking = attempt?.checking === true;
+    const unconfirmed = attempt?.phase === 'unconfirmed';
+    const requestText = sending
+        ? (attempt.slow ? 'Still waiting for the server to accept the index refresh…' : 'Requesting index refresh…')
+        : unconfirmed ? 'Refresh request not confirmed.'
+            : attempt?.phase === 'rejected' ? attempt.message : '';
+    const jobText = {
+        running: attempt?.phase === 'already_running' && attempt.generation === job?.generation
+            ? 'A duplicate index refresh is already running.' : 'Indexing duplicate media…',
+        completed: 'Duplicate index refresh completed.',
+        failed: 'Duplicate index refresh failed.',
+    }[job?.state];
+    const text = [duplicateRefreshDenial, requestText, jobText, checking ? 'Checking scan status…' : attempt?.checkError]
+        .filter(Boolean).join(' ');
+    const status = document.getElementById('duplicatesRefreshStatus');
+    if (status.textContent !== text) {
+        status.textContent = text;
+        if (text && (!attemptHistoryOpen || libraryView !== 'duplicates')) announceTagStatus(text);
+    }
+    document.getElementById('duplicatesRefresh').disabled = Boolean(duplicateRefreshDenial) || sending || job?.state === 'running';
+    const check = document.getElementById('duplicatesRefreshCheck');
+    check.hidden = !unconfirmed;
+    check.disabled = checking;
+}
+
+function countDuplicateRefresh(outcome, elapsedMs) {
+    for (const metrics of [duplicateRefreshMetrics, mutationMetrics]) {
+        metrics[outcome]++;
+        if (outcome === 'submissions') metrics.latestLocalFeedbackMs = elapsedMs;
+        if (outcome === 'acknowledgements') metrics.latestAcknowledgementMs = elapsedMs;
+    }
+}
+
+async function checkDuplicateRefresh(attempt) {
+    if (attempt !== duplicateRefreshAttempt || attempt.epoch !== tagSessionEpoch
+        || attempt.phase !== 'unconfirmed' || attempt.checking) return;
+    attempt.checking = true;
+    attempt.checkError = '';
+    countDuplicateRefresh('reconciliationReads');
+    renderDuplicateRefresh();
+    try {
+        const response = await apiFetch('/api/duplicates/refresh', { signal: AbortSignal.timeout(5000) });
+        if (attempt !== duplicateRefreshAttempt || attempt.epoch !== tagSessionEpoch) return;
+        if (response.status === 403) {
+            denyDuplicateRefresh('You no longer have permission to check the index.');
+            return;
+        }
+        if (!response.ok) throw new Error('Status unavailable');
+        const job = decodeDuplicateRefresh((await response.json())?.refresh);
+        if (!job) throw new Error('Invalid status');
+        if (attempt !== duplicateRefreshAttempt || attempt.epoch !== tagSessionEpoch) return;
+        // This is the current scan state. It cannot identify the unconfirmed request.
+        applyDuplicateRefresh(job);
+    } catch (_error) {
+        attempt.checkError = 'Could not check the current scan status.';
+    } finally {
+        attempt.checking = false;
+        if (attempt === duplicateRefreshAttempt && attempt.epoch === tagSessionEpoch) renderDuplicateRefresh();
+    }
+}
+
 async function loadDuplicates() {
-    if (libraryView !== 'duplicates') return;
+    if (!attemptHistoryOpen || libraryView !== 'duplicates') return;
     const request = ++duplicatesRequest;
+    const epoch = tagSessionEpoch;
+    const current = () => request === duplicatesRequest && epoch === tagSessionEpoch
+        && attemptHistoryOpen && libraryView === 'duplicates';
     try {
         const response = await apiFetch('/api/duplicates');
+        if (response.status === 403 && epoch === tagSessionEpoch) {
+            denyDuplicateRefresh('You no longer have permission to view duplicate media.');
+            return;
+        }
+        if (!current()) return;
         if (!response.ok) throw new Error('Could not load duplicate media.');
         const data = await response.json();
-        if (request === duplicatesRequest && libraryView === 'duplicates') {
+        if (current()) {
+            const job = decodeDuplicateRefresh(data.refresh);
+            if (job && duplicateRefreshJob && (job.generation < duplicateRefreshJob.generation
+                || job.generation === duplicateRefreshJob.generation && job.state === 'running'
+                    && duplicateRefreshJob.state !== 'running')) return;
+            duplicateRefreshDenial = '';
+            applyDuplicateRefresh(job);
+            renderDuplicateRefresh();
             renderDuplicates(data);
         }
     } catch (_error) {
-        if (request === duplicatesRequest && libraryView === 'duplicates') {
+        if (current()) {
             document.getElementById('duplicatesStatus').textContent =
                 'Could not load duplicate media. Try again.';
         }
@@ -6856,22 +6980,68 @@ document.getElementById('duplicatesList').addEventListener('click', event => {
     event.preventDefault();
     showDuplicateHistoryItem(link.dataset.duplicateHistoryLink);
 });
+document.getElementById('duplicatesRefreshCheck').addEventListener('click', () => {
+    if (duplicateRefreshAttempt) checkDuplicateRefresh(duplicateRefreshAttempt);
+});
+
 document.getElementById('duplicatesRefresh').addEventListener('click', async event => {
-    const button = event.currentTarget;
-    const epoch = tagSessionEpoch;
-    button.disabled = true;
+    if (event.currentTarget.disabled || duplicateRefreshAttempt?.phase === 'sending') return;
+    const startedAt = performance.now();
+    const attempt = { phase: 'sending', epoch: tagSessionEpoch };
+    duplicateRefreshAttempt = attempt;
+    const current = () => attempt === duplicateRefreshAttempt && attempt.epoch === tagSessionEpoch;
+    duplicateRefreshMetrics.pending = 1;
+    duplicateRefreshMetrics.unconfirmed = 0;
+    renderDuplicateRefresh();
+    countDuplicateRefresh('submissions', performance.now() - startedAt);
+
+    const waiting = setTimeout(() => {
+        if (!current()) return;
+        attempt.slow = true;
+        renderDuplicateRefresh();
+    }, 5000);
     try {
-        const response = await apiFetch('/api/duplicates/refresh', { method: 'POST' });
-        if (epoch !== tagSessionEpoch) return;
-        if (!response.ok) throw new Error('Could not start the duplicate index refresh.');
-        document.getElementById('duplicatesStatus').textContent = 'Refreshing duplicate index…';
-        await fetchDuplicates();
+        const response = await apiFetch('/api/duplicates/refresh', {
+            method: 'POST', signal: AbortSignal.timeout(15000),
+        });
+        if (!current()) return;
+        if ([400, 403, 404, 405, 422].includes(response.status)) {
+            const body = await response.json().catch(() => null);
+            if (!current()) return;
+            const message = typeof body?.error === 'string' ? body.error : 'Could not start the duplicate index refresh.';
+            countDuplicateRefresh('rejectedOutcomes');
+            if (response.status === 403) {
+                denyDuplicateRefresh(message);
+                return;
+            }
+            attempt.phase = 'rejected';
+            attempt.message = message;
+        } else {
+            const body = await response.json();
+            if (!current()) return;
+            const job = decodeDuplicateRefresh(body?.refresh);
+            if (response.status !== 202 || job?.state !== 'running'
+                || !['accepted', 'already_running'].includes(body?.disposition)) {
+                throw new Error('Missing canonical refresh acknowledgement');
+            }
+            attempt.phase = body.disposition;
+            attempt.generation = job.generation;
+            applyDuplicateRefresh(job);
+            countDuplicateRefresh('acknowledgements', performance.now() - startedAt);
+            if (attemptHistoryOpen && libraryView === 'duplicates') fetchDuplicates();
+        }
     } catch (_error) {
-        if (epoch !== tagSessionEpoch) return;
-        document.getElementById('duplicatesStatus').textContent =
-            'Could not start the duplicate index refresh. Try again.';
+        if (!current()) return;
+        attempt.phase = 'unconfirmed';
+        duplicateRefreshMetrics.unconfirmed = 1;
+        countDuplicateRefresh('unconfirmedOutcomes');
+        checkDuplicateRefresh(attempt);
     } finally {
-        if (epoch === tagSessionEpoch) button.disabled = false;
+        clearTimeout(waiting);
+        if (current()) {
+            duplicateRefreshMetrics.pending = 0;
+            renderDuplicateRefresh();
+        }
     }
 });
 

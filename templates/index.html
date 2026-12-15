@@ -415,8 +415,12 @@
                     <h2>Duplicate media</h2>
                     <p>Files with identical content are shown together. Each library item remains independent.</p>
                 </div>
-                <button id="duplicatesRefresh" type="button">Refresh duplicate index</button>
+                <div class="duplicates-actions">
+                    <button id="duplicatesRefresh" type="button">Refresh duplicate index</button>
+                    <button id="duplicatesRefreshCheck" type="button" hidden>Check index status</button>
+                </div>
             </div>
+            <p id="duplicatesRefreshStatus" class="duplicates-status duplicates-refresh-status" role="status"></p>
             <p id="duplicatesStatus" class="duplicates-status" role="status" aria-live="polite"></p>
             <div id="duplicatesList"></div>
         </section>
