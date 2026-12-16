@@ -1,6 +1,6 @@
 # Feature 2: Runtime UI and API version visibility
 
-**Status:** Proposed and ready for implementation  
+**Status:** Implemented
 **Last refined:** 2026-09-14
 
 ## Decision summary

@@ -92,6 +92,56 @@ test('real media extends the seek shading while playback stays paused', async ({
     }
 });
 
+for (const mode of ['overlay', 'fullscreen']) {
+    test(`seek thumb follows pointer hover during ${mode} playback`, async ({ page }) => {
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await realVideo(page);
+        await openDirect(page);
+        const seek = page.getByRole('slider', { name: 'Seek' });
+        const fullscreen = page.locator('#playerFullscreen');
+        if (mode === 'fullscreen') {
+            await fullscreen.click();
+            await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('playerContainer');
+        }
+
+        // Inspect rendered pixels because engines expose different range-thumb pseudo-elements.
+        await seek.evaluate(input => input.style.setProperty('--fg', '#ff00ff'));
+        const thumbPosition = async () => {
+            const png = await seek.screenshot({ scale: 'css' });
+            return page.evaluate(async base64 => {
+                const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+                const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+                const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+                const context = canvas.getContext('2d');
+                context.drawImage(bitmap, 0, 0);
+                const { data } = context.getImageData(0, Math.floor(bitmap.height / 2), bitmap.width, 1);
+                for (let x = 0; x < bitmap.width; x += 1) {
+                    if (data[x * 4] === 255 && data[x * 4 + 1] === 0 && data[x * 4 + 2] === 255) {
+                        return x / bitmap.width;
+                    }
+                }
+                return null;
+            }, png.toString('base64'));
+        };
+
+        const otherControl = page.locator('#playerPlayPause');
+        await otherControl.hover();
+        expect(await thumbPosition()).toBeNull();
+        const bounds = await seek.boundingBox();
+        await seek.hover({ position: { x: bounds.width * 0.8, y: 4 } });
+        const position = await thumbPosition();
+        const playbackPosition = await seek.evaluate(input => input.valueAsNumber / Number(input.max));
+        expect(position).not.toBeNull();
+        expect(position).toBeCloseTo(playbackPosition, 1);
+        expect(position).toBeLessThan(0.7);
+
+        await otherControl.hover();
+        expect(await thumbPosition()).toBeNull();
+        const before = Number(await seek.inputValue());
+        await expect.poll(async () => Number(await seek.inputValue())).toBeGreaterThan(before);
+    });
+}
+
 test('seek shading reflects gaps, shrinking ranges, and invalid duration', async ({ page }) => {
     await realVideo(page);
     await openDirect(page);

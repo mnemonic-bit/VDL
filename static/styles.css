@@ -1386,6 +1386,11 @@ input[type="text"].tag-entry-input {
     width: var(--player-seek-thumb-size); height: var(--player-seek-thumb-size);
     border: 2px solid var(--surface); border-radius: 50%; background: var(--fg);
 }
+@media (hover: hover) {
+    /* Keep the native thumb geometry so revealing it leaves the seek position steady. */
+    .player-seek:not(:hover)::-webkit-slider-thumb { opacity: 0; }
+    .player-seek:not(:hover)::-moz-range-thumb { opacity: 0; }
+}
 @media (forced-colors: active) {
     .player-seek {
         forced-color-adjust: none;

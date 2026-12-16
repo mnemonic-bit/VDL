@@ -588,6 +588,10 @@ Issue 109 was fixed locally in version `1.5.1`. Download Options, Library, and
 History debounce tests use a shared paused clock and verify the deadline by
 advancing virtual time explicitly.
 
+Issue 110 was fixed locally in version `1.6.1`. The custom player shows the
+seek thumb on hover and hides it when the mouse leaves the Seek control in
+both the overlay and fullscreen.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -699,6 +703,7 @@ advancing virtual time explicitly.
 - [Bug 0107 — Playwright removes an entry before its asynchronous rename commits](bug-0107-playwright-removes-entry-before-rename-commits.md)
 - [Bug 0108 — Playwright Library Search reorders typed characters in GitHub Actions](bug-0108-playwright-library-search-reorders-typed-characters.md)
 - [Bug 0109 — Playwright debounce tests can cross exact deadlines while the clock runs](bug-0109-playwright-debounce-tests-can-cross-exact-deadlines.md)
+- [Bug 0110 — The seek thumb stays visible outside the Seek control during playback](bug-0110-seek-thumb-stays-visible-outside-hover.md)
 
 ## Accepted UI decisions
 
