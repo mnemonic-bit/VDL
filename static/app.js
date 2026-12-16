@@ -248,6 +248,24 @@ function assetImage(id, attributes = '') {
     return `<img data-asset-id="${escapeAttr(id)}" data-asset-state="${state}"${source} alt="" ${attributes} onerror="retryThumbnail(this)" onload="thumbnailLoaded(this)">`;
 }
 
+function updateThumbnailReadiness(image, state) {
+    const previous = image.dataset.assetState;
+    image.dataset.assetState = state;
+    if (state === 'ready') {
+        if (previous !== 'ready' || !image.hasAttribute('src')) image.src = thumbnailUrl(image.dataset.assetId);
+    } else {
+        image.removeAttribute('src');
+    }
+}
+
+function loadReadyAttemptThumbnails() {
+    for (const image of document.querySelectorAll('#attemptHistoryList img[data-asset-id]')) {
+        const state = libraryEntryForAssets(image.dataset.assetId)?.assets?.thumbnail;
+        // A Library read may predate a readiness event that already loaded the image.
+        if (state === 'ready') updateThumbnailReadiness(image, state);
+    }
+}
+
 const assetDemand = {
     tab: globalThis.crypto?.randomUUID?.() || `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     revision: 0, timer: null, inFlight: false, latest: null, signature: null,
@@ -360,13 +378,7 @@ function applyAssetReadiness(assets) {
         }
         if (!Object.hasOwn(readiness, 'thumbnail')) continue;
         for (const image of document.querySelectorAll(`img[data-asset-id="${CSS.escape(id)}"]`)) {
-            const previous = image.dataset.assetState;
-            image.dataset.assetState = readiness.thumbnail;
-            if (readiness.thumbnail === 'ready') {
-                if (previous !== 'ready' || !image.hasAttribute('src')) image.src = thumbnailUrl(id);
-            } else {
-                image.removeAttribute('src');
-            }
+            updateThumbnailReadiness(image, readiness.thumbnail);
         }
     }
     const preview = intentionalHoverPreview;
@@ -7402,7 +7414,10 @@ function fetchDownloadCollection(key) {
             // A Current read started after acknowledgement can retire a saved
             // placeholder even if the worker already finished or failed.
             for (const record of acknowledged) record.currentRefreshed = true;
-            if (key === 'library') librarySnapshotVersion++;
+            if (key === 'library') {
+                librarySnapshotVersion++;
+                loadReadyAttemptThumbnails();
+            }
             checkMissingTagTargets(previousEntries, data);
             if (key === 'library') libraryLoaded = true;
             else currentLoaded = true;

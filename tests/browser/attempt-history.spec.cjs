@@ -266,18 +266,52 @@ test('attempt status tags show readable outcome colors in both themes', async ({
 });
 
 test('attempts stay in full width rows and only finished available media requests thumbnails', async ({ page }) => {
-    const thumbnails = [];
-    await page.route('**/api/thumbnail/**', route => {
-        thumbnails.push(route.request().url());
-        return route.fulfill({ status: 404 });
+    // Keep an SSE refresh from fetching another History snapshot during the check.
+    await page.evaluate(() => eventStream?.close());
+    await refresh(page);
+    let heldThumbnailState;
+    let releaseLibrary;
+    const libraryGate = new Promise(resolve => { releaseLibrary = resolve; });
+    await page.route('**/api/library?*', async route => {
+        const response = await route.fetch();
+        const { items } = await response.json();
+        const good = items.find(item => item.id === 'good');
+        if (good) {
+            heldThumbnailState = good.assets.thumbnail;
+            await libraryGate;
+        }
+        await route.fulfill({ response });
     });
-    await seed(page, { id: 'good', status: 'finished', title: 'Good', file: true, thumbnail: true });
+    const thumbnails = [];
+    let historyRequests = 0;
+    page.on('request', request => {
+        const url = new URL(request.url());
+        const { pathname } = url;
+        if (pathname.startsWith('/api/thumbnail/')) thumbnails.push(url);
+        if (pathname === '/api/history') historyRequests++;
+    });
+    await seed(page, { id: 'good', status: 'finished', title: 'Good', file: true, thumbnail: 'decodable' });
     await seed(page, { id: 'bad', status: 'error', title: 'Bad', progress: 'Diagnostic '.repeat(200) });
     await seed(page, { id: 'partial', status: 'downloading', title: 'Partial', file: true });
-    await openHistory(page);
-    await expect(page.locator('.attempt-row')).toHaveCount(3);
-    await expect.poll(() => thumbnails.some(url => url.includes('/good?'))).toBeTruthy();
-    expect(thumbnails.some(url => /\/(bad|partial)\?/.test(url))).toBeFalsy();
+    const libraryRefresh = refresh(page);
+    const thumbnail = page.locator('#attemptHistoryList img[data-asset-id="good"]');
+    try {
+        await expect.poll(() => heldThumbnailState).toBe('ready');
+        await openHistory(page);
+        await expect(page.locator('#tab-history')).toBeHidden();
+        await expect(page.locator('.attempt-row')).toHaveCount(3);
+        await expect(thumbnail).toHaveCount(1);
+        expect(await thumbnail.getAttribute('src')).toBeNull();
+        expect(thumbnails).toEqual([]);
+    } finally {
+        releaseLibrary();
+        await libraryRefresh;
+    }
+    await expect(thumbnail).toHaveAttribute('src', /^\/api\/thumbnail\/good\?/);
+    await expect.poll(() => thumbnail.evaluate(image => image.naturalWidth)).toBeGreaterThan(0);
+    expect(thumbnails.map(url => url.href)).toContain(await thumbnail.evaluate(image => image.currentSrc));
+    const bad = page.locator('.attempt-row').filter({ hasText: 'Bad' });
+    const details = bad.locator('.attempt-details');
     for (const width of [1000, 375]) {
         await page.setViewportSize({ width, height: 850 });
         const boxes = await page.locator('.attempt-row').evaluateAll(rows => rows.map(row => {
@@ -288,11 +322,16 @@ test('attempts stay in full width rows and only finished available media request
         expect(boxes[0].width).toBe(boxes[1].width);
         expect(boxes[1].top).toBeGreaterThanOrEqual(boxes[0].bottom);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+        await expect(details).toBeHidden();
+        await bad.locator('summary').click();
+        await expect(details).toBeVisible();
+        await expect(details).toContainText('Diagnostic');
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+        await bad.locator('summary').click();
     }
-    const bad = page.locator('.attempt-row').filter({ hasText: 'Bad' });
-    await bad.locator('summary').click();
-    await expect(bad.locator('.attempt-details')).toContainText('Diagnostic');
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+    await expect(page.locator('#attemptHistoryMain')).toBeVisible();
+    expect(historyRequests).toBe(1);
+    expect(thumbnails.every(url => url.pathname === '/api/thumbnail/good')).toBeTruthy();
 });
 
 test('SSE preserves Details and focus while live progress and completion reconcile', async ({ page }) => {

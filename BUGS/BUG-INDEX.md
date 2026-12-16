@@ -592,6 +592,10 @@ Issue 110 was fixed locally in version `1.6.1`. The custom player shows the
 seek thumb on hover and hides it when the mouse leaves the Seek control in
 both the overlay and fullscreen.
 
+Issue 111 was fixed locally in version `1.6.2`. History loads the thumbnail
+when a late Library response supplies readiness. The hosted response order
+and validation of the fix remain unconfirmed.
+
 ## Bug reports
 
 - [Bug 0001 — Merged downloads kept the deleted temporary audio filename](bug-0001-merged-downloads-kept-deleted-temporary-audio-filename.md)
@@ -704,6 +708,7 @@ both the overlay and fullscreen.
 - [Bug 0108 — Playwright Library Search reorders typed characters in GitHub Actions](bug-0108-playwright-library-search-reorders-typed-characters.md)
 - [Bug 0109 — Playwright debounce tests can cross exact deadlines while the clock runs](bug-0109-playwright-debounce-tests-can-cross-exact-deadlines.md)
 - [Bug 0110 — The seek thumb stays visible outside the Seek control during playback](bug-0110-seek-thumb-stays-visible-outside-hover.md)
+- [Bug 0111 — History can miss a finished thumbnail when Library readiness arrives late](bug-0111-history-thumbnail-waits-for-library-readiness.md)
 
 ## Accepted UI decisions
 
